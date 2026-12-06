@@ -17,7 +17,8 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     extended_community::{Community, Opaque},
-    ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation, SessionConfig,
+    ActionsConfig, ConditionsConfig, ExtendedCommunity, ListRoutesRequest, Route, RpkiValidation,
+    SessionConfig, StatementConfig,
 };
 use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
@@ -332,7 +333,7 @@ async fn test_rpki_state_comm_send_and_strip() {
                     next_hop: validator.addr.to_string(),
                     peer_addr: validator.addr.to_string(),
                     local_pref: Some(100),
-                    extended_communities: vec![rpki_state_ext_comm(RpkiState::NotFound)],
+                    extended_communities: vec![rpki_state_ext_comm(RpkiState::Valid)],
                     ..Default::default()
                 },
             )],
@@ -1407,4 +1408,95 @@ async fn test_rpki_reevaluation_keeps_route_stale() {
     )
     .await;
     assert!(has_route(&server, "10.0.2.0/24").await);
+}
+
+/// Local routes get an RPKI state (RFC 6811 Section 2), also after a VRP
+/// change. server1 doesn't export invalid routes to server2.
+#[tokio::test]
+async fn test_rpki_local_routes_validated() {
+    let mut cache = FakeTcpCache::listen().await;
+    let (server1, server2) = setup_rpki_peer(
+        vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        65002,
+    )
+    .await;
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[]).await;
+
+    let reject_invalid = StatementConfig {
+        conditions: Some(ConditionsConfig {
+            rpki_validation: Some(RpkiValidation::RpkiInvalid.into()),
+            ..Default::default()
+        }),
+        actions: Some(ActionsConfig {
+            reject: Some(true),
+            ..Default::default()
+        }),
+    };
+    let accept = StatementConfig {
+        conditions: None,
+        actions: Some(ActionsConfig {
+            accept: Some(true),
+            ..Default::default()
+        }),
+    };
+    server1
+        .client
+        .add_policy(
+            "reject-invalid".to_string(),
+            vec![reject_invalid, accept],
+            None,
+        )
+        .await
+        .unwrap();
+    let server2_addr = server2.addr.to_string();
+    apply_policy_to_common_families(&server1, &server2_addr, "export", "reject-invalid").await;
+
+    let originate = async |prefix: &str| {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: server1.addr.to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+    };
+    let poll_received = async |prefixes: &[&str]| {
+        let routes = prefixes
+            .iter()
+            .map(|prefix| rpki_v4_route(prefix, RpkiValidation::RpkiNotFound, &server1))
+            .collect();
+        poll_rib(&[(&server2, routes)]).await;
+    };
+
+    originate("10.0.0.0/24").await;
+    originate("10.1.0.0/24").await;
+    poll_received(&["10.0.0.0/24", "10.1.0.0/24"]).await;
+
+    // Only 10.1.0.0/24 is authorized for server1's AS.
+    let vrps = [
+        vrp4(10, 0, 0, 0, 24, 24, 65099),
+        vrp4(10, 1, 0, 0, 24, 24, 65001),
+        vrp4(10, 2, 0, 0, 24, 24, 65099),
+    ];
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrps(&vrps).await;
+    poll_received(&["10.1.0.0/24"]).await;
+
+    // 10.2.0.0/24 is invalid when added. 10.3.0.0/24 has no VRP.
+    originate("10.2.0.0/24").await;
+    originate("10.3.0.0/24").await;
+    poll_received(&["10.1.0.0/24", "10.3.0.0/24"]).await;
+
+    cache.send_notify().await;
+    cache.read_serial_query().await;
+    cache.send_vrp_withdrawals(&vrps).await;
+    poll_received(&["10.0.0.0/24", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"]).await;
 }

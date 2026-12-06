@@ -261,6 +261,7 @@ impl BgpServer {
 mod tests {
     use super::*;
     use crate::bgp::peer::{BgpState, PeerCapabilities, SessionNum};
+    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::server::ops_peer::{PeerEvent, PeerEventBody};
     use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::table::PathAttrs;
@@ -378,7 +379,9 @@ mod tests {
             let nh = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
             let delta = server
                 .rib
-                .add_local_route(prefix, PathAttrs::local(nh))
+                .add_local_route(prefix, PathAttrs::local(nh), |_, _| {
+                    RpkiValidation::NotFound
+                })
                 .unwrap();
             server.apply_delta(delta).await;
             if deferral_secs > 0 {

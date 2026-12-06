@@ -19,7 +19,7 @@ use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
-use crate::bgp::rpki::vrp::{Vrp, VrpTable};
+use crate::bgp::rpki::vrp::{RpkiValidation, Vrp, VrpTable};
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
     RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
@@ -184,6 +184,21 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
+/// The RPKI state of a path. Only prefixes are validated. The origin of an
+/// empty AS_PATH is the local AS (RFC 6811 Section 2).
+pub(super) fn validate_origin(
+    vrp_table: &VrpTable,
+    local_asn: Asn,
+    route_key: &RouteKey,
+    path: &Path,
+) -> RpkiValidation {
+    let RouteKey::Prefix(prefix) = route_key else {
+        return RpkiValidation::NotFound;
+    };
+    let origin = path.origin_as().unwrap_or(local_asn.get());
+    vrp_table.validate(*prefix, origin)
+}
+
 /// Shared import policy evaluation: stamp RPKI validation state, run the
 /// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
 fn apply_import(
@@ -193,10 +208,7 @@ fn apply_import(
     route_key: &RouteKey,
     path: &mut Path,
 ) -> bool {
-    if let RouteKey::Prefix(prefix) = route_key {
-        let origin = path.origin_as().unwrap_or(local_asn.get());
-        path.rpki_state = vrp_table.validate(*prefix, origin);
-    }
+    path.rpki_state = validate_origin(vrp_table, local_asn, route_key, path);
     let policies = import_policies
         .get(&route_key.afi_safi())
         .map(|v| v.as_slice())
@@ -438,7 +450,8 @@ impl BgpServer {
     }
 
     /// Handle VRP table update from RtrManager. Apply diff to VrpTable and
-    /// re-run import policy on the adj-rib-in routes the changed VRPs cover.
+    /// re-run import policy on the adj-rib-in routes the changed VRPs cover,
+    /// and re-validate the local routes they cover.
     pub(super) async fn handle_vrp_update(&mut self, added: Vec<Vrp>, removed: Vec<Vrp>) {
         info!(
             added = added.len(),
@@ -464,8 +477,13 @@ impl BgpServer {
             "re-evaluating routes after VRP change"
         );
 
+        let local_asn = self.config.asn;
+        let vrp_table = &self.vrp_table;
         let keys: Vec<RouteKey> = affected.into_iter().map(RouteKey::Prefix).collect();
-        let delta = self.reevaluate_routes(Some(&keys));
+        let mut delta = self.rib.revalidate_local_paths(&keys, |key, path| {
+            validate_origin(vrp_table, local_asn, key, path)
+        });
+        delta.extend(self.reevaluate_routes(Some(&keys)));
         if delta.has_changes() {
             self.apply_delta(delta).await;
         }
