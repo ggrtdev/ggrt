@@ -102,7 +102,13 @@ The rules:
 
 ## Errors in UPDATEs
 
-A malformed attribute doesn't reset the session (RFC 7606):
+The session is reset if we can't tell which routes an UPDATE carries (RFC 7606
+Section 3(j)). That is when its Withdrawn Routes field, NLRI field,
+MP_REACH_NLRI or MP_UNREACH_NLRI is malformed, for example a prefix that is cut
+short or an IPv4 prefix length of 33.
+
+Other malformed attributes don't reset the session if the UPDATE announces
+routes:
 
 - Bad ORIGIN, AS_PATH, NEXT_HOP and similar: the routes in the UPDATE are
   treated as withdrawn. So is an MP_REACH_NLRI next hop that can't be a

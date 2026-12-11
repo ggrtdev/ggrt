@@ -502,23 +502,30 @@ fn unnegotiated_mp_afi_safi(
     (!format.afi_safis.contains(&afi_safi)).then_some(afi_safi)
 }
 
-/// Read an attribute header: flags, type code and length (1 or 2 bytes,
-/// RFC 4271 Section 4.3).
-fn read_attr_header(reader: &mut ByteReader) -> Result<(PathAttrFlag, u8, u16), Truncated> {
-    let flags = PathAttrFlag(reader.u8()?);
-    let type_code = reader.u8()?;
+/// Read the attribute flags and type code.
+fn read_attr_type(reader: &mut ByteReader) -> Result<(PathAttrFlag, u8), Truncated> {
+    Ok((PathAttrFlag(reader.u8()?), reader.u8()?))
+}
+
+/// Read the attribute length (1 or 2 bytes, RFC 4271 Section 4.3), then the
+/// value.
+fn read_attr_data<'a>(
+    reader: &mut ByteReader<'a>,
+    flags: &PathAttrFlag,
+) -> Result<&'a [u8], Truncated> {
     let len = match flags.extended_len() {
         true => reader.u16()?,
         false => reader.u8()?.into(),
     };
-    Ok((flags, type_code, len))
+    reader.bytes(len.into())
 }
 
 /// Returns `(result, bytes_consumed)`. Attributes whose type is in
 /// `skip_attrs` are skipped without being parsed.
 ///
 /// Only returns Err for session-reset-level errors (unrecognized well-known
-/// attributes, or malformed MP_REACH_NLRI per RFC 7606 Section 7.11).
+/// attributes, or malformed MP_REACH_NLRI or MP_UNREACH_NLRI per RFC 7606
+/// Section 3(j)).
 pub(super) fn read_path_attribute(
     bytes: &[u8],
     format: MessageFormat,
@@ -526,152 +533,139 @@ pub(super) fn read_path_attribute(
 ) -> Result<(PathAttrResult, u16), ParserError> {
     let mut reader = ByteReader::new(bytes);
 
-    // RFC 7606 Section 4: remaining bytes must fit the attribute header
-    let Ok((attribute_flag, attr_type_code, attr_len)) = read_attr_header(&mut reader) else {
+    let Ok((flags, type_code)) = read_attr_type(&mut reader) else {
         warn!(
-            remaining = bytes.len(),
             attr_hex = %format_bytes_hex(bytes),
-            "truncated attribute header, treat-as-withdraw per RFC 7606 Section 4"
+            "truncated attribute type, treat-as-withdraw per RFC 7606 Section 4"
         );
-        return Ok((
-            PathAttrResult::Malformed(PathAttrError::TreatAsWithdraw),
-            bytes.len() as u16,
-        ));
+        let result = PathAttrResult::Malformed(PathAttrError::TreatAsWithdraw);
+        return Ok((result, bytes.len() as u16));
     };
-    let header_len = attribute_flag.header_len();
-    let total_offset = header_len + usize::from(attr_len);
-
-    // RFC 7606 Section 4: attribute length exceeds remaining buffer
-    let Ok(attr_data) = reader.bytes(attr_len.into()) else {
+    let Ok(attr_data) = read_attr_data(&mut reader, &flags) else {
         warn!(
-            attr_type_code,
-            claimed = total_offset,
+            type_code,
             available = bytes.len(),
             attr_hex = %format_bytes_hex(bytes),
-            "attribute length overrun, treat-as-withdraw per RFC 7606 Section 4"
+            "attribute length missing or too long per RFC 7606 Section 4"
         );
-        return Ok((
-            PathAttrResult::Malformed(PathAttrError::TreatAsWithdraw),
-            bytes.len() as u16,
-        ));
+        let err = optional_attribute_error(bytes);
+        let result = malformed_attr(type_code, PathAttrError::TreatAsWithdraw, err)?;
+        return Ok((result, bytes.len() as u16));
     };
+    let total_len = flags.header_len() + attr_data.len();
     // Header and value, for NOTIFICATION data and logs
-    let attr_bytes = bytes.get(..total_offset).unwrap_or(bytes);
+    let attr_bytes = bytes.get(..total_len).unwrap_or(bytes);
 
-    if skip_attrs.contains(&attr_type_code) {
-        return Ok((PathAttrResult::Skipped, total_offset as u16));
+    if skip_attrs.contains(&type_code) {
+        return Ok((PathAttrResult::Skipped, total_len as u16));
     }
 
     // Unrecognized well-known attribute -> always session reset
-    let known_type = parse_attr_type(attr_bytes, &attribute_flag, attr_type_code)?;
-
-    let attr_val = match known_type {
+    let result = match parse_attr_type(attr_bytes, &flags, type_code)? {
         Some(attr_type) => {
-            // RFC 7606 Section 3(c): flag errors SHOULD use treat-as-withdraw,
-            // except ATOMIC_AGGREGATE/AGGREGATOR which use attribute-discard per Section 3(f).
-            if let Err(err) =
-                validate_attribute_flags(attribute_flag.0, &attr_type, attr_type_code, attr_len)
-            {
-                warn!(
-                    type_code = attr_type_code,
-                    attr_hex = %format_bytes_hex(attr_bytes),
-                    "attribute flag error per RFC 7606 Section 3(c)"
-                );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
-                    return Err(err);
-                }
-                let action = match attr_type_code {
-                    attr_type_code::ATOMIC_AGGREGATE | attr_type_code::AGGREGATOR => {
-                        PathAttrError::Discard
-                    }
-                    _ => PathAttrError::TreatAsWithdraw,
-                };
-                return Ok((PathAttrResult::Malformed(action), total_offset as u16));
-            }
-
-            // Length errors use per-attribute actions from malformed_attr_action()
-            if let Err(err) =
-                validate_attribute_length(&attr_type, attr_len, attr_bytes, format.use_4byte_asn)
-            {
-                warn!(
-                    type_code = attr_type_code,
-                    attr_hex = %format_bytes_hex(attr_bytes),
-                    "malformed attribute length per RFC 7606"
-                );
-                if attr_type_code == attr_type_code::MP_REACH_NLRI {
-                    return Err(err);
-                }
-                let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
-                    attr_type_code,
-                    format.is_ebgp,
-                ));
-                return Ok((malformed_result, total_offset as u16));
-            }
-
-            if let Some(afi_safi) = unnegotiated_mp_afi_safi(&attr_type, attr_data, format) {
-                warn!(type_code = attr_type_code, afi = ?afi_safi.afi, safi = ?afi_safi.safi,
-                      "discarding MP attribute for AFI/SAFI not negotiated per RFC 4760 Section 6");
-                return Ok((
-                    PathAttrResult::Unnegotiated(attr_type_code),
-                    total_offset as u16,
-                ));
-            }
-
-            match parse_attr_value(&attr_type, attr_data, format) {
-                Some(value) => value,
-                None => {
-                    // RFC 7606 Section 7.11: MP_REACH_NLRI -> session reset
-                    if attr_type_code == attr_type_code::MP_REACH_NLRI {
-                        return Err(optional_attribute_error(attr_bytes));
-                    }
-                    let malformed_result = PathAttrResult::Malformed(malformed_attr_action(
-                        attr_type_code,
-                        format.is_ebgp,
-                    ));
-                    return Ok((malformed_result, total_offset as u16));
-                }
-            }
+            parse_known_attr(attr_type, type_code, flags, attr_data, attr_bytes, format)?
         }
-        None => {
-            // Unknown optional attribute
-            // RFC 4271 Section 6.3: set PARTIAL bit for transitive, store raw data
-            let data = attr_data.to_vec();
-
-            let mut flags = attribute_flag.0;
-            if flags & PathAttrFlag::TRANSITIVE != 0 {
-                flags |= PathAttrFlag::PARTIAL;
-            }
-
-            PathAttrValue::Unknown {
-                type_code: attr_type_code,
-                flags,
-                data,
-            }
-        }
+        None => PathAttrResult::Parsed(unknown_attr(type_code, flags, attr_data)),
     };
+    Ok((result, total_len as u16))
+}
 
-    // Update PathAttribute flags if PARTIAL bit was set for unknown transitive
-    let final_flags = match &attr_val {
-        PathAttrValue::Unknown { flags, .. } => PathAttrFlag(*flags),
-        _ => attribute_flag,
-    };
+/// Check and parse an attribute of a type we know. `attr_bytes` is the header
+/// and value, `attr_data` just the value.
+fn parse_known_attr(
+    attr_type: AttrType,
+    type_code: u8,
+    flags: PathAttrFlag,
+    attr_data: &[u8],
+    attr_bytes: &[u8],
+    format: MessageFormat,
+) -> Result<PathAttrResult, ParserError> {
+    let attr_len = attr_data.len() as u16;
 
-    let attribute = PathAttribute {
-        flags: final_flags,
-        value: attr_val,
+    if let Err(err) = validate_attribute_flags(flags.0, &attr_type, type_code, attr_len) {
+        warn!(
+            type_code,
+            attr_hex = %format_bytes_hex(attr_bytes),
+            "attribute flag error per RFC 7606 Section 3(c)"
+        );
+        // RFC 7606 Section 3(c), 3(f)
+        let action = match attr_type {
+            AttrType::AtomicAggregate | AttrType::Aggregator => PathAttrError::Discard,
+            _ => PathAttrError::TreatAsWithdraw,
+        };
+        return malformed_attr(type_code, action, err);
+    }
+
+    let action = malformed_attr_action(type_code, format.is_ebgp);
+    if let Err(err) =
+        validate_attribute_length(&attr_type, attr_len, attr_bytes, format.use_4byte_asn)
+    {
+        warn!(
+            type_code,
+            attr_hex = %format_bytes_hex(attr_bytes),
+            "malformed attribute length per RFC 7606"
+        );
+        return malformed_attr(type_code, action, err);
+    }
+
+    if let Some(afi_safi) = unnegotiated_mp_afi_safi(&attr_type, attr_data, format) {
+        warn!(type_code, afi = ?afi_safi.afi, safi = ?afi_safi.safi,
+              "discarding MP attribute for AFI/SAFI not negotiated per RFC 4760 Section 6");
+        return Ok(PathAttrResult::Unnegotiated(type_code));
+    }
+
+    let Some(value) = parse_attr_value(&attr_type, attr_data, format) else {
+        return malformed_attr(type_code, action, optional_attribute_error(attr_bytes));
     };
+    let attribute = PathAttribute { flags, value };
 
     if let PathAttrValue::MpReachNlri(mp_reach) = &attribute.value {
         if !valid_mp_nh(mp_reach) {
             warn!(next_hop = ?mp_reach.next_hop, "invalid MP_REACH_NLRI next hop, treat-as-withdraw");
-            return Ok((
-                PathAttrResult::InvalidNextHop(attribute),
-                total_offset as u16,
-            ));
+            return Ok(PathAttrResult::InvalidNextHop(attribute));
         }
     }
 
-    Ok((PathAttrResult::Parsed(attribute), total_offset as u16))
+    Ok(PathAttrResult::Parsed(attribute))
+}
+
+/// An optional attribute of a type we don't know, kept as raw bytes. The
+/// PARTIAL bit is set if it is transitive (RFC 4271 Section 6.3).
+fn unknown_attr(type_code: u8, flags: PathAttrFlag, attr_data: &[u8]) -> PathAttribute {
+    let mut flags = flags.0;
+    if flags & PathAttrFlag::TRANSITIVE != 0 {
+        flags |= PathAttrFlag::PARTIAL;
+    }
+    PathAttribute {
+        flags: PathAttrFlag(flags),
+        value: PathAttrValue::Unknown {
+            type_code,
+            flags,
+            data: attr_data.to_vec(),
+        },
+    }
+}
+
+/// Result for a malformed attribute: Err with `err` for MP_REACH_NLRI and
+/// MP_UNREACH_NLRI, which reset the session (RFC 7606 Section 3(j)), `action`
+/// for the others.
+fn malformed_attr(
+    type_code: u8,
+    action: PathAttrError,
+    err: ParserError,
+) -> Result<PathAttrResult, ParserError> {
+    if is_mp_nlri_attr(type_code) {
+        return Err(err);
+    }
+    Ok(PathAttrResult::Malformed(action))
+}
+
+/// Whether the attribute is MP_REACH_NLRI or MP_UNREACH_NLRI.
+fn is_mp_nlri_attr(type_code: u8) -> bool {
+    matches!(
+        type_code,
+        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
+    )
 }
 
 /// Record an attribute's type code. Returns false for a duplicate, which is
@@ -680,10 +674,7 @@ fn first_of_type(seen_type_codes: &mut HashSet<u8>, type_code: u8) -> Result<boo
     if seen_type_codes.insert(type_code) {
         return Ok(true);
     }
-    if matches!(
-        type_code,
-        attr_type_code::MP_REACH_NLRI | attr_type_code::MP_UNREACH_NLRI
-    ) {
+    if is_mp_nlri_attr(type_code) {
         return Err(ParserError::BgpError {
             error: BgpError::UpdateMessageError(UpdateMessageError::MalformedAttributeList),
             data: Vec::new(),
