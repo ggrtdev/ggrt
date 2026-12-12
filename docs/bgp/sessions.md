@@ -50,17 +50,40 @@ sequenceDiagram
   us->>peer: connection 2: OPEN
 ```
 
+The peer's connection can also arrive late, when we are already in OpenConfirm
+on connection 1. We still hold it, because the peer keeps the connection it
+dialed and closes ours:
+
+```mermaid
+sequenceDiagram
+  participant us as us (1.1.1.1)
+  participant peer as peer (2.2.2.2)
+  Note over us: OpenConfirm on connection 1
+  peer->>us: connection 2: TCP connect
+  Note over us: hold connection 2
+  Note over peer: its BGP ID is higher: its connection wins
+  peer->>us: connection 1: CEASE
+  us->>peer: connection 2: OPEN
+```
+
+The session continues on connection 2. Without it, both connections would be
+gone and the session would have to wait for the next dial.
+
 The rules:
 
 - An incoming connection is handed to the peer task, never handled by the
   server.
-- While our own dialed connection is still opening, an incoming one is held
-  as a candidate. If the peer connects again, the newer connection replaces
-  the held one.
+- While our own dialed connection is still opening (up to OpenConfirm), an
+  incoming one is held as a candidate. If the peer connects again, the newer
+  connection replaces the held one.
 - When the peer's first OPEN arrives, the side with the higher BGP ID wins
-  (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE.
+  (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE
+  (Connection Collision Resolution).
 - If the dial fails, or the dialed connection dies first, the held one takes
-  over.
+  over. The handshake starts again on it, even if the dialed connection had
+  reached OpenConfirm.
+- If the dialed connection reaches Established first, the held one gets a
+  CEASE (Connection Collision Resolution).
 - A new connection from the peer while its own earlier one is still opening
   is held too. The peer only dials again once it has given up the earlier
   one, for example after a reboot. When the peer's OPEN arrives on the new
@@ -74,7 +97,8 @@ The rules:
   the new connection. If the peer completes it, the peer has restarted:
   the new connection replaces the old session and the routes are kept.
   If the peer closes it instead, we drop it and keep the session.
-  Without graceful restart, the new connection is rejected.
+  Without graceful restart, the new connection is closed with a CEASE
+  (Connection Collision Resolution).
 
 ## Errors in UPDATEs
 

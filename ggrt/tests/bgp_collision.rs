@@ -36,40 +36,121 @@ async fn poll_collision_event(server: &TestServer, name: &str) {
     assert_metric(server, name, &[("Peer", "127.0.0.3")], &[]).await;
 }
 
-/// RFC 4271 6.8: a connection arriving after the handshake passed OpenSent is
-/// not a collision candidate. The accepted connection is dropped and the
-/// session completes on the dialed connection, regardless of BGP IDs.
-#[tokio::test]
-async fn test_incoming_dropped_in_openconfirm() {
-    // FakePeer listens, server will connect to it
+/// Assert the server closed the connection that lost a collision with Cease 6/7
+/// (RFC 4271 Section 6.8, RFC 4486 Section 4).
+async fn assert_closed_by_collision(loser: &mut FakePeer) {
+    let notif = loser.read_notification().await;
+    assert_eq!(
+        notif.error(),
+        &BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution)
+    );
+    assert_conn_closed(loser.stream.as_mut().unwrap()).await;
+}
+
+/// Start a server that dials the FakePeer and bring the dialed connection to
+/// OpenConfirm, then open an inbound connection from the same peer. Returns
+/// (fake, server, candidate) once the server holds the inbound connection as
+/// a collision candidate.
+async fn setup_openconfirm_collision(
+    server_bgp_id: Ipv4Addr,
+    delay_open_time_secs: Option<u64>,
+) -> (FakePeer, TestServer, FakePeer) {
     let mut peer = FakePeer::new("127.0.0.3:0", 65002).await;
 
-    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let mut config = bgp_config(65001, "127.0.0.1:0", server_bgp_id, 300);
     config
         .insert_peer(BgpPeerConfig {
             addr: Some("127.0.0.3".parse().unwrap()),
             port: peer.port(),
+            delay_open_time_secs,
             ..Default::default()
         })
         .unwrap();
     let server = start_test_server(config).await;
 
-    // Accept server's outgoing connection and complete OPEN exchange.
-    // Server is in OpenConfirm. The remote BGP ID is higher, but that no
-    // longer matters: past OpenSent the dialed connection keeps the session.
     peer.accept().await;
-    peer.read_open().await;
     peer.send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300).await;
+    peer.read_open().await;
+    peer.read_keepalive().await;
     poll_peer_state(&server, BgpState::OpenConfirm).await;
 
-    // Incoming connection is dropped without an OPEN
-    let mut incoming = peer.connect_to(&server).await;
-    assert_conn_closed(&mut incoming).await;
+    let candidate = peer.connect_again(&server).await;
+    poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
 
-    // Session completes on the dialed connection
+    (peer, server, candidate)
+}
+
+/// RFC 4271 Section 6.8: an OPEN on a new connection is checked against the
+/// connection in OpenConfirm. The higher BGP ID's connection survives, and
+/// the loser is closed with Cease 6/7.
+#[tokio::test]
+async fn test_collision_in_openconfirm() {
+    for server_wins in [true, false] {
+        // The fake peer's BGP ID is 3.3.3.3.
+        let server_bgp_id = if server_wins {
+            Ipv4Addr::new(9, 9, 9, 9)
+        } else {
+            Ipv4Addr::new(1, 1, 1, 1)
+        };
+        let (mut peer, server, mut candidate) =
+            setup_openconfirm_collision(server_bgp_id, None).await;
+        candidate
+            .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
+            .await;
+
+        if server_wins {
+            // The dialed connection keeps the session.
+            assert_closed_by_collision(&mut candidate).await;
+            peer.send_keepalive().await;
+            poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+        } else {
+            // The peer's connection wins: the dialed one gets Cease 6/7 and
+            // the handshake runs again on the candidate.
+            assert_closed_by_collision(&mut peer).await;
+            candidate.read_open().await;
+            candidate.read_keepalive().await;
+            candidate.send_keepalive().await;
+            poll_peers(&server, vec![candidate.to_peer(BgpState::Established)]).await;
+        }
+    }
+}
+
+/// The peer's BGP ID is higher: in OpenConfirm, it closes the dialed connection
+/// with Cease 6/7 and sends its OPEN on its own connection right away. The
+/// server continues there, also with DelayOpen.
+#[tokio::test]
+async fn test_openconfirm_collision_peer_closes_dialed() {
+    for delay_open_time_secs in [None, Some(60)] {
+        let (mut peer, server, mut candidate) =
+            setup_openconfirm_collision(Ipv4Addr::new(1, 1, 1, 1), delay_open_time_secs).await;
+
+        let notif = NotificationMessage::new(
+            BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution),
+            vec![],
+        );
+        peer.send_raw(&notif.serialize()).await;
+        candidate
+            .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
+            .await;
+
+        candidate.read_open().await;
+        candidate.read_keepalive().await;
+        candidate.send_keepalive().await;
+        poll_peers(&server, vec![candidate.to_peer(BgpState::Established)]).await;
+    }
+}
+
+/// RFC 4271 Section 6.8: when the dialed connection reaches Established before the
+/// candidate's OPEN arrives, the candidate collides with an Established
+/// session and is closed with Cease 6/7.
+#[tokio::test]
+async fn test_openconfirm_candidate_closed_on_established() {
+    let (mut peer, server, mut candidate) =
+        setup_openconfirm_collision(Ipv4Addr::new(1, 1, 1, 1), None).await;
+
     peer.send_keepalive().await;
-    peer.read_keepalive().await;
     poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    assert_closed_by_collision(&mut candidate).await;
 }
 
 /// The peer's connection is stuck in OpenSent or OpenConfirm and the peer
@@ -218,7 +299,7 @@ async fn test_newer_connection_replaces_held_collision() {
             );
             winner.read_open().await;
         } else {
-            assert_conn_closed(loser.stream.as_mut().unwrap()).await;
+            assert_closed_by_collision(&mut loser).await;
         }
         winner.read_keepalive().await;
         winner.send_keepalive().await;
@@ -373,10 +454,9 @@ async fn test_collision_resolution() {
         incoming_peer.send_open(65002, peer_bgp_id, 300).await;
 
         if outgoing_wins {
-            // Candidate loses and is dropped; handshake completes on the
-            // dialed connection
-            let mut candidate = incoming_peer.stream.take().unwrap();
-            assert_conn_closed(&mut candidate).await;
+            // Candidate loses and is closed with Cease 6/7; handshake
+            // completes on the dialed connection
+            assert_closed_by_collision(&mut incoming_peer).await;
             peer.send_open(65002, peer_bgp_id, 300).await;
             peer.send_keepalive().await;
             peer.read_keepalive().await;
@@ -639,9 +719,9 @@ async fn test_collision_open_on_both_connections() {
         }
 
         if server_wins {
-            // Candidate is dropped silently; session completes on the dialed
-            // connection.
-            assert_conn_closed(candidate.stream.as_mut().unwrap()).await;
+            // Candidate is closed with Cease 6/7; session completes on the
+            // dialed connection.
+            assert_closed_by_collision(&mut candidate).await;
             peer.read_keepalive().await;
             peer.send_keepalive().await;
             poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
@@ -762,7 +842,7 @@ async fn test_collision_winner_fails_asn_validation() {
 }
 
 /// Collision while DelayOpen runs on the dialed connection: the candidate's
-/// OPEN resolves it (dialed wins -> candidate dropped silently), and a dialed
+/// OPEN resolves it (dialed wins -> candidate closed with Cease), and a dialed
 /// connection dying promotes the candidate under DelayOpen rules.
 #[tokio::test]
 async fn test_collision_delay_open() {
@@ -801,12 +881,12 @@ async fn test_collision_delay_open() {
         poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
 
         if dialed_wins {
-            // Candidate's OPEN loses; dropped silently. DelayOpen expires and
-            // the handshake completes on the dialed connection.
+            // Candidate's OPEN loses; closed with Cease 6/7. DelayOpen
+            // expires and the handshake completes on the dialed connection.
             candidate
                 .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
                 .await;
-            assert_conn_closed(candidate.stream.as_mut().unwrap()).await;
+            assert_closed_by_collision(&mut candidate).await;
             peer.read_open().await;
             peer.send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300).await;
             peer.send_keepalive().await;
