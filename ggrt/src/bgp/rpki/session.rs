@@ -20,9 +20,9 @@
 use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::rpki::manager::{CacheEvent, RtrCacheConfig, RtrTransport, SshTransport, VrpBatch};
 use crate::bgp::rpki::rtr::{
-    self, CacheResponse, EndOfData, ErrorCode, ErrorReport, Message, ResetQuery, RtrReadError,
-    RtrReader, Serial, SerialNotify, SerialQuery, DEFAULT_EXPIRE_INTERVAL,
-    DEFAULT_REFRESH_INTERVAL, DEFAULT_RETRY_INTERVAL,
+    self, CacheResponse, EndOfData, ErrorCode, ErrorReport, Header, Message, MessageType,
+    ParseError, ResetQuery, RtrReadError, RtrReader, Serial, SerialNotify, SerialQuery,
+    DEFAULT_EXPIRE_INTERVAL, DEFAULT_REFRESH_INTERVAL, DEFAULT_RETRY_INTERVAL,
 };
 use crate::bgp::rpki::vrp::Vrp;
 use crate::net::set_tcp_keepalive;
@@ -327,6 +327,8 @@ impl CacheSession {
         }
 
         let mut rtr_reader = RtrReader::new(reader);
+        // Version negotiation is done once the cache sent anything but a Serial Notify.
+        let mut negotiated = false;
         self.refresh_deadline = Instant::now() + Duration::from_secs(self.refresh_interval);
 
         loop {
@@ -338,6 +340,7 @@ impl CacheSession {
                             if self.answer_deadline.is_some() {
                                 self.answer_deadline = Some(self.next_answer_deadline());
                             }
+                            negotiated |= !matches!(msg, Message::SerialNotify(_));
                             if let Some(result) = self.handle_message(msg, &mut writer).await {
                                 return result;
                             }
@@ -350,10 +353,10 @@ impl CacheSession {
                             warn!(%addr, %err, "read error");
                             return SessionResult::Disconnected;
                         }
-                        Err(RtrReadError::Parse(err)) => {
-                            error!(%addr, ?err, "RTR parse error");
-                            self.send_error_report(&mut writer, ErrorCode::CorruptData, None, &format!("{:?}", err)).await;
-                            return SessionResult::FatalError(format!("parse error: {:?}", err));
+                        Err(RtrReadError::Parse { err, header, pdu }) => {
+                            if let Some(result) = self.handle_parse_error(err, header, pdu, negotiated, &mut writer).await {
+                                return result;
+                            }
                         }
                         Err(RtrReadError::MessageTooLarge(msg_len)) => {
                             error!(%addr, msg_len, "message exceeds max size");
@@ -708,6 +711,47 @@ impl CacheSession {
                 )))
             }
         }
+    }
+
+    /// Handle a PDU we could not parse. Returns Some to stop the session, None to continue.
+    async fn handle_parse_error<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        err: ParseError,
+        header: Header,
+        pdu: Vec<u8>,
+        negotiated: bool,
+        writer: &mut W,
+    ) -> Option<SessionResult> {
+        let addr = self.config.addr;
+        let message_type = header.message_type().ok();
+
+        // RFC 8210 Section 7: ignore an unreadable Serial Notify until negotiation completes.
+        if message_type == Some(MessageType::SerialNotify) && !negotiated {
+            debug!(%addr, ?err, "ignoring unreadable serial notify before first response");
+            return None;
+        }
+
+        // RFC 8210 Sections 5.11 and 7: never answer an Error Report with one.
+        if message_type == Some(MessageType::ErrorReport) {
+            error!(%addr, version = header.version, code = header.session_id, ?err,
+                   "unreadable error report from cache");
+            return Some(SessionResult::FatalError(format!(
+                "error report from cache: {:?}",
+                err
+            )));
+        }
+
+        error!(%addr, ?err, "RTR parse error");
+        // RFC 8210 Section 12
+        let code = match err {
+            ParseError::UnsupportedVersion(_) if negotiated => ErrorCode::UnexpectedProtocolVersion,
+            ParseError::UnsupportedVersion(_) => ErrorCode::UnsupportedProtocolVersion,
+            ParseError::UnknownMessageType(_) => ErrorCode::UnsupportedMessageType,
+            _ => ErrorCode::CorruptData,
+        };
+        self.send_error_report(writer, code, Some(pdu), &format!("{:?}", err))
+            .await;
+        Some(SessionResult::FatalError(format!("parse error: {:?}", err)))
     }
 
     /// RFC 8210 Section 8.3: Cache Reset received in response to Serial Query.

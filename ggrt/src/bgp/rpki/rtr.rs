@@ -15,8 +15,7 @@
 //! RTR (RPKI-to-Router) Protocol v1 codec (RFC 8210).
 //!
 //! Parse and serialize messages for communication with RPKI cache servers.
-//! Protocol version 1 only -- v0 messages are rejected with Error Report
-//! code 4 (Unsupported Protocol Version).
+//! Protocol version 1 only.
 
 use crate::bgp::log::warn;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -150,6 +149,38 @@ pub enum ParseError {
     MalformedErrorReport,
     /// Error Report error text is not valid UTF-8.
     InvalidErrorText,
+}
+
+/// RTR PDU header (RFC 8210 Section 5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub version: u8,
+    pub type_code: u8,
+    /// Session ID, or the error code in an Error Report.
+    pub session_id: u16,
+    /// Length of the whole PDU, header included.
+    pub length: u32,
+}
+
+impl Header {
+    fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
+        let [version, type_code, sid_hi, sid_lo, len_0, len_1, len_2, len_3, ..] = *bytes else {
+            return Err(ParseError::TooShort {
+                expected: HEADER_SIZE,
+                actual: bytes.len(),
+            });
+        };
+        Ok(Header {
+            version,
+            type_code,
+            session_id: u16::from_be_bytes([sid_hi, sid_lo]),
+            length: u32::from_be_bytes([len_0, len_1, len_2, len_3]),
+        })
+    }
+
+    pub fn message_type(&self) -> Result<MessageType, ParseError> {
+        MessageType::from_u8(self.type_code).ok_or(ParseError::UnknownMessageType(self.type_code))
+    }
 }
 
 // -- Message structs --
@@ -562,25 +593,16 @@ impl Message {
     /// The buffer must contain a complete message including the 8-byte header.
     /// Returns the parsed message and the number of bytes consumed.
     pub fn from_bytes(bytes: &[u8]) -> Result<(Message, usize), ParseError> {
-        if bytes.len() < HEADER_SIZE {
-            return Err(ParseError::TooShort {
-                expected: HEADER_SIZE,
-                actual: bytes.len(),
-            });
+        let header = Header::parse(bytes)?;
+        if header.version != PROTOCOL_VERSION {
+            return Err(ParseError::UnsupportedVersion(header.version));
         }
-
-        let version = bytes[0];
-        if version != PROTOCOL_VERSION {
-            return Err(ParseError::UnsupportedVersion(version));
-        }
-
-        let type_val = bytes[1];
-        let session_id = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let length = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let message_type = header.message_type()?;
+        let Header {
+            session_id, length, ..
+        } = header;
 
         if length < HEADER_SIZE as u32 || length > MAX_MESSAGE_SIZE {
-            let message_type =
-                MessageType::from_u8(type_val).ok_or(ParseError::UnknownMessageType(type_val))?;
             return Err(ParseError::InvalidLength {
                 message_type,
                 length,
@@ -594,8 +616,6 @@ impl Message {
             });
         }
 
-        let message_type =
-            MessageType::from_u8(type_val).ok_or(ParseError::UnknownMessageType(type_val))?;
         let body = &bytes[HEADER_SIZE..length as usize];
 
         let msg = match message_type {
@@ -665,7 +685,11 @@ pub enum RtrReadError {
     /// IO error during read.
     Io(std::io::Error),
     /// RTR parse error on a complete PDU.
-    Parse(ParseError),
+    Parse {
+        err: ParseError,
+        header: Header,
+        pdu: Vec<u8>,
+    },
     /// Message length field exceeds MAX_MESSAGE_SIZE.
     MessageTooLarge(usize),
 }
@@ -688,18 +712,22 @@ impl<R: AsyncReadExt + Unpin> RtrReader<R> {
     pub async fn next_message(&mut self) -> Result<Message, RtrReadError> {
         loop {
             // Try to extract a complete message from the buffer
-            if self.buf.len() >= HEADER_SIZE {
-                let msg_len =
-                    u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]])
-                        as usize;
+            if let Ok(header) = Header::parse(&self.buf) {
+                let msg_len = (header.length as usize).max(HEADER_SIZE);
                 if msg_len > MAX_MESSAGE_SIZE as usize {
                     return Err(RtrReadError::MessageTooLarge(msg_len));
                 }
                 if self.buf.len() >= msg_len {
-                    let (msg, consumed) =
-                        Message::from_bytes(&self.buf[..msg_len]).map_err(RtrReadError::Parse)?;
-                    self.buf.drain(..consumed);
-                    return Ok(msg);
+                    return match Message::from_bytes(&self.buf[..msg_len]) {
+                        Ok((msg, consumed)) => {
+                            self.buf.drain(..consumed);
+                            Ok(msg)
+                        }
+                        Err(err) => {
+                            let pdu = self.buf.drain(..msg_len).collect();
+                            Err(RtrReadError::Parse { err, header, pdu })
+                        }
+                    };
                 }
             }
 
