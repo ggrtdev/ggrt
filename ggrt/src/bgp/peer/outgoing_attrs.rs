@@ -26,7 +26,7 @@ use crate::bgp::wire::msg_update_types::{NextHopAddr, PathAttribute};
 use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
-use thin_vec::{thin_vec, ThinVec};
+use thin_vec::ThinVec;
 
 /// Build AS path for export to a peer
 /// RFC 4271 Section 5.1.2:
@@ -35,33 +35,18 @@ use thin_vec::{thin_vec, ThinVec};
 /// - Learned routes to eBGP: prepend local_asn to first AS_SEQUENCE (or create new segment)
 /// - Learned routes to iBGP: unchanged
 ///
-/// RFC 7947: Route servers preserve AS_PATH unchanged (no local ASN prepending)
+/// RS clients get the AS_PATH unchanged (RFC 7947 Section 2.2.2.1). We make one
+/// exception: a route from our own AS with an empty AS_PATH gets local_asn, as
+/// for any eBGP peer (RFC 4271 Section 5.1.2).
 ///
 /// Preserves AS_SET segments during propagation
 pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> ThinVec<AsPathSegment> {
-    // RFC 7947: Route servers preserve AS_PATH (no prepending)
-    if ctx.rs_client {
+    let needs_own_asn = path.as_path().is_empty() && !path.source().is_ebgp();
+    if !ctx.is_ebgp() || (ctx.rs_client && !needs_own_asn) {
         return path.attrs.as_path.clone();
     }
 
-    // Truly locally originated routes (empty AS_PATH)
-    if matches!(path.source(), RouteSource::Local) && path.as_path().is_empty() {
-        if ctx.is_ebgp() {
-            // eBGP: AS_PATH = [local_asn]
-            thin_vec![AsPathSegment {
-                segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![ctx.local_asn],
-            }]
-        } else {
-            // iBGP: AS_PATH = [] (empty)
-            ThinVec::new()
-        }
-    } else if ctx.is_ebgp() {
-        prepend_local_asn(path.as_path(), ctx.local_asn)
-    } else {
-        // iBGP: preserve AS_PATH unchanged
-        path.attrs.as_path.clone()
-    }
+    prepend_local_asn(path.as_path(), ctx.local_asn)
 }
 
 /// Prepend local ASN to AS_PATH for eBGP export
@@ -425,6 +410,7 @@ mod tests {
     use std::collections::HashSet;
     use std::net::Ipv6Addr;
     use std::sync::Arc;
+    use thin_vec::thin_vec;
 
     #[test]
     fn test_build_export_as_path() {
@@ -494,13 +480,55 @@ mod tests {
                 expected_as_path: vec![vec![65001, 65002]],
             },
             TestCase {
-                name: "RS client with local route: preserve AS_PATH",
+                name: "RS client with eBGP-learned route, empty AS_PATH: preserve AS_PATH",
+                path_as_path: vec![],
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                expected_as_path: vec![],
+            },
+            TestCase {
+                name: "RS client with local route: prepend local ASN",
                 path_as_path: vec![],
                 path_source: RouteSource::Local,
                 local_asn: Asn::new(65000).unwrap(),
                 peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
-                expected_as_path: vec![],
+                expected_as_path: vec![vec![65000]],
+            },
+            TestCase {
+                name: "RS client with local route, AS_PATH set: preserve AS_PATH",
+                path_as_path: vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65003).unwrap()],
+                }],
+                path_source: RouteSource::Local,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                expected_as_path: vec![vec![65003]],
+            },
+            TestCase {
+                name: "RS client with iBGP-learned route from our AS: prepend local ASN",
+                path_as_path: vec![],
+                path_source: ibgp_source(test_ip(2), test_bgp_id(2)),
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                expected_as_path: vec![vec![65000]],
+            },
+            TestCase {
+                name: "RS client with iBGP-learned route from another AS: preserve AS_PATH",
+                path_as_path: vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65003).unwrap()],
+                }],
+                path_source: ibgp_source(test_ip(2), test_bgp_id(2)),
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                expected_as_path: vec![vec![65003]],
             },
         ];
 
