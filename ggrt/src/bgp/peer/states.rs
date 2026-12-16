@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::fsm::{BgpState, FsmEvent};
+use super::state_connect::wait_dial;
 use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
@@ -41,6 +42,7 @@ impl Peer {
                 }
             };
             let pending_rx = self.conn_pending.as_mut().map(|p| &mut p.conn_mut().msg_rx);
+            let dial = self.dial.as_mut();
 
             tokio::select! {
                 result = conn.msg_rx.recv() => {
@@ -60,7 +62,7 @@ impl Peer {
                                     if let BgpMessage::Notification(_) = &message {
                                         // The peer closed `conn`, e.g. its side
                                         // of the collision.
-                                        if self.takeover_held() {
+                                        if self.can_take_over() {
                                             self.track_received_message(&message);
                                             self.on_conn_lost().await;
                                             return false;
@@ -85,21 +87,26 @@ impl Peer {
                                 }
                             }
                         }
-                        Some(Err(_)) | None if self.takeover_held() => {
-                            self.on_conn_lost().await;
-                        }
                         Some(Err(e)) => {
                             // Header validation error from read task
                             error!(peer_ip = %peer_ip, error = ?e, "error reading message");
-                            if let Some(notif) = NotificationMessage::from_parser_error(&e) {
+                            let notif = NotificationMessage::from_parser_error(&e);
+                            if let Some(notif) = &notif {
                                 let _ = self.send_notification(notif.clone());
-                                self.disconnect(true, PeerDownReason::LocalNotification(notif));
-                            } else {
-                                self.disconnect(true, PeerDownReason::RemoteNoNotification);
+                            }
+                            if !self.on_conn_lost().await {
+                                let reason = notif.map_or(
+                                    PeerDownReason::RemoteNoNotification,
+                                    PeerDownReason::LocalNotification,
+                                );
+                                self.disconnect(true, reason);
                             }
                             return false;
                         }
                         None => {
+                            if self.on_conn_lost().await {
+                                return false;
+                            }
                             // Read task exited without error - connection failure
                             error!(peer_ip = %peer_ip, "read task exited unexpectedly");
                             self.disconnect(true, PeerDownReason::RemoteNoNotification);
@@ -110,6 +117,10 @@ impl Peer {
 
                 result = async { match pending_rx { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                     self.on_pending_msg(result).await;
+                }
+
+                result = wait_dial(dial) => {
+                    self.on_late_dial(result);
                 }
 
                 op = self.peer_op_rx.recv() => {
@@ -450,6 +461,7 @@ pub(super) mod tests {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: Asn::new(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),

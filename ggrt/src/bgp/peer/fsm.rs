@@ -350,6 +350,11 @@ impl Fsm {
         self.graceful_restart_negotiated = negotiated;
     }
 
+    /// Go back to Connect, to a dial that is still in flight.
+    pub fn return_to_connect(&mut self) {
+        self.state = BgpState::Connect;
+    }
+
     /// Handle an event and return new state.
     ///
     /// This implements the state machine logic from RFC 4271 Section 8.2.2.

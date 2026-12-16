@@ -73,15 +73,19 @@ The rules:
 
 - An incoming connection is handed to the peer task, never handled by the
   server.
+- An incoming connection that arrives while our dial is still in flight
+  starts the session at once: we send our OPEN on it. The dial goes on, and
+  if it completes before OpenConfirm it is held as a candidate.
 - While our own dialed connection is still opening (up to OpenConfirm), an
   incoming one is held as a candidate. If the peer connects again, the newer
   connection replaces the held one.
 - When the peer's first OPEN arrives, the side with the higher BGP ID wins
   (higher ASN on a tie, RFC 6286). The losing connection gets a CEASE
   (Connection Collision Resolution).
-- If the dial fails, or the dialed connection dies first, the held one takes
-  over. The handshake starts again on it, even if the dialed connection had
-  reached OpenConfirm.
+- If the connection in use dies first, the held one takes over. The handshake
+  starts again on it, even if the connection in use had reached OpenConfirm.
+- If the connection in use dies while our dial is still in flight, we go back
+  to Connect and wait for the dial. It keeps its original deadline.
 - If the dialed connection reaches Established first, the held one gets a
   CEASE (Connection Collision Resolution).
 - A new connection from the peer while its own earlier one is still opening

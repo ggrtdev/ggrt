@@ -20,12 +20,14 @@ pub use utils::*;
 use ggrt::bgp::grpc::proto::BgpState;
 use ggrt::bgp::metrics;
 use ggrt::bgp::wire::msg::{read_bgp_message, BgpMessage, Message, PRE_OPEN_FORMAT};
+#[cfg(target_os = "linux")]
+use ggrt::bgp::wire::msg_notification::MessageHeaderError;
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use ggrt::conf::bgp::Asn;
 use ggrt::conf::bgp::PeerConfig as BgpPeerConfig;
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 /// Wait until the server emitted a collision metric for the fake peer.
@@ -44,6 +46,14 @@ async fn assert_closed_by_collision(loser: &mut FakePeer) {
         &BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution)
     );
     assert_conn_closed(loser.stream.as_mut().unwrap()).await;
+}
+
+/// Read the server's OPEN, which must arrive before any timer runs out.
+#[cfg(target_os = "linux")]
+async fn read_open_soon(peer: &mut FakePeer) {
+    timeout(Duration::from_secs(30), peer.read_open())
+        .await
+        .expect("no OPEN on the connection");
 }
 
 /// Start a server that dials the FakePeer and bring the dialed connection to
@@ -361,61 +371,185 @@ async fn test_collision_connect_state() {
     poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
 }
 
-/// RFC 4271 Section 6.8: an inbound connection that arrives while our dial is
-/// still in flight is held, and the dial goes on. The peer may already see our
-/// dial as its inbound connection and resolve the collision on it.
-// Linux only: a full accept queue drops SYNs, which stalls the dial.
+/// The listener that a server's dial hangs on: its accept queue is full, so it
+/// drops our SYNs.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn test_collision_while_dialing() {
+struct StalledDial {
+    listener: TcpListener,
+    filler: TcpStream,
+}
+
+#[cfg(target_os = "linux")]
+impl StalledDial {
+    /// Free the accept queue, so that the dial completes on a SYN retransmit.
+    async fn complete(self) -> TcpStream {
+        let (queued, _) = self.listener.accept().await.unwrap();
+        assert_eq!(
+            queued.peer_addr().unwrap(),
+            self.filler.local_addr().unwrap()
+        );
+        let (dialed, _) = timeout(Duration::from_secs(60), self.listener.accept())
+            .await
+            .expect("dial was cancelled")
+            .unwrap();
+        dialed
+    }
+}
+
+/// Start a server in Connect (1.1.1.1) whose dial to the FakePeer's address is
+/// stalled. It doesn't dial again during a test.
+#[cfg(target_os = "linux")]
+async fn setup_stalled_dial(peer_config: BgpPeerConfig) -> (FakePeer, TestServer, StalledDial) {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.3:0".parse().unwrap()).unwrap();
     let listener = socket.listen(0).unwrap();
     let listen_addr = listener.local_addr().unwrap();
     let filler = TcpStream::connect(listen_addr).await.unwrap();
 
-    let mut peer = FakePeer::new("127.0.0.3:0", 65002).await;
+    let peer = FakePeer::new("127.0.0.3:0", 65002).await;
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
-    config.connect_retry_secs = 20;
+    config.connect_retry_secs = 300;
     config
         .insert_peer(BgpPeerConfig {
             addr: Some("127.0.0.3".parse().unwrap()),
             port: listen_addr.port(),
-            ..Default::default()
+            idle_hold_time_secs: Some(300),
+            ..peer_config
         })
         .unwrap();
     let server = start_test_server(config).await;
     poll_peer_state(&server, BgpState::Connect).await;
+    (peer, server, StalledDial { listener, filler })
+}
 
-    // A newer connection from the peer replaces the held one.
-    let mut silent = peer.connect_again(&server).await;
-    poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
-    let mut candidate = peer.connect_again(&server).await;
-    assert_conn_closed(silent.stream.as_mut().unwrap()).await;
+/// RFC 4271 Sections 8.2.2 and 6.8: a connection from the peer while our dial
+/// is stalled gets our OPEN at once. When the dial completes, the peer's OPEN
+/// resolves the collision.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_collision_while_dialing() {
+    // (remote BGP ID, our dial wins)
+    let cases = [
+        (Ipv4Addr::new(3, 3, 3, 3), false),
+        (Ipv4Addr::new(0, 0, 0, 1), true),
+    ];
+    for (remote_id, dialed_wins) in cases {
+        let (mut dialed, server, stalled) = setup_stalled_dial(BgpPeerConfig::default()).await;
+        let mut accepted = dialed.connect_again(&server).await;
+        read_open_soon(&mut accepted).await;
 
-    // Free the accept queue; the dial completes on a SYN retransmit
-    let (queued, _) = listener.accept().await.unwrap();
-    assert_eq!(queued.peer_addr().unwrap(), filler.local_addr().unwrap());
-    let (dialed, _) = timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("dial was cancelled")
-        .unwrap();
-    peer.stream = Some(dialed);
-    peer.read_open().await;
+        dialed.stream = Some(stalled.complete().await);
+        poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
 
-    // The peer resolves on its side; the candidate wins (3.3.3.3 > 1.1.1.1)
-    candidate
-        .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
+        let (mut winner, mut loser) = if dialed_wins {
+            (dialed, accepted)
+        } else {
+            (accepted, dialed)
+        };
+        winner.send_open(65002, remote_id, 300).await;
+        assert_closed_by_collision(&mut loser).await;
+        if dialed_wins {
+            winner.read_open().await;
+        }
+        winner.read_keepalive().await;
+        winner.send_keepalive().await;
+        poll_peers(&server, vec![winner.to_peer(BgpState::Established)]).await;
+    }
+}
+
+/// RFC 4271 Section 8.2.2: the session comes up on the peer's connection while
+/// our dial stays stalled, also on the peer's second try and with DelayOpen.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_accept_while_dial_stalled() {
+    // (DelayOpen, connections the peer closes first)
+    for (delay_open_time_secs, closed_num) in [(None, 0), (None, 1), (Some(300), 0)] {
+        let (peer, server, _stalled) = setup_stalled_dial(BgpPeerConfig {
+            delay_open_time_secs,
+            ..Default::default()
+        })
         .await;
-    let notif = peer.read_notification().await;
-    assert_eq!(
-        notif.error(),
-        &BgpError::Cease(CeaseSubcode::ConnectionCollisionResolution)
-    );
-    candidate.read_open().await;
-    candidate.read_keepalive().await;
-    candidate.send_keepalive().await;
-    poll_peers(&server, vec![candidate.to_peer(BgpState::Established)]).await;
+        for _ in 0..closed_num {
+            drop(peer.connect_again(&server).await);
+        }
+        let mut accepted = peer.connect_again(&server).await;
+        accepted
+            .send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300)
+            .await;
+        read_open_soon(&mut accepted).await;
+        accepted.read_keepalive().await;
+        accepted.send_keepalive().await;
+        poll_peers(&server, vec![accepted.to_peer(BgpState::Established)]).await;
+    }
+}
+
+/// The peer connects again while our late dial is held: the newer connection
+/// replaces the dialed one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_newer_connection_replaces_held_dial() {
+    let (peer, server, stalled) = setup_stalled_dial(BgpPeerConfig::default()).await;
+    let mut accepted = peer.connect_again(&server).await;
+    read_open_soon(&mut accepted).await;
+    let mut dialed = stalled.complete().await;
+    poll_collision_event(&server, metrics::COLLISION_DETECTED_COUNT).await;
+
+    let _newer = peer.connect_again(&server).await;
+    assert_conn_closed(&mut dialed).await;
+    poll_collision_event(&server, metrics::COLLISION_CANDIDATE_DROPPED_COUNT).await;
+}
+
+/// Our dial goes on when the peer's connection is lost, and the session comes up
+/// on it. A bad message header is answered with a NOTIFICATION first, but before
+/// our OPEN only with send-notification-without-open (RFC 4271 Section 8.2.2).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_accepted_lost_while_dialing() {
+    let cease = build_raw_notification(6, 7, &[], None);
+    let bad_header = build_raw_message([0; 16], None, 4, &[]);
+    // (DelayOpen, send-notification-without-open, sent before the close, we
+    // answer with a NOTIFICATION)
+    let cases: [(Option<u64>, bool, &[u8], bool); 7] = [
+        (None, false, &[], false),
+        (None, false, &cease, false),
+        (None, false, &bad_header, true),
+        (Some(2), false, &[], false),
+        (Some(2), false, &cease, false),
+        (Some(2), false, &bad_header, false),
+        (Some(2), true, &bad_header, true),
+    ];
+    for (delay_open_time_secs, send_notification_without_open, last_msg, notified) in cases {
+        let (mut peer, server, stalled) = setup_stalled_dial(BgpPeerConfig {
+            delay_open_time_secs,
+            send_notification_without_open,
+            ..Default::default()
+        })
+        .await;
+        // The second connection may arrive before the first one is lost.
+        let mut first = peer.connect_again(&server).await;
+        let second = peer.connect_again(&server).await;
+        first.send_raw(last_msg).await;
+        if notified {
+            if delay_open_time_secs.is_none() {
+                read_open_soon(&mut first).await;
+            }
+            assert_eq!(
+                first.read_notification().await.error(),
+                &BgpError::MessageHeaderError(MessageHeaderError::ConnectionNotSynchronized)
+            );
+        } else if last_msg == bad_header {
+            assert_closed_without_notification(first.stream.as_mut().unwrap()).await;
+        }
+        drop(first);
+        drop(second);
+
+        peer.stream = Some(stalled.complete().await);
+        read_open_soon(&mut peer).await;
+        peer.send_open(65002, Ipv4Addr::new(3, 3, 3, 3), 300).await;
+        peer.read_keepalive().await;
+        peer.send_keepalive().await;
+        poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    }
 }
 
 /// RFC 4271 6.8: the peer's first OPEN resolves the collision; higher BGP ID
