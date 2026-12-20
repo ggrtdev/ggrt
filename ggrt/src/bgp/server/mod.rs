@@ -636,6 +636,7 @@ pub(crate) mod test_helpers {
             .map(|route| match &route.key {
                 RouteKey::Prefix(prefix) => prefix.to_string(),
                 RouteKey::LinkState(nlri) => format!("{nlri:?}"),
+                RouteKey::Evpn(nlri) => nlri.to_string(),
             })
             .collect();
         prefixes.sort();

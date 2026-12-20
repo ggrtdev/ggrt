@@ -39,6 +39,7 @@ impl std::error::Error for AfiSafiError {}
 pub enum Afi {
     Ipv4 = 1,
     Ipv6 = 2,
+    L2vpn = 25,
     LinkState = 16388,
 }
 
@@ -60,6 +61,7 @@ impl fmt::Display for Afi {
         match self {
             Afi::Ipv4 => write!(f, "IPv4"),
             Afi::Ipv6 => write!(f, "IPv6"),
+            Afi::L2vpn => write!(f, "L2VPN"),
             Afi::LinkState => write!(f, "LinkState"),
         }
     }
@@ -72,6 +74,7 @@ impl TryFrom<u16> for Afi {
         match value {
             1 => Ok(Afi::Ipv4),
             2 => Ok(Afi::Ipv6),
+            25 => Ok(Afi::L2vpn),
             16388 => Ok(Afi::LinkState),
             _ => Err(AfiSafiError {
                 kind: "AFI",
@@ -88,8 +91,9 @@ impl FromStr for Afi {
         match s {
             "ipv4" => Ok(Afi::Ipv4),
             "ipv6" => Ok(Afi::Ipv6),
+            "l2vpn" => Ok(Afi::L2vpn),
             "ls" => Ok(Afi::LinkState),
-            _ => Err(format!("expected ipv4|ipv6|ls, got '{}'", s)),
+            _ => Err(format!("expected ipv4|ipv6|l2vpn|ls, got '{}'", s)),
         }
     }
 }
@@ -100,6 +104,7 @@ impl Afi {
         match self {
             Afi::Ipv4 => "ipv4",
             Afi::Ipv6 => "ipv6",
+            Afi::L2vpn => "l2vpn",
             Afi::LinkState => "ls",
         }
     }
@@ -112,6 +117,7 @@ pub enum Safi {
     Unicast = 1,
     Multicast = 2,
     MplsLabel = 4,
+    Evpn = 70,
     LinkState = 71,
     LinkStateVpn = 72,
 }
@@ -136,6 +142,7 @@ impl fmt::Display for Safi {
             Safi::Unicast => write!(f, "Unicast"),
             Safi::Multicast => write!(f, "Multicast"),
             Safi::MplsLabel => write!(f, "MPLS-labeled"),
+            Safi::Evpn => write!(f, "EVPN"),
             Safi::LinkState => write!(f, "LinkState"),
             Safi::LinkStateVpn => write!(f, "LinkState-VPN"),
         }
@@ -150,10 +157,11 @@ impl FromStr for Safi {
             "unicast" => Ok(Safi::Unicast),
             "multicast" => Ok(Safi::Multicast),
             "mpls-label" => Ok(Safi::MplsLabel),
+            "evpn" => Ok(Safi::Evpn),
             "link-state" => Ok(Safi::LinkState),
             "link-state-vpn" => Ok(Safi::LinkStateVpn),
             _ => Err(format!(
-                "expected unicast|multicast|mpls-label|link-state|link-state-vpn, got '{}'",
+                "expected unicast|multicast|mpls-label|evpn|link-state|link-state-vpn, got '{}'",
                 s
             )),
         }
@@ -167,6 +175,7 @@ impl Safi {
             Safi::Unicast => "unicast",
             Safi::Multicast => "multicast",
             Safi::MplsLabel => "mpls-label",
+            Safi::Evpn => "evpn",
             Safi::LinkState => "link-state",
             Safi::LinkStateVpn => "link-state-vpn",
         }
@@ -181,6 +190,7 @@ impl TryFrom<u8> for Safi {
             1 => Ok(Safi::Unicast),
             2 => Ok(Safi::Multicast),
             4 => Ok(Safi::MplsLabel),
+            70 => Ok(Safi::Evpn),
             71 => Ok(Safi::LinkState),
             72 => Ok(Safi::LinkStateVpn),
             _ => Err(AfiSafiError {
@@ -233,6 +243,7 @@ pub fn is_supported_family(afi: Afi, safi: Safi) -> bool {
     matches!(
         (afi, safi),
         (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)
+            | (Afi::L2vpn, Safi::Evpn)
             | (Afi::LinkState, Safi::LinkState | Safi::LinkStateVpn)
     )
 }

@@ -215,6 +215,7 @@ pub(crate) mod test_helpers {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         })
     }

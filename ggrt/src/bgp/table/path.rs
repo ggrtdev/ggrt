@@ -16,6 +16,7 @@ use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
 use crate::bgp::wire::comm::{Community, LLGR_STALE};
+use crate::bgp::wire::evpn_nlri::EvpnAttrs;
 use crate::bgp::wire::ls_attr::LsAttr;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::AfiSafiMask;
@@ -61,6 +62,9 @@ pub struct PathAttrs {
     pub ls_attr: Option<Box<LsAttr>>,
     /// RFC 9012: Tunnel Encapsulation attribute (type 23)
     pub tunnel_encap: Option<Arc<TunnelEncap>>,
+    /// ESI, labels and gateway of an EVPN route: in the NLRI, but not part of
+    /// the route key.
+    pub evpn_attrs: Option<Box<EvpnAttrs>>,
     /// RFC 4271 Section 5: type codes of recognized optional transitive
     /// attributes received with Partial set.
     pub partial_attrs: ThinVec<u8>,
@@ -94,6 +98,7 @@ impl PathAttrs {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         }
     }
@@ -269,6 +274,7 @@ impl Path {
             cluster_list: update_msg.cluster_list().unwrap_or_default().into(),
             ls_attr: update_msg.ls_attr().map(Box::new),
             tunnel_encap: update_msg.tunnel_encap().map(Arc::new),
+            evpn_attrs: None,
             partial_attrs: update_msg.partial_attrs().into(),
         }))
     }
@@ -688,6 +694,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         })
     }
@@ -1248,6 +1255,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         });
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
@@ -1262,7 +1270,7 @@ mod tests {
         assert!(path.atomic_aggregate());
 
         // Missing required attrs -> None
-        let empty_update = UpdateMessage::new_withdraw(vec![], DEFAULT_FORMAT);
+        let empty_update = UpdateMessage::new_withdraw(vec![], vec![], DEFAULT_FORMAT);
         assert!(Path::from_update_msg(&empty_update, NlriField::Classic, source, false).is_none());
     }
 

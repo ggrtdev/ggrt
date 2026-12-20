@@ -59,9 +59,10 @@ fn matches_known(entries: &[String], id: &str) -> bool {
 }
 
 /// The families we can negotiate. Others never reach the UPDATE decoder.
-const SUPPORTED_FAMILIES: [(Afi, Safi); 4] = [
+const SUPPORTED_FAMILIES: [(Afi, Safi); 5] = [
     (Afi::Ipv4, Safi::Unicast),
     (Afi::Ipv6, Safi::Unicast),
+    (Afi::L2vpn, Safi::Evpn),
     (Afi::LinkState, Safi::LinkState),
     (Afi::LinkState, Safi::LinkStateVpn),
 ];

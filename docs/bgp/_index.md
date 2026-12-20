@@ -5,7 +5,7 @@ sidebar:
   open: true
 ---
 
-`ggrtd` runs BGP when `ggrt.conf` has a `service bgp` block. It speaks BGP-4 for IPv4, IPv6 and BGP-LS.
+`ggrtd` runs BGP when `ggrt.conf` has a `service bgp` block. It speaks BGP-4 for IPv4, IPv6, EVPN and BGP-LS.
 
 - [Design](design.md): how BGP works inside.
 - [Configuration](configuration.md): server settings, peers and originated routes.

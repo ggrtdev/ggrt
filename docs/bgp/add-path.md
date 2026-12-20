@@ -36,8 +36,8 @@ peer route-server {
 | `add-path-receive` | peer | Accept several paths per prefix. Default `false`. |
 | `add-path-send` | peer or `family` block | `all` sends every path. `disabled`, the default, sends only the best one. A family's own setting comes before the peer's. |
 
-ADD-PATH is offered for IPv4 and IPv6 only. BGP-LS routes are sent and received
-without path IDs.
+ADD-PATH is offered for IPv4 and IPv6 only. BGP-LS and EVPN routes are sent and
+received without path IDs.
 
 ## Behavior
 

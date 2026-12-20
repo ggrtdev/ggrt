@@ -68,6 +68,9 @@ For gRPC calls and the internal requests behind them:
 - Put imports at the top of the file, not inline, and don't use fully
   qualified paths instead of imports. Imports used only by tests go at the
   top of the test module.
+- Don't be afraid of a large change if it is the right one. Don't pick a design
+  because its diff is smaller. When a function needs a new argument, add it and
+  change all callers. Don't add a wrapper to avoid touching them.
 
 ## Comments
 

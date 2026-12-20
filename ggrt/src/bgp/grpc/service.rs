@@ -116,6 +116,7 @@ fn ls_description(key: &RouteKey) -> String {
     match key {
         RouteKey::LinkState(nlri) => format!("LS {:?}", nlri.nlri_type),
         RouteKey::Prefix(prefix) => prefix.to_string(),
+        RouteKey::Evpn(nlri) => nlri.to_string(),
     }
 }
 

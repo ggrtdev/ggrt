@@ -14,8 +14,8 @@ tunnels, and policy can match, add and remove them.
 
 ## What ggrt Supports
 
-- The Tunnel Encapsulation attribute on IPv4 and IPv6 unicast routes, with
-  these tunnel types:
+- The Tunnel Encapsulation attribute on IPv4 unicast, IPv6 unicast and EVPN
+  routes, with these tunnel types:
 
   | Type | Name |
   |---|---|
@@ -45,7 +45,7 @@ and policy can't name them.
 
 Not supported:
 
-- Labeled unicast, VPN and EVPN routes. ggrt doesn't carry these families.
+- Labeled unicast and VPN routes. ggrt doesn't carry these families.
 - The old Encapsulation SAFI (7, RFC 5512). RFC 9012 deprecates it.
 - Forwarding into tunnels. ggrt doesn't create tunnel interfaces or
   install tunnel routes in the kernel, and the attribute doesn't affect
@@ -149,6 +149,7 @@ service bgp {
     rr-client true
     tunnel-encap-accept true
     tunnel-encap-send true
+    family l2vpn evpn {}
   }
 
   peer leaf2 {
@@ -157,6 +158,7 @@ service bgp {
     rr-client true
     tunnel-encap-accept true
     tunnel-encap-send true
+    family l2vpn evpn {}
   }
 }
 ```

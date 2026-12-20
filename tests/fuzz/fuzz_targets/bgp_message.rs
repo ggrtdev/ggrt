@@ -26,7 +26,7 @@
 
 use ggrt::bgp::table::{Path, RouteSource};
 use ggrt::bgp::wire::msg::{BgpMessage, MessageFormat};
-use ggrt::bgp::wire::msg_update::{NlriField, UpdateMessage};
+use ggrt::bgp::wire::msg_update::{attr_type_code, NlriField, UpdateMessage};
 use ggrt_fuzz::{check, decode_update, full, hex, prefix_set};
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
@@ -56,6 +56,12 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
         "ls_withdrawn",
         first.ls_withdrawn_list(),
         second.ls_withdrawn_list(),
+    );
+    same("evpn_nlri", first.evpn_nlri_list(), second.evpn_nlri_list());
+    same(
+        "evpn_withdrawn",
+        first.evpn_withdrawn_list(),
+        second.evpn_withdrawn_list(),
     );
     same("origin", first.origin(), second.origin());
     same("as_path", first.as_path(), second.as_path());
@@ -154,6 +160,18 @@ fuzz_target!(|data: &[u8]| {
     let Ok(msg) = BgpMessage::from_bytes(msg_type, body.to_vec(), &input, fmt, &[]) else {
         return;
     };
+    if let BgpMessage::Update(update) = &msg {
+        // Treat-as-withdraw gives an MP_UNREACH_NLRI per family. We never send
+        // that, and a second one is malformed (RFC 7606 Section 3(g)).
+        let mp_unreach_num = update
+            .path_attributes()
+            .iter()
+            .filter(|attr| attr.type_code() == attr_type_code::MP_UNREACH_NLRI)
+            .count();
+        if mp_unreach_num > 1 {
+            return;
+        }
+    }
     let out = msg.serialize();
     check!(
         "short",

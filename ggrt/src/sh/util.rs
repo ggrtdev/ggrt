@@ -12,19 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use ggrt::conf::bgp::{Afi, Safi};
+
 pub fn parse_afi(arg: Option<&String>) -> Option<u32> {
-    arg.and_then(|s| match s.to_lowercase().as_str() {
-        "ipv4" => Some(1),
-        "ipv6" => Some(2),
-        "ls" => Some(16388),
-        _ => None,
-    })
+    let afi: Afi = arg?.to_lowercase().parse().ok()?;
+    Some(afi as u32)
 }
 
 pub fn parse_safi(arg: Option<&String>) -> Option<u32> {
-    arg.and_then(|s| match s.to_lowercase().as_str() {
-        "unicast" => Some(1),
-        "multicast" => Some(2),
-        _ => None,
-    })
+    let safi: Safi = arg?.to_lowercase().parse().ok()?;
+    Some(safi as u32)
 }
