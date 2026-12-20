@@ -202,6 +202,7 @@ pub(super) fn read_attr_mp_unreach_nlri(
         safi,
         withdrawn_routes,
         ls_withdrawn,
+        is_eor: nlri_bytes.is_empty(),
     })
 }
 
@@ -631,6 +632,7 @@ mod tests {
             safi: Safi::LinkState,
             withdrawn_routes: vec![],
             ls_withdrawn: ls_entries,
+            is_eor: false,
         };
 
         let unreach_bytes = write_attr_mp_unreach_nlri(&mp_unreach);
