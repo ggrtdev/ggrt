@@ -28,14 +28,15 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout_at, Instant};
 
-/// Counts per family, BGP-LS under SAFI 71. Zero counts included.
+/// Counts per family. Zero counts included.
 fn labeled(counts: PerFamily<usize>) -> Vec<(AfiSafi, usize)> {
     vec![
         (AfiSafi::new(Afi::Ipv4, Safi::Unicast), counts.ipv4_unicast),
         (AfiSafi::new(Afi::Ipv6, Safi::Unicast), counts.ipv6_unicast),
+        (AfiSafi::new(Afi::LinkState, Safi::LinkState), counts.ls),
         (
-            AfiSafi::new(Afi::LinkState, Safi::LinkState),
-            counts.link_state,
+            AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn),
+            counts.ls_vpn,
         ),
         (AfiSafi::new(Afi::L2vpn, Safi::Evpn), counts.l2vpn_evpn),
     ]

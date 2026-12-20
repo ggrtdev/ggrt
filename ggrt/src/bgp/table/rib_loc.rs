@@ -124,6 +124,7 @@ mod tests {
     use crate::bgp::wire::mp::Safi;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
+    use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::conf::bgp::Asn;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::collections::HashMap;
@@ -1225,6 +1226,27 @@ mod tests {
         let key2 = ls_key(nlri2);
         let path3 = create_test_path(test_peer_ip(), test_bgp_id());
         assert!(!loc_rib.announce_path(key2, path3));
+    }
+
+    #[test]
+    fn test_max_ls_entries_caps_ls_and_ls_vpn_together() {
+        let ls = ls_key(test_ls_nlri(1));
+        let mut vpn_nlri = test_ls_nlri(1);
+        vpn_nlri.route_distinguisher = Some(RouteDistinguisher([0, 0, 0xfd, 0xea, 0, 0, 0, 1]));
+        let ls_vpn = ls_key(vpn_nlri);
+
+        for (first, second) in [(&ls, &ls_vpn), (&ls_vpn, &ls)] {
+            let mut loc_rib = Rib::new(LocRibConfig {
+                max_ls_entries: 1,
+                ..Default::default()
+            });
+            let path = create_test_path(test_peer_ip(), test_bgp_id());
+            assert!(loc_rib.announce_path(first.clone(), path.clone()));
+            assert!(
+                !loc_rib.announce_path(second.clone(), path),
+                "{second:?} accepted after {first:?}"
+            );
+        }
     }
 
     #[test]
