@@ -49,7 +49,7 @@ service bgp {
 | `selection-deferral-time` | The longest we wait for our peers' routes after we restart, in seconds (default 120). It matters only with `service krib`, when our routes from before are still in the kernel. |
 | `graceful-restart` in a peer | |
 | `enabled` | Default `true`. |
-| `restart-time` | How long the peer should keep our routes, in seconds (default 120, at most 4095). |
+| `restart-time` | How long the peer should keep our routes, in seconds (default 120, at most 4095). [Without krib](#without-krib), it keeps only those of `llgr` families. |
 | `llgr` in a peer, or in `service bgp` for every peer without its own | |
 | `enabled` | Default `true`. LLGR needs graceful restart. |
 | `stale-time` | How long to keep stale routes, in seconds. |
@@ -156,10 +156,20 @@ Speaker, and defer route selection until our peers have sent their routes
   reboot, we skip all of this: we set neither bit, and install and advertise
   routes as they come in.
 
+### Without krib
+
+Without `service krib` there is nothing in the kernel to preserve, so we only
+help peers that restart. Our OPEN lists no address family for graceful restart
+(RFC 4724 Section 4), and peers drop our routes as soon as the session goes down.
+
+The same goes for families that krib doesn't install, like link-state. Families
+in the `llgr` block are the exception: peers keep those for `restart-time`, then
+for `stale-time`.
+
 ### When only a session drops
 
-When the session comes back, we set F but not R: we didn't restart, and our routes
-are still in the kernel (RFC 4724 Section 4.2). Some implementations set F
-only after a restart. We chose to set it here too, so that the peer keeps using
-our routes when it reconnects. With F at 0 it would drop them until we send them
-again.
+With `service krib`, when the session comes back, we set F but not R: we didn't
+restart, and our routes are still in the kernel (RFC 4724 Section 4.2). Some
+implementations set F only after a restart. We chose to set it here too, so that
+the peer keeps using our routes when it reconnects. With F at 0 it would drop
+them until we send them again.

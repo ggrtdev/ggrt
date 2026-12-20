@@ -57,6 +57,8 @@ fn llgr_to_entries(config: &LlgrConfig, restart_flags: RestartFlags) -> Vec<Llgr
 struct RestartFlags {
     /// Restart State (R) bit.
     restarting: bool,
+    /// Address families whose forwarding state we can preserve when we restart.
+    preservable_afi_safis: AfiSafiMask,
     /// Address families with the Forwarding State (F) bit.
     preserved_afi_safis: AfiSafiMask,
 }
@@ -88,10 +90,23 @@ fn build_optional_params(
     // Enhanced Route Refresh (RFC 7313)
     caps.push(Capability::new_enhanced_route_refresh());
 
-    // Graceful Restart (RFC 4724) if enabled
+    // RFC 9494: LLGR from resolved config
+    let llgr_entries = llgr
+        .as_ref()
+        .map(|config| llgr_to_entries(config, restart_flags))
+        .unwrap_or_default();
+
+    // Graceful Restart (RFC 4724 Section 3) if enabled, with the AFI/SAFIs whose
+    // forwarding state we can preserve and those with a nonzero LLGR stale time.
     if config.graceful_restart.enabled {
         let families: Vec<_> = afi_safis
             .iter()
+            .filter(|afi_safi| {
+                restart_flags.preservable_afi_safis.contains(afi_safi)
+                    || llgr_entries
+                        .iter()
+                        .any(|entry| entry.afi_safi == **afi_safi && !entry.stale_time.is_zero())
+            })
             .map(|afi_safi| GracefulRestartFamily {
                 afi_safi: *afi_safi,
                 forwarding_preserved: restart_flags.preserved_afi_safis.contains(afi_safi),
@@ -107,11 +122,6 @@ fn build_optional_params(
     // Four-Octet ASN (RFC 6793) - always advertised
     caps.push(Capability::new_four_octet_asn(asn));
 
-    // RFC 9494: LLGR from resolved config
-    let llgr_entries = llgr
-        .as_ref()
-        .map(|config| llgr_to_entries(config, restart_flags))
-        .unwrap_or_default();
     if !llgr_entries.is_empty() {
         caps.push(Capability::new_llgr(&llgr_entries));
     }
@@ -248,21 +258,24 @@ impl Peer {
     /// before, so the kernel must have kept them over the restart. Later, it
     /// holds routes from this run, which are in the kernel if krib installs.
     fn restart_flags(&self) -> RestartFlags {
+        // The kernel keeps the routes that krib installs.
+        let preservable_afi_safis = if self.krib.installs_routes() {
+            AfiSafiMask::NONE
+                .with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast))
+                .with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast))
+        } else {
+            AfiSafiMask::NONE
+        };
         if self.had_session() {
-            let preserved_afi_safis = if self.krib.installs_routes() {
-                AfiSafiMask::NONE
-                    .with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast))
-                    .with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast))
-            } else {
-                AfiSafiMask::NONE
-            };
             return RestartFlags {
                 restarting: false,
-                preserved_afi_safis,
+                preservable_afi_safis,
+                preserved_afi_safis: preservable_afi_safis,
             };
         }
         RestartFlags {
             restarting: !self.preserved_afi_safis.is_empty(),
+            preservable_afi_safis,
             preserved_afi_safis: self.preserved_afi_safis,
         }
     }
@@ -775,6 +788,7 @@ mod tests {
         let router_id = Ipv4Addr::new(1, 1, 1, 1);
         let restart_flags = RestartFlags {
             restarting: false,
+            preservable_afi_safis: AfiSafiMask::NONE,
             preserved_afi_safis: AfiSafiMask::NONE,
         };
         create_open_message(
@@ -878,6 +892,7 @@ mod tests {
         for (restarting, preserved_afi_safis, expected) in cases {
             let restart_flags = RestartFlags {
                 restarting,
+                preservable_afi_safis: ipv4.with(&families[1]),
                 preserved_afi_safis,
             };
             let router_id = Ipv4Addr::new(1, 1, 1, 1);
@@ -1100,6 +1115,81 @@ mod tests {
         assert_eq!(llgr.entries[0].afi_safi, ipv4_unicast);
         assert!(!llgr.entries[0].forwarding_preserved);
         assert_eq!(llgr.entries[0].stale_time.get(), 3600);
+    }
+
+    #[test]
+    fn test_graceful_restart_capability_families() {
+        let ipv4_unicast = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
+        let ipv6_unicast = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
+        let link_state = AfiSafi::new(Afi::LinkState, Safi::LinkState);
+        let llgr = |afi_safi, stale_time| {
+            Some(LlgrConfig {
+                enabled: true,
+                stale_time: StaleTime::new(stale_time),
+                afi_safis: Some(vec![afi_safi]),
+            })
+        };
+        let none = AfiSafiMask::NONE;
+        let unicast = none.with(&ipv4_unicast).with(&ipv6_unicast);
+
+        // (name, families we can preserve, llgr, expected GR families)
+        let cases = vec![
+            ("no llgr", none, None, vec![]),
+            (
+                "llgr ipv4",
+                none,
+                llgr(ipv4_unicast, 3600),
+                vec![ipv4_unicast],
+            ),
+            ("llgr stale time 0", none, llgr(ipv4_unicast, 0), vec![]),
+            (
+                "preservable",
+                unicast,
+                None,
+                vec![ipv4_unicast, ipv6_unicast],
+            ),
+            (
+                "preservable, llgr link-state",
+                unicast,
+                llgr(link_state, 3600),
+                vec![ipv4_unicast, ipv6_unicast, link_state],
+            ),
+        ];
+
+        let config = PeerConfig {
+            afi_safis: vec![
+                AfiSafiConfig::new(Afi::Ipv4, Safi::Unicast),
+                AfiSafiConfig::new(Afi::Ipv6, Safi::Unicast),
+                AfiSafiConfig::new(Afi::LinkState, Safi::LinkState),
+            ],
+            ..PeerConfig::default()
+        };
+        for (name, preservable_afi_safis, llgr, expected) in cases {
+            let restart_flags = RestartFlags {
+                restarting: false,
+                preservable_afi_safis,
+                preserved_afi_safis: none,
+            };
+            let open_msg = create_open_message(
+                Asn::new(65001).unwrap(),
+                HoldTime::default(),
+                Ipv4Addr::new(1, 1, 1, 1),
+                &config,
+                &llgr,
+                restart_flags,
+            );
+            let caps = extract_capabilities(&open_msg);
+            let gr = caps.graceful_restart.expect("should have GR capability");
+            assert!(!gr.restart_state, "{name}");
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|afi_safi| GracefulRestartFamily {
+                    afi_safi,
+                    forwarding_preserved: false,
+                })
+                .collect();
+            assert_eq!(gr.families, expected, "{name}");
+        }
     }
 
     /// OPEN message roundtrip: encode -> decode -> extract_capabilities.

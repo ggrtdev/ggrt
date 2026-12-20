@@ -1511,29 +1511,13 @@ async fn test_hard_reset_peer_not_found() {
     );
 }
 
+/// Without krib, a killed server's routes are dropped by its peer at once, with
+/// or without GR (RFC 4724 Section 4).
 #[tokio::test]
 async fn test_graceful_restart() {
-    struct TestCase {
-        name: &'static str,
-        gr_enabled: bool,
-        expect_routes_retained: bool,
-    }
-
-    let test_cases = vec![
-        TestCase {
-            name: "configured peer with GR",
-            gr_enabled: true,
-            expect_routes_retained: true,
-        },
-        TestCase {
-            name: "configured peer without GR",
-            gr_enabled: false,
-            expect_routes_retained: false,
-        },
-    ];
-
-    for tc in test_cases {
-        let gr_restart_time_secs = 3;
+    for gr_enabled in [true, false] {
+        // Longer than poll_route_withdrawal waits
+        let gr_restart_time_secs = 600;
 
         // Create two servers with short hold timer for faster disconnect detection
         let mut server1 = start_test_server(bgp_config(
@@ -1553,7 +1537,7 @@ async fn test_graceful_restart() {
         .await;
 
         // Configure server2 as a passive peer
-        let s2_session_config = if tc.gr_enabled {
+        let s2_session_config = if gr_enabled {
             Some(SessionConfig {
                 graceful_restart: Some(ggrt::bgp::grpc::proto::GracefulRestartConfig {
                     enabled: Some(true),
@@ -1577,7 +1561,7 @@ async fn test_graceful_restart() {
             .await
             .unwrap();
 
-        let s1_session_config = if tc.gr_enabled {
+        let s1_session_config = if gr_enabled {
             session_config_with_gr_timer(gr_restart_time_secs)
         } else {
             // Disable GR
@@ -1630,62 +1614,9 @@ async fn test_graceful_restart() {
         // Kill server1
         server1.kill();
 
-        if tc.expect_routes_retained {
-            // For GR: peer goes to Idle but stays in HashMap
-            poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
+        poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
 
-            // Routes should be retained during GR timer
-            poll_while(
-                || async {
-                    let Ok(routes) = server2
-                        .client
-                        .list_routes(ListRoutesRequest::default())
-                        .await
-                    else {
-                        return false;
-                    };
-                    routes.len() == 1
-                },
-                Duration::from_secs(1),
-                &format!("{}: routes should be retained during GR timer", tc.name),
-            )
-            .await;
-
-            // After GR timer, routes withdrawn
-            poll_until_with_timeout(
-                || async {
-                    let Ok(routes) = server2
-                        .client
-                        .list_routes(ListRoutesRequest::default())
-                        .await
-                    else {
-                        return false;
-                    };
-                    routes.is_empty()
-                },
-                &format!(
-                    "{}: timeout waiting for route withdrawal after GR timer",
-                    tc.name
-                ),
-                Duration::from_secs(5), // 3s GR timer + 2s buffer
-            )
-            .await;
-
-            // Peer should still exist in Idle state (configured peers stay)
-            poll_peers(&server2, vec![server1.to_peer(BgpState::Idle)]).await;
-        } else {
-            // No GR: Wait for peer to detect disconnect and routes to be withdrawn
-            // Configured peer goes to Idle
-            poll_peers_with_timeout(
-                &server2,
-                vec![server1.to_peer(BgpState::Idle)],
-                Duration::from_secs(4),
-            )
-            .await;
-
-            // Routes should be withdrawn immediately
-            poll_route_withdrawal(&[&server2]).await;
-        }
+        poll_route_withdrawal(&[&server2]).await;
 
         server2.kill();
     }
