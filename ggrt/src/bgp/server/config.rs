@@ -50,6 +50,7 @@ use crate::net::IpNetwork;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -288,8 +289,8 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     let ValidatedConfig { config, policy_ctx } = validated;
     server.config_body = body;
     let old_config = server.config.clone();
-    server.policy_ctx = policy_ctx;
-    let refresh_peer_ips = server.reconfigure_peers(&config).await;
+    let old_policy_ctx = mem::replace(&mut server.policy_ctx, policy_ctx);
+    let mut refresh_peer_ips = server.reconfigure_peers(&config).await;
     server
         .reconfigure_originate_routes(&old_config, &config)
         .await;
@@ -309,17 +310,27 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
         server.telemetry.set_sink(build_telemetry_sink(&config));
     }
 
-    let policies_changed = old_config.policy_definitions != config.policy_definitions
-        || old_config.defined_sets != config.defined_sets;
-    server.config = config;
-    let peers = if policies_changed {
-        server.peers.keys().copied().collect()
-    } else {
-        refresh_peer_ips
-    };
-    if !peers.is_empty() {
-        refresh_peers(server, &peers).await;
+    for peer_ip in server.peers.keys() {
+        let uses_changed_policy = config
+            .find_peer(*peer_ip)
+            .is_some_and(|peer| peer_policies_changed(peer, &old_policy_ctx, &server.policy_ctx));
+        if uses_changed_policy && !refresh_peer_ips.contains(peer_ip) {
+            refresh_peer_ips.push(*peer_ip);
+        }
     }
+    server.config = config;
+    if !refresh_peer_ips.is_empty() {
+        refresh_peers(server, &refresh_peer_ips).await;
+    }
+}
+
+/// Whether a policy of `peer`, or a defined set in it, differs between
+/// `old` and `new`.
+fn peer_policies_changed(peer: &PeerConfig, old: &PolicyContext, new: &PolicyContext) -> bool {
+    peer.afi_safis
+        .iter()
+        .flat_map(|family| family.import_policy.iter().chain(&family.export_policy))
+        .any(|name| old.policies.get(name) != new.policies.get(name))
 }
 
 /// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
@@ -980,16 +991,95 @@ fn round_trip_ext_comm(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::server::test_helpers::peer_info;
     use crate::bgp::wire::comm::NO_EXPORT;
     use crate::bgp::wire::comm_ext::from_encapsulation;
     use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::{Asn, TelemetryConfig};
+    use crate::conf::lang;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
     use AsPathSegmentType::{AsSequence, AsSet};
+
+    #[tokio::test]
+    async fn test_commit_refreshes_peers_of_changed_policies() {
+        // 10.0.0.1 uses `customer` on import, 10.0.0.2 uses `upstream` on export.
+        const CONF: &str = r#"service bgp {
+  asn 65000
+  router-id 1.1.1.1
+  prefix-list customer-nets {
+    10.1.0.0/16
+  }
+  policy customer {
+    statement nets {
+      match prefix-set customer-nets
+      set med 1
+      accept
+    }
+  }
+  policy upstream {
+    default {
+      set med 2
+      accept
+    }
+  }
+  policy unused {
+    default {
+      set med 3
+      accept
+    }
+  }
+  peer 10.0.0.1 {
+    addr 10.0.0.1
+    remote-as 65000
+    family ipv4 unicast {
+      import policy customer
+    }
+  }
+  peer 10.0.0.2 {
+    addr 10.0.0.2
+    remote-as 65000
+    family ipv4 unicast {
+      export policy upstream
+    }
+  }
+}
+"#;
+        // (name, text to replace, replacement, peers refreshed)
+        let cases: [(&str, &str, &str, &[&str]); 4] = [
+            ("unused policy", "med 3", "med 30", &[]),
+            ("import policy", "med 1", "med 10", &["10.0.0.1"]),
+            ("export policy", "med 2", "med 20", &["10.0.0.2"]),
+            ("prefix list", "10.1.0.0", "10.10.0.0", &["10.0.0.1"]),
+        ];
+        let body = |text: &str| lang::parse(text).unwrap().bgp().unwrap().clone();
+        for (name, from, to, expected) in cases {
+            let config = BgpConfig::from_conf_str(CONF).unwrap();
+            let mut server = BgpServer::from_config(config).unwrap();
+            for peer_ip in ["10.0.0.1", "10.0.0.2"] {
+                // It holds no policies until a refresh builds them.
+                let mut peer = peer_info();
+                peer.conn.asn = Asn::new(65000);
+                server.peers.insert(peer_ip.parse().unwrap(), peer);
+            }
+
+            commit_config(&mut server, body(&CONF.replace(from, to)))
+                .await
+                .unwrap();
+
+            let mut refreshed: Vec<String> = server
+                .peers
+                .iter()
+                .filter(|(_, peer)| !peer.import_policies.is_empty())
+                .map(|(peer_ip, _)| peer_ip.to_string())
+                .collect();
+            refreshed.sort();
+            assert_eq!(refreshed, expected, "{name}");
+        }
+    }
 
     #[test]
     fn test_session_effect() {
