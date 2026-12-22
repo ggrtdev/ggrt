@@ -30,6 +30,12 @@ tunnels, and policy can match, add and remove them.
 - The Encapsulation extended community (`encapsulation:<type>` in config,
   `encap:<name>(<type>)` or `encap:<type>` in ggsh): a tunnel of that type
   to the route's next hop, with no other parameters.
+- The Router's MAC extended community (`router-mac:<mac>` in config,
+  `mac:<mac>` in ggsh, RFC 9135 Section 8.1): the MAC address of the
+  advertising router, used with VXLAN and NVGRE tunnels. A VXLAN or NVGRE
+  tunnel can carry a MAC address too; where the two differ, the
+  community's is the one that counts (RFC 9012 Section 4.2). We show both
+  as received.
 - The Color extended community (`color:<N>`) is shown and passed on, and
   policy can match and set it like any extended community.
 
@@ -94,14 +100,24 @@ ones that don't count.
 ## Filtering
 
 The attribute tells routers where to send traffic, so it must not leak out
-of the network it was meant for (RFC 9012 Section 11). By default ggrt
-removes the attribute, whatever tunnels it carries, and the Encapsulation
-extended community, on every session, iBGP included:
+of the network it was meant for (RFC 9012 Section 11). By default we remove
+all tunnel information on every session, iBGP and eBGP:
 
-- from received routes, before anything else looks at them, and
-- from sent routes.
+- the Tunnel Encapsulation attribute, whatever tunnels it carries,
+- the Encapsulation extended community, and
+- the Router's MAC extended community.
 
-Turn it on per peer:
+We remove it from received routes, before anything else looks at them, and
+from sent routes.
+
+This is more than RFC 9012 Section 11 requires. It asks for filtering by
+default only on eBGP sessions, and only for the attribute and the
+Encapsulation community. We chose to also filter:
+
+- on iBGP, so that each setting has one default for every session, and
+- Router's MAC, because it describes the tunnel like the other two.
+
+To keep tunnel information, turn on both settings per peer:
 
 ```
 peer partner {
@@ -117,8 +133,38 @@ only inside the same administration, for example the ASes of one operator.
 `ggsh show bgp peers <peer>` shows the settings. Route server clients
 (`rs-client`) follow the same rule.
 
+A route reflector or an eBGP spine in a VXLAN fabric needs both settings on
+for each peer. Without them, the leaves lose the Encapsulation and Router's
+MAC communities, which say that a route uses VXLAN and which MAC address to
+send to. For example, a route reflector with two leaves:
+
+```
+service bgp {
+  asn 65000
+  router-id 10.0.0.1
+
+  peer leaf1 {
+    addr 10.0.0.11
+    remote-as 65000
+    rr-client true
+    tunnel-encap-accept true
+    tunnel-encap-send true
+  }
+
+  peer leaf2 {
+    addr 10.0.0.12
+    remote-as 65000
+    rr-client true
+    tunnel-encap-accept true
+    tunnel-encap-send true
+  }
+}
+```
+
 Before this, ggrt treated attribute 23 as an unknown attribute and passed
-it to every peer. Sessions that relied on that need both settings.
+it to every peer. Sessions that relied on that need both settings. The
+same goes for the Router's MAC community, which we used to pass to every
+peer.
 
 ## Adding Tunnels With Policy
 
@@ -156,8 +202,10 @@ originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
 
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
 endpoint of `next-hop` is sent as the Encapsulation extended community, as
-RFC 9012 Section 4.1 requires. See
-[Policy](policy.md) for the match and set clauses.
+RFC 9012 Section 4.1 requires. `set tunnel-encap` leaves the Router's MAC
+community alone: set it with `set ext-community add
+router-mac:02:00:00:00:00:01`. See [Policy](policy.md) for the match and
+set clauses.
 
 `endpoint next-hop` follows the next hop as it is sent: with
 `next-hop-self`, the tunnel ends at this router. ggrt doesn't rewrite

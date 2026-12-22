@@ -902,8 +902,8 @@ async fn test_unknown_optional_attribute_propagation() {
     }
 }
 
-/// RFC 9012 Section 11. Tunnels (the Tunnel Encapsulation attribute and
-/// Encapsulation extended communities) on a route from a peer:
+/// Tunnels (the Tunnel Encapsulation attribute, Encapsulation and Router's MAC
+/// extended communities) on a route from a peer:
 /// - with tunnel-encap-accept, are kept. A malformed one drops the route.
 /// - without it, are removed unread. A malformed one doesn't drop the route.
 ///
@@ -912,7 +912,13 @@ async fn test_unknown_optional_attribute_propagation() {
 async fn test_tunnel_encap_scoping() {
     let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
     let encapsulation = from_encapsulation(7);
-    let ext_comms = [route_target.to_be_bytes(), encapsulation.to_be_bytes()].concat();
+    let router_mac = from_router_mac([0x02, 0, 0, 0, 0, 0x01]);
+    let ext_comms = [
+        route_target.to_be_bytes(),
+        encapsulation.to_be_bytes(),
+        router_mac.to_be_bytes(),
+    ]
+    .concat();
     // IP-in-IP with Tunnel Egress Endpoint 10.0.0.10 (RFC 9012 Section 3.1)
     let valid = vec![0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1, 10, 0, 0, 10];
     // TLV overruns the attribute (RFC 9012 Section 13)
@@ -996,7 +1002,12 @@ async fn test_tunnel_encap_scoping() {
                     &as_path,
                     &attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
                     &attr_local_pref(100),
-                    &build_attr_bytes(flags, attr_type_code::EXTENDED_COMMUNITIES, 16, &ext_comms),
+                    &build_attr_bytes(
+                        flags,
+                        attr_type_code::EXTENDED_COMMUNITIES,
+                        ext_comms.len() as u8,
+                        &ext_comms,
+                    ),
                     &build_attr_bytes(
                         flags,
                         attr_type_code::TUNNEL_ENCAPSULATION,
@@ -1012,7 +1023,7 @@ async fn test_tunnel_encap_scoping() {
         let update = receiver.read_update().await;
         assert_eq!(update.tunnel_encap().is_some(), received, "{name}");
         let expected = if received {
-            vec![route_target, encapsulation]
+            vec![route_target, encapsulation, router_mac]
         } else {
             vec![route_target]
         };

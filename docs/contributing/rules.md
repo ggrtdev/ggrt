@@ -10,6 +10,9 @@ write tests is in [Testing](testing.md).
 
 - Components communicate via messages. No shared state.
 - No duplicate structs.
+- Prefer explicit over implicit config. A setting has one default and means the
+  same on every session. `tunnel-encap-send` is `false` for all peers, not `true`
+  on iBGP and `false` on eBGP.
 
 ## Layout
 
@@ -106,7 +109,10 @@ In comments and docs:
 - Say what happens, not only what doesn't. "We don't wait" leaves the reader
   asking what we do instead.
 - Document a design decision when we differ from what most implementations do:
-  what we chose and why, in a sentence or two. Don't name the others.
+  what we chose and why, in a sentence or two. Don't name the others. Also
+  document it when we go beyond what an RFC requires: we filter tunnel
+  information on iBGP too, and RFC 9012 Section 11 requires that by default only
+  on eBGP.
 - Don't split a feature into many small pages.
 - Draw diagrams in Mermaid, not ASCII, with at most about 10 boxes.
 - Use plain ASCII in docs and comments: write `Section`, not `§`, and `->`, not

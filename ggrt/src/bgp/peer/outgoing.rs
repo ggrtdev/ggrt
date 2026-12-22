@@ -104,8 +104,8 @@ pub struct PeerExportContext<'a> {
     pub capabilities: &'a PeerCapabilities,
     /// RFC 8097: attach RPKI state extended community on export
     pub send_rpki_community: bool,
-    /// RFC 9012 Section 11: send the Tunnel Encapsulation attribute and
-    /// Encapsulation extended communities.
+    /// Send the Tunnel Encapsulation attribute, and the Encapsulation and
+    /// Router's MAC extended communities.
     pub tunnel_encap_send: bool,
 }
 

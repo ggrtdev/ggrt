@@ -37,9 +37,8 @@ impl Peer {
             }
         }
 
-        // RFC 9012 Section 11
         if !self.config.tunnel_encap_accept {
-            update_msg.strip_encapsulation_comms();
+            update_msg.strip_tunnel_comms();
         }
 
         let withdrawn = self.process_withdrawals(&update_msg);

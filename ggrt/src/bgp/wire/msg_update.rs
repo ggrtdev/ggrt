@@ -19,7 +19,7 @@ pub use super::msg_update_types::{
 };
 
 use super::comm::Community;
-use super::comm_ext::is_encapsulation;
+use super::comm_ext::is_tunnel_comm;
 use super::ls_attr::LsAttr;
 use super::ls_nlri::LsNlri;
 use super::mp::{Afi, AfiSafi, Safi};
@@ -266,11 +266,11 @@ impl UpdateMessage {
         });
     }
 
-    /// Remove Encapsulation extended communities (RFC 9012 Section 4.1).
-    pub fn strip_encapsulation_comms(&mut self) {
+    /// Remove Encapsulation and Router's MAC extended communities.
+    pub fn strip_tunnel_comms(&mut self) {
         for attr in &mut self.path_attributes {
             if let PathAttrValue::ExtendedCommunities(comms) = &mut attr.value {
-                comms.retain(|extcomm| !is_encapsulation(*extcomm));
+                comms.retain(|extcomm| !is_tunnel_comm(*extcomm));
             }
         }
     }
