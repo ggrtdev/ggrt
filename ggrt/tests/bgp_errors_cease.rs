@@ -443,6 +443,115 @@ async fn test_max_prefix_terminate_propagates_last_update() {
     poll_route_withdrawal(&[&downstream]).await;
 }
 
+/// With ADD-PATH each path counts toward max-prefix, not each prefix.
+/// Re-sending a path ID replaces it and doesn't count.
+#[tokio::test]
+async fn test_max_prefix_counts_add_path_paths() {
+    // (name, action, expect_cease)
+    let cases = [
+        ("terminate", MaxPrefixAction::Terminate, true),
+        ("discard", MaxPrefixAction::Discard, false),
+    ];
+    for (name, action, expect_cease) in cases {
+        let server = start_test_server(test_config(65001, 1)).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    passive_mode: Some(true),
+                    add_path_receive: Some(true),
+                    max_prefix: Some(MaxPrefixSetting {
+                        limit: 2,
+                        action: action as i32,
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let mut peer = FakePeer::connect_and_handshake(
+            Some("127.0.0.2"),
+            &server,
+            65001,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_addpath_capability_ipv4_unicast(),
+            ]),
+        )
+        .await;
+
+        // Path IDs 1 and 2 of 10.0.0.0/24 fill the limit, path ID 2 again
+        // replaces it, path ID 3 is over the limit.
+        let send = |path_id: u32, nh: Ipv4Addr| {
+            let mut nlri = path_id.to_be_bytes().to_vec();
+            nlri.extend_from_slice(&[24, 10, 0, 0]);
+            build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_empty(),
+                    &attr_nh(nh),
+                    &attr_local_pref(100),
+                ],
+                &nlri,
+                None,
+            )
+        };
+        let paths_with = |nhs: &'static [Ipv4Addr]| {
+            let server = &server;
+            async move {
+                server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                    .is_ok_and(|routes| {
+                        let mut got: Vec<String> = routes
+                            .iter()
+                            .flat_map(|route| &route.paths)
+                            .map(|path| path.next_hop.clone())
+                            .collect();
+                        got.sort();
+                        let want: Vec<String> = nhs.iter().map(|addr| addr.to_string()).collect();
+                        got == want
+                    })
+            }
+        };
+        const NH_1: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
+        const NH_2: Ipv4Addr = Ipv4Addr::new(192, 168, 2, 1);
+        const NH_3: Ipv4Addr = Ipv4Addr::new(192, 168, 3, 1);
+        const NH_4: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
+        peer.send_raw(&send(1, NH_1)).await;
+        peer.send_raw(&send(2, NH_2)).await;
+        peer.send_raw(&send(2, NH_3)).await;
+        poll_until(
+            || paths_with(&[NH_1, NH_3]),
+            &format!("{name}: timeout waiting for path IDs 1 and 2"),
+        )
+        .await;
+
+        peer.send_raw(&send(3, NH_4)).await;
+        if expect_cease {
+            let notif = peer.read_notification().await;
+            assert_eq!(
+                notif.error(),
+                &BgpError::Cease(CeaseSubcode::MaxPrefixesReached),
+                "{name}"
+            );
+            continue;
+        }
+        // Path ID 3 is dropped; a later replacement of path ID 1 applies.
+        peer.send_raw(&send(1, NH_2)).await;
+        poll_until(
+            || paths_with(&[NH_2, NH_3]),
+            &format!("{name}: timeout waiting for path ID 1 to be replaced"),
+        )
+        .await;
+        poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
+    }
+}
+
 /// RemovePeer sends Cease/PeerDeconfigured and closes the connection. During
 /// DelayOpen (Connect/Active) Cease is only sent with SendNOTIFICATIONwithoutOPEN
 /// (RFC 4271 Section 8.2.2).
