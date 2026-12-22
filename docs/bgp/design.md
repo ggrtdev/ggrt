@@ -103,6 +103,9 @@ flowchart LR
   messages left unread still count as received for the hold timer.
 - **A NOTIFICATION** drops the messages still waiting and goes out next. We keep
   trying to send it for 10 seconds, even after the session is closed.
+- **A failed write** only stops sending. We still read what the peer sent before
+  the connection failed, so a NOTIFICATION among it isn't mistaken for a lost
+  connection.
 
 ## Routes
 

@@ -97,23 +97,18 @@ impl Peer {
         Ok(())
     }
 
-    /// Send the queue if MRAI allows. Returns false if the session went down.
-    fn send_queue_if_mrai_open(&mut self) -> bool {
+    /// Send the queue if MRAI allows. Don't disconnect if it fails: that would
+    /// drop messages we received but haven't read yet, maybe a NOTIFICATION.
+    fn send_queue_if_mrai_open(&mut self) {
         let mrai_open = self
             .last_update_sent
             .is_none_or(|sent| sent.elapsed() >= self.mrai_interval);
         if !mrai_open || self.send_queue.is_empty() {
-            return true;
+            return;
         }
         if let Err(e) = self.flush_send_queue() {
-            error!(peer_ip = %self.addr, error = %e, "failed to send queued messages");
-            self.disconnect(
-                true,
-                PeerDownReason::LocalNoNotification(Some(FsmEvent::BgpUpdateReceived)),
-            );
-            return false;
+            debug!(peer_ip = %self.addr, error = %e, "dropped queued messages");
         }
-        true
     }
 
     /// Handle Established state with MRAI rate limiting (RFC 4271 9.2.1.1)
@@ -232,9 +227,7 @@ impl Peer {
                                 continue;
                             }
                             self.send_queue.push(QueuedMessage::Update(update));
-                            if !self.send_queue_if_mrai_open() {
-                                return false;
-                            }
+                            self.send_queue_if_mrai_open();
                         }
                         PeerOp::GetStatistics(response) => {
                             let _ = response.send(self.statistics.clone());
@@ -274,9 +267,7 @@ impl Peer {
                             info!(peer_ip = %peer_ip, ?afi, ?safi, ?subtype, "queued ROUTE_REFRESH");
                             self.send_queue
                                 .push(QueuedMessage::RouteRefresh(refresh_msg.serialize()));
-                            if !self.send_queue_if_mrai_open() {
-                                return false;
-                            }
+                            self.send_queue_if_mrai_open();
                         }
                         PeerOp::HardReset => {
                             info!(peer_ip = %peer_ip, "hard reset requested");
@@ -335,9 +326,7 @@ impl Peer {
                             debug!(peer_ip = %peer_ip, %afi_safi, "SendEndOfRib received");
 
                             self.queue_eor(afi_safi);
-                            if !self.send_queue_if_mrai_open() {
-                                return false;
-                            }
+                            self.send_queue_if_mrai_open();
                         }
                         PeerOp::ManualStart
                         | PeerOp::ManualStartPassive
@@ -372,9 +361,8 @@ impl Peer {
                     // Keepalive timer check
                     if self.fsm.timers.keepalive_timer_expired() {
                         if let Err(e) = self.process_event(&FsmEvent::KeepaliveTimerExpires).await {
-                            error!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
-                            self.disconnect(true, PeerDownReason::LocalNoNotification(Some(FsmEvent::KeepaliveTimerExpires)));
-                            return false;
+                            // Don't disconnect: we may have messages left to read.
+                            debug!(peer_ip = %peer_ip, error = %e, "failed to send keepalive");
                         }
                     }
                 }
@@ -386,9 +374,7 @@ impl Peer {
 
                 // MRAI timer - send the queue
                 _ = sleep_future, if next_send_time.is_some() => {
-                    if !self.send_queue_if_mrai_open() {
-                        return false;
-                    }
+                    self.send_queue_if_mrai_open();
                 }
             }
 
@@ -1200,6 +1186,63 @@ mod tests {
         assert_eq!(updates.len() % 4096, 0);
         assert!(updates.len() < queued.len(), "queued UPDATEs were sent");
         assert_eq!(updates, &queued[..updates.len()]);
+    }
+
+    #[tokio::test]
+    async fn test_established_reads_notification_after_failed_write() {
+        // RFC 4724 Section 4: a NOTIFICATION sent before the connection was
+        // reset still ends the session as one.
+        let notif = NotificationMessage::new(
+            BgpError::Cease(CeaseSubcode::AdministrativeShutdown),
+            vec![],
+        );
+        for keepalive_due in [false, true] {
+            let (mut peer, _peer_op_tx, mut remote, _) = peer_with_full_socket().await;
+            let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+            peer.peer_event_tx = PeerEventSender::new(peer_task_id(), peer_event_tx);
+            if keepalive_due {
+                // Only the KEEPALIVE is written.
+                while peer.peer_op_rx.try_recv().is_ok() {}
+                peer.fsm.timers.keepalive_time = Duration::ZERO;
+            }
+
+            // More messages than the connection's channel holds.
+            for _ in 0..40 {
+                remote
+                    .write_all(&KeepaliveMessage {}.serialize())
+                    .await
+                    .unwrap();
+            }
+            remote.write_all(&notif.serialize()).await.unwrap();
+
+            // Closing with unread data resets the connection.
+            let conn = peer.conn.as_ref().unwrap();
+            conn.write(vec![0; 64]).unwrap();
+            remote.readable().await.unwrap();
+            drop(remote);
+            timeout(Duration::from_secs(5), async {
+                while conn.write(vec![0; 64]).is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("write did not fail");
+
+            timeout(Duration::from_secs(5), peer.handle_established())
+                .await
+                .expect("session did not end");
+
+            let reason = loop {
+                let event = peer_event_rx.try_recv().unwrap();
+                if let PeerEventBody::Disconnected { reason, .. } = event.body {
+                    break reason;
+                }
+            };
+            assert!(
+                matches!(&reason, PeerDownReason::RemoteNotification(got) if *got == notif),
+                "keepalive_due {keepalive_due}: {reason:?}"
+            );
+        }
     }
 
     #[tokio::test]
