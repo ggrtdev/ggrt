@@ -90,6 +90,8 @@ stateDiagram-v2
 - The restart timer runs for the `restart-time` in the peer's OPEN.
 - If the session drops again before End-of-RIB, routes still stale from the last
   restart are removed.
+- A reconnect that fails before Established leaves the stale routes and their
+  timers alone.
 - When the peer is back, we remove the stale routes of each family for which it
   says it didn't keep forwarding (the F bit is 0), or that it no longer lists.
 - When LLGR starts, routes tagged NO_LLGR after import policy are dropped and the
