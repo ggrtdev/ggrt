@@ -37,12 +37,44 @@ service bgp {
   graceful-restart {                 # Optional: when we restart
     selection-deferral-time 120      # Longest wait for peers' routes (seconds)
   }
+
+  prefer-current-path {              # Optional: equally good paths
+    ebgp true                        # Keep the current best between eBGP peers
+    ibgp false                       # Keep the current best between iBGP peers
+  }
 }
 ```
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
+
+### Equally Good Paths
+
+Say eBGP peers A and B send equally good paths for 10.0.0.0/24, and A has the
+lower BGP Identifier. A goes down, and traffic moves to B. When A comes back,
+moving the traffic again gains nothing. `prefer-current-path` says whether the
+current best path stays best in such a tie:
+
+| Tied paths from | `true` | `false` |
+|---|---|---|
+| two eBGP peers (`ebgp`, default `true`) | the current best (RFC 5004) | lowest BGP Identifier, then lowest peer address |
+| two iBGP peers (`ibgp`, default `false`) | the current best | lowest BGP Identifier, then shortest CLUSTER_LIST, then lowest peer address |
+| one peer, with [ADD-PATH](add-path.md) | the current best | the current best |
+
+**Neither setting changes ties between paths from one ADD-PATH peer.** The
+current best always stays best there, on eBGP and iBGP.
+
+- Paths from two peers tie when they are equal on everything before the BGP
+  Identifier: LOCAL_PREF, AS_PATH length, ORIGIN, MED and the IGP metric. A
+  better path, such as one with a shorter AS_PATH, always takes over.
+- With `true`, the best path depends on which path came first, so it can be
+  another one after a restart.
+- `ibgp true` goes beyond RFC 5004, which covers only paths from external peers.
+  Routers in one AS can then pick different best paths.
+- `true` doesn't apply to two sessions to the same router (the same BGP
+  Identifier). The lowest peer address wins there, so you can prefer a link by
+  its addresses. It doesn't apply to eBGP peers in a confederation either.
 
 ## Peer Block
 

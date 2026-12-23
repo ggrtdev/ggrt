@@ -33,9 +33,9 @@ use crate::conf::lang::{lines, Item, Root, Service};
 use crate::conf::lang_bgp::{
     is_printable_word, BgpLsBlock, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock,
     BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, JsonBlock, OriginateLsBlock,
-    OriginateLsRoute, OriginateRoute, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartStmt, Setting, TelemetryBlock,
-    TelemetryStmt,
+    OriginateLsRoute, OriginateRoute, PreferCurrentPathBlock, PreferCurrentPathStmt,
+    PrometheusBlock, PrometheusStmt, RpkiCacheBlock, RpkiCacheStmt, ServerGracefulRestartBlock,
+    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -129,6 +129,26 @@ pub struct BgpLsConfig {
     /// RFC 9552 Section 8.2.3: BGP-LS Instance-ID applied to locally originated NLRIs.
     #[serde(default)]
     pub instance_id: u64,
+}
+
+/// Whether the current best path stays best when it ties with a path from
+/// another peer. Tied paths from one peer (ADD-PATH) always keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct PreferCurrentPathConfig {
+    /// Between two eBGP peers (RFC 5004).
+    pub ebgp: bool,
+    /// Between two iBGP peers.
+    pub ibgp: bool,
+}
+
+impl Default for PreferCurrentPathConfig {
+    fn default() -> Self {
+        PreferCurrentPathConfig {
+            ebgp: true,
+            ibgp: false,
+        }
+    }
 }
 
 /// Telemetry (metric emission) configuration.
@@ -238,6 +258,8 @@ pub struct BgpConfig {
     /// Selection_Deferral_Timer (RFC 4724 Section 4.1), in seconds.
     #[serde(default = "default_selection_deferral_time")]
     pub selection_deferral_secs: u16,
+    #[serde(default)]
+    pub prefer_current_path: PreferCurrentPathConfig,
     /// BGP-LS operational configuration (RFC 9552).
     #[serde(default)]
     pub bgp_ls: BgpLsConfig,
@@ -477,6 +499,13 @@ impl BgpConfig {
         {
             config.selection_deferral_secs = secs;
         }
+        if let Some(block) = bgp.prefer_current_path() {
+            let defaults = PreferCurrentPathConfig::default();
+            config.prefer_current_path = PreferCurrentPathConfig {
+                ebgp: block.ebgp().unwrap_or(defaults.ebgp),
+                ibgp: block.ibgp().unwrap_or(defaults.ibgp),
+            };
+        }
         config.llgr = bgp.llgr().map(llgr_config);
 
         if !has_asn {
@@ -575,6 +604,7 @@ impl Default for BgpConfig {
             llgr: None,
             enhanced_rr_stale_ttl: default_enhanced_rr_stale_ttl(),
             selection_deferral_secs: default_selection_deferral_time(),
+            prefer_current_path: PreferCurrentPathConfig::default(),
             bgp_ls: BgpLsConfig::default(),
             originate: Vec::new(),
             originate_ls: Vec::new(),
@@ -716,6 +746,17 @@ impl BgpConfig {
             let secs = self.selection_deferral_secs;
             blocks.push(BgpStmt::GracefulRestart(ServerGracefulRestartBlock {
                 items: lines([ServerGracefulRestartStmt::SelectionDeferralTime(secs)]),
+            }));
+        }
+        let defaults = PreferCurrentPathConfig::default();
+        let PreferCurrentPathConfig { ebgp, ibgp } = self.prefer_current_path;
+        let prefer_current_path = [
+            (ebgp != defaults.ebgp).then_some(PreferCurrentPathStmt::Ebgp(ebgp)),
+            (ibgp != defaults.ibgp).then_some(PreferCurrentPathStmt::Ibgp(ibgp)),
+        ];
+        if prefer_current_path.iter().any(Option::is_some) {
+            blocks.push(BgpStmt::PreferCurrentPath(PreferCurrentPathBlock {
+                items: lines(prefer_current_path.into_iter().flatten()),
             }));
         }
         if let Some(llgr) = &self.llgr {
@@ -1032,6 +1073,10 @@ service bgp {
         config.sys_descr = Some("test-build".to_string());
         config.enhanced_rr_stale_ttl = Some(120);
         config.selection_deferral_secs = 300;
+        config.prefer_current_path = PreferCurrentPathConfig {
+            ebgp: false,
+            ibgp: true,
+        };
         config.bgp_ls.instance_id = 99;
         config
             .insert_peer(PeerConfig {
@@ -1064,6 +1109,7 @@ service bgp {
             reparsed.selection_deferral_secs,
             config.selection_deferral_secs
         );
+        assert_eq!(reparsed.prefer_current_path, config.prefer_current_path);
         assert_eq!(reparsed.bgp_ls.instance_id, config.bgp_ls.instance_id);
 
         assert_eq!(reparsed.peers.len(), 1);

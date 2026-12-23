@@ -36,7 +36,7 @@ use std::collections::HashMap;
 
 // Re-exports
 pub use interned::{Intern, InternTable, Interned};
-pub use path::{rank_paths, AcceptedPath, Path, PathAttrs, DEFAULT_LOCAL_PREF};
+pub use path::{rank_paths, AcceptedPath, Path, PathAttrs, TieBreak, DEFAULT_LOCAL_PREF};
 pub use rib::{Destination, ImportDecision, Rib, RouteDelta};
 pub use rib_out::AdjRibOut;
 pub(crate) use stale::filter_and_mark_llgr_stale;

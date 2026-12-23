@@ -14,6 +14,7 @@
 
 use crate::bgp::table::{Destination, Path, PerFamily, Route, RouteKey, RouteTable};
 use crate::bgp::wire::mp::AfiSafi;
+use crate::conf::bgp::PreferCurrentPathConfig;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -27,6 +28,7 @@ pub enum LocRibError {
 pub struct LocRibConfig {
     /// Maximum number of BGP-LS entries. 0 = unlimited.
     pub max_ls_entries: u32,
+    pub prefer_current_path: PreferCurrentPathConfig,
 }
 
 /// Loc-RIB: the paths that passed import policy and local routes, best
@@ -152,6 +154,17 @@ mod tests {
             let mut routes = routes.to_vec();
             self.apply_update(peer_ip, &mut routes, &HashMap::new(), |_| {}, import)
                 .0
+        }
+    }
+
+    /// Best paths that don't depend on which path came first.
+    fn tie_breakers_only() -> LocRibConfig {
+        LocRibConfig {
+            prefer_current_path: PreferCurrentPathConfig {
+                ebgp: false,
+                ibgp: false,
+            },
+            ..Default::default()
         }
     }
 
@@ -865,7 +878,7 @@ mod tests {
     /// best_changed must include the prefix so adj-rib-out gets updated.
     #[test]
     fn test_best_changed_detects_better_path_from_second_peer() {
-        let mut loc_rib = Rib::with(FakeAllocator::new(), LocRibConfig::default());
+        let mut loc_rib = Rib::with(FakeAllocator::new(), tie_breakers_only());
         let prefix = create_test_prefix();
 
         // Peer with higher bgp_id (worse) sends first
@@ -1168,6 +1181,7 @@ mod tests {
         for (max_ls, num_inserts, expected) in cases {
             let mut loc_rib = Rib::new(LocRibConfig {
                 max_ls_entries: max_ls,
+                ..Default::default()
             });
             for i in 0..num_inserts {
                 let nlri = test_ls_nlri(i as u8);
@@ -1188,7 +1202,10 @@ mod tests {
 
     #[test]
     fn test_max_ls_entries_update_existing_allowed() {
-        let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
+        let mut loc_rib = Rib::new(LocRibConfig {
+            max_ls_entries: 1,
+            ..Default::default()
+        });
         let nlri = test_ls_nlri(1);
         let key = ls_key(nlri);
 
@@ -1209,7 +1226,10 @@ mod tests {
 
     #[test]
     fn test_max_ls_entries_does_not_affect_ip() {
-        let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
+        let mut loc_rib = Rib::new(LocRibConfig {
+            max_ls_entries: 1,
+            ..Default::default()
+        });
 
         // Fill LS table to capacity
         let nlri = test_ls_nlri(1);
@@ -1227,7 +1247,10 @@ mod tests {
 
     #[test]
     fn test_add_local_route_rejected_at_capacity() {
-        let mut loc_rib = Rib::new(LocRibConfig { max_ls_entries: 1 });
+        let mut loc_rib = Rib::new(LocRibConfig {
+            max_ls_entries: 1,
+            ..Default::default()
+        });
         let nlri1 = test_ls_nlri(1);
         let key1 = ls_key(nlri1);
         let attrs = PathAttrs::clone(&create_test_path(test_peer_ip(), test_bgp_id()).attrs);
@@ -1271,7 +1294,7 @@ mod tests {
         ];
         let key = RouteKey::Prefix(create_test_prefix());
         for (idx, order) in orders.into_iter().enumerate() {
-            let mut loc_rib = Rib::with(FakeAllocator::new(), LocRibConfig::default());
+            let mut loc_rib = Rib::with(FakeAllocator::new(), tie_breakers_only());
             for path in order {
                 loc_rib.announce_path(key.clone(), path.clone());
             }
@@ -1291,7 +1314,7 @@ mod tests {
         let path_b = med_path(2, 1, Asn::new(100).unwrap(), 20);
         let path_c = med_path(3, 2, Asn::new(200).unwrap(), 0);
         let key = RouteKey::Prefix(create_test_prefix());
-        let mut loc_rib = Rib::with(FakeAllocator::new(), LocRibConfig::default());
+        let mut loc_rib = Rib::with(FakeAllocator::new(), tie_breakers_only());
         for path in [&path_a, &path_b, &path_c] {
             loc_rib.announce_path(key.clone(), path.clone());
         }
@@ -1326,7 +1349,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut paths: Vec<Arc<Path>> = (1..=24u8).map(|peer| make(peer, 7)).collect();
-        let mut loc_rib = Rib::with(FakeAllocator::new(), LocRibConfig::default());
+        let mut loc_rib = Rib::with(FakeAllocator::new(), tie_breakers_only());
         for path in &paths {
             loc_rib.announce_path(key.clone(), path.clone());
         }
@@ -1338,7 +1361,7 @@ mod tests {
             loc_rib.announce_path(key.clone(), paths[idx].clone());
 
             // Same paths inserted in reverse order must rank the same.
-            let mut fresh = Rib::with(FakeAllocator::new(), LocRibConfig::default());
+            let mut fresh = Rib::with(FakeAllocator::new(), tie_breakers_only());
             for path in paths.iter().rev() {
                 fresh.announce_path(key.clone(), path.clone());
             }

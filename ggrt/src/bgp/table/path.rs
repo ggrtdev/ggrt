@@ -17,7 +17,6 @@ use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
 use crate::bgp::wire::comm::{Community, LLGR_STALE};
 use crate::bgp::wire::ls_attr::LsAttr;
-use crate::bgp::wire::merge_as_paths;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::AfiSafiMask;
 use crate::bgp::wire::msg_update::{
@@ -27,7 +26,8 @@ use crate::bgp::wire::msg_update::{
 use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity};
 use crate::bgp::wire::tunnel::TunnelEncap;
-use crate::conf::bgp::Asn;
+use crate::bgp::wire::{is_confed_segment, merge_as_paths};
+use crate::conf::bgp::{Asn, PreferCurrentPathConfig};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
@@ -362,6 +362,15 @@ impl Path {
         None
     }
 
+    /// Whether an eBGP peer in our confederation (RFC 5065) sent it.
+    fn is_from_confed_peer(&self) -> bool {
+        self.source().is_ebgp()
+            && self
+                .as_path()
+                .first()
+                .is_some_and(|segment| is_confed_segment(segment.segment_type))
+    }
+
     /// Extract origin AS from AS_PATH (RFC 6811 Section 2).
     /// Returns None for empty AS_PATH (caller should use local AS).
     /// Returns Some(0) for AS_SET/confederation final segment (cannot match any VRP).
@@ -386,6 +395,62 @@ impl AcceptedPath {
     /// Compare two paths per RFC 4271 Section 9.1.2.2. Greater means self is
     /// better. Not a total order across neighbor ASes: use rank_paths.
     fn best_path_cmp(&self, other: &Self) -> Ordering {
+        let before_bgp_id = self.cmp_before_bgp_id(other);
+        if before_bgp_id.is_ne() {
+            return before_bgp_id;
+        }
+
+        // RFC 4271 Section 9.1.2.2 (f): Prefer the lowest BGP Identifier. A route's
+        // ORIGINATOR_ID, if any, is its BGP Identifier (RFC 4456 Section 9)
+        if let (
+            RouteSource::Ibgp {
+                bgp_id: self_bgp_id,
+                ..
+            },
+            RouteSource::Ibgp {
+                bgp_id: other_bgp_id,
+                ..
+            },
+        ) = (&self.path.source(), &other.path.source())
+        {
+            let self_id = self.path.originator_id().unwrap_or(*self_bgp_id);
+            let other_id = other.path.originator_id().unwrap_or(*other_bgp_id);
+            match other_id.cmp(&self_id) {
+                Ordering::Greater => return Ordering::Greater,
+                Ordering::Less => return Ordering::Less,
+                Ordering::Equal => {}
+            }
+        }
+
+        // RFC 4456 Section 9: Prefer the shorter CLUSTER_LIST, between steps (f) and (g)
+        match other
+            .path
+            .cluster_list()
+            .len()
+            .cmp(&self.path.cluster_list().len())
+        {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
+        }
+
+        // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
+        // ORIGINATOR_ID fall back to the peer's BGP Identifier
+        let self_source = self.path.source();
+        let other_source = other.path.source();
+        match other_source.bgp_id().cmp(&self_source.bgp_id()) {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
+        }
+
+        // RFC 4271 Section 9.1.2.2 (g): Prefer the lowest peer address
+        other_source.peer_ip().cmp(&self_source.peer_ip())
+    }
+
+    /// The steps before the BGP Identifier, RFC 4271 Section 9.1.2.2 (f). Equal
+    /// means that the paths tie, and `prefer-current-path` decides.
+    fn cmp_before_bgp_id(&self, other: &Self) -> Ordering {
         // RFC 9494: LLGR_STALE routes are least preferred
         let self_llgr = self.path.attrs.communities.contains(&LLGR_STALE);
         let other_llgr = other.path.attrs.communities.contains(&LLGR_STALE);
@@ -451,65 +516,54 @@ impl AcceptedPath {
         }
 
         // RFC 4271 Section 9.1.2.2 (e): Prefer the lowest IGP metric to the next hop
-        match other.igp_metric.cmp(&self.igp_metric) {
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Less => return Ordering::Less,
-            Ordering::Equal => {}
-        }
-
-        // RFC 4271 Section 9.1.2.2 (f): Prefer the lowest BGP Identifier. A route's
-        // ORIGINATOR_ID, if any, is its BGP Identifier (RFC 4456 Section 9)
-        if let (
-            RouteSource::Ibgp {
-                bgp_id: self_bgp_id,
-                ..
-            },
-            RouteSource::Ibgp {
-                bgp_id: other_bgp_id,
-                ..
-            },
-        ) = (&self.path.source(), &other.path.source())
-        {
-            let self_id = self.path.originator_id().unwrap_or(*self_bgp_id);
-            let other_id = other.path.originator_id().unwrap_or(*other_bgp_id);
-            match other_id.cmp(&self_id) {
-                Ordering::Greater => return Ordering::Greater,
-                Ordering::Less => return Ordering::Less,
-                Ordering::Equal => {}
-            }
-        }
-
-        // RFC 4456 Section 9: Prefer the shorter CLUSTER_LIST, between steps (f) and (g)
-        match other
-            .path
-            .cluster_list()
-            .len()
-            .cmp(&self.path.cluster_list().len())
-        {
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Less => return Ordering::Less,
-            Ordering::Equal => {}
-        }
-
-        // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
-        // ORIGINATOR_ID fall back to the peer's BGP Identifier
-        let self_source = self.path.source();
-        let other_source = other.path.source();
-        match other_source.bgp_id().cmp(&self_source.bgp_id()) {
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Less => return Ordering::Less,
-            Ordering::Equal => {}
-        }
-
-        // RFC 4271 Section 9.1.2.2 (g): Prefer the lowest peer address
-        other_source.peer_ip().cmp(&self_source.peer_ip())
+        other.igp_metric.cmp(&self.igp_metric)
     }
+
+    /// best_path_cmp, then the lowest received path ID: a peer's paths can tie
+    /// on everything else (RFC 7911).
+    fn rank_cmp(&self, other: &Self) -> Ordering {
+        self.best_path_cmp(other)
+            .then_with(|| other.path.remote_path_id.cmp(&self.path.remote_path_id))
+    }
+
+    /// Whether this path, the current best, stays best although `new_best`
+    /// ranks first.
+    fn is_kept_over(&self, new_best: &Self, prefer_current: PreferCurrentPathConfig) -> bool {
+        let source = self.path.source();
+        let new_source = new_best.path.source();
+        if source.peer_ip() == new_source.peer_ip() {
+            return self.best_path_cmp(new_best).is_eq();
+        }
+        let preferred = match (source, new_source) {
+            // RFC 5004 Section 3: not for confederation peers
+            (RouteSource::Ebgp { .. }, RouteSource::Ebgp { .. }) => {
+                prefer_current.ebgp
+                    && !self.path.is_from_confed_peer()
+                    && !new_best.path.is_from_confed_peer()
+            }
+            (RouteSource::Ibgp { .. }, RouteSource::Ibgp { .. }) => prefer_current.ibgp,
+            _ => false,
+        };
+        // RFC 5004 Section 3: not for two sessions to the same router
+        preferred
+            && source.bgp_id() != new_source.bgp_id()
+            && self.cmp_before_bgp_id(new_best).is_eq()
+    }
+}
+
+/// How to break a tie with the current best path.
+#[derive(Clone, Copy)]
+pub struct TieBreak<'a> {
+    /// The best path before the change.
+    pub current_best: Option<&'a Path>,
+    pub prefer_current: PreferCurrentPathConfig,
 }
 
 /// Order paths best first per RFC 4271 Section 9.1.2.2. MED only compares
 /// paths from the same neighbor AS, so we sort each neighbor AS's paths, then
-/// merge them by repeatedly taking the best head.
-pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
+/// merge them by repeatedly taking the best head. The current best path stays
+/// first if it ties with the new one (RFC 5004).
+pub fn rank_paths(paths: &mut Vec<AcceptedPath>, tie_break: TieBreak) {
     let mut group_of: HashMap<Option<Asn>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     for path in paths.drain(..) {
@@ -523,7 +577,7 @@ pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
     }
     // Worst first, so each group's best path is at the end.
     for group in &mut groups {
-        group.0.sort_by(|worse, better| worse.best_path_cmp(better));
+        group.0.sort_by(|worse, better| worse.rank_cmp(better));
     }
     let mut heap = BinaryHeap::from(groups);
     while let Some(mut group) = heap.pop() {
@@ -534,6 +588,26 @@ pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
             heap.push(group);
         }
     }
+
+    let current = tie_break
+        .current_best
+        .and_then(|best| paths.iter().position(|path| path.path.matches_remote(best)));
+    if let Some(idx) = current {
+        if stays_best(paths, idx, tie_break.prefer_current) {
+            paths[..=idx].rotate_right(1);
+        }
+    }
+}
+
+/// Whether the current best path, at `idx` of the ranked `paths`, stays best.
+fn stays_best(paths: &[AcceptedPath], idx: usize, prefer_current: PreferCurrentPathConfig) -> bool {
+    let current = &paths[idx];
+    // The best path of its neighbor AS has the lowest MED there.
+    let lost_on_med = paths[..idx]
+        .iter()
+        .find(|path| path.path.neighboring_as() == current.path.neighboring_as())
+        .is_some_and(|best| current.cmp_before_bgp_id(best).is_lt());
+    !lost_on_med && current.is_kept_over(&paths[0], prefer_current)
 }
 
 /// Paths of one neighbor AS, worst first. Orders by best path.
@@ -542,7 +616,7 @@ struct Group(Vec<AcceptedPath>);
 impl Ord for Group {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self.0.last(), other.0.last()) {
-            (Some(mine), Some(theirs)) => mine.best_path_cmp(theirs),
+            (Some(mine), Some(theirs)) => mine.rank_cmp(theirs),
             _ => Ordering::Equal,
         }
     }
@@ -667,7 +741,11 @@ mod tests {
             let mut reversed = paths.clone();
             reversed.reverse();
             for mut input in [paths, reversed] {
-                rank_paths(&mut input);
+                let tie_break = TieBreak {
+                    current_best: None,
+                    prefer_current: PreferCurrentPathConfig::default(),
+                };
+                rank_paths(&mut input, tie_break);
                 let ranked: Vec<u8> = input
                     .iter()
                     .filter_map(|accepted| match accepted.path.source() {
@@ -713,6 +791,196 @@ mod tests {
             });
             assert_eq!(first.best_path_cmp(&second), expected, "{}", name);
             assert_eq!(second.best_path_cmp(&first), expected.reverse(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_rank_paths_tied_from_one_peer() {
+        const NEITHER: PreferCurrentPathConfig = PreferCurrentPathConfig {
+            ebgp: false,
+            ibgp: false,
+        };
+        // (name, neighbor AS of path IDs 1, 2 and 3)
+        let neighbor_ases = [
+            ("same neighbor AS", [100, 100, 100]),
+            ("different neighbor ASes", [100, 200, 300]),
+            ("mixed neighbor ASes", [100, 200, 100]),
+        ];
+        // (path ID of the current best, expected path IDs)
+        let current_bests = [
+            (None, [1, 2, 3]),
+            (Some(1), [1, 2, 3]),
+            (Some(2), [2, 1, 3]),
+            (Some(3), [3, 1, 2]),
+            (Some(4), [1, 2, 3]),
+        ];
+        let arrival_orders = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+
+        for source in [
+            ebgp_source(test_ip(1), test_bgp_id(1)),
+            ibgp_source(test_ip(1), test_bgp_id(1)),
+        ] {
+            for (name, neighbor_ases) in neighbor_ases {
+                let with_id = |id: u32| {
+                    let mut path = make_base_path().with_remote_path_id(Some(PathId::from(id)));
+                    path.update_attrs(|attrs| {
+                        attrs.source = source;
+                        if let Some(asn) = neighbor_ases.get(id as usize - 1) {
+                            attrs.as_path[0].asn_list = vec![Asn::new(*asn).unwrap()];
+                        }
+                    });
+                    path
+                };
+                for (current, expected) in current_bests {
+                    let current_best = current.map(with_id);
+                    let tie_break = TieBreak {
+                        current_best: current_best.as_ref(),
+                        prefer_current: NEITHER,
+                    };
+                    for order in arrival_orders {
+                        let mut paths: Vec<AcceptedPath> =
+                            order.map(|id| accepted(with_id(id), 0)).into();
+                        for round in 0..2 {
+                            rank_paths(&mut paths, tie_break);
+                            let ranked: Vec<Option<PathId>> =
+                                paths.iter().map(|path| path.path.remote_path_id).collect();
+                            assert_eq!(
+                                ranked,
+                                expected.map(|id| Some(PathId::from(id))),
+                                "{name}, {source:?}, current best {current:?}, \
+                                 arrival order {order:?}, round {round}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rank_paths_keeps_current_best() {
+        let ebgp = |id| ebgp_source(test_ip(id), test_bgp_id(id));
+        let ibgp = |id| ibgp_source(test_ip(id), test_bgp_id(id));
+        let path = |source, update: fn(&mut PathAttrs)| {
+            let mut path = make_base_path();
+            path.update_attrs(|attrs| {
+                attrs.source = source;
+                update(attrs);
+            });
+            path
+        };
+        fn same(_: &mut PathAttrs) {}
+        fn confed(attrs: &mut PathAttrs) {
+            attrs.as_path.insert(
+                0,
+                AsPathSegment {
+                    segment_type: AsPathSegmentType::AsConfedSequence,
+                    asn_list: vec![Asn::new(65010).unwrap()],
+                },
+            );
+        }
+        let (ebgp_only, ibgp_only) = ((true, false), (false, true));
+
+        // (name, (ebgp, ibgp) settings, current best, other paths, whether it stays best)
+        let tests = [
+            (
+                "eBGP peers",
+                ebgp_only,
+                path(ebgp(2), same),
+                vec![path(ebgp(1), same)],
+                true,
+            ),
+            (
+                "eBGP peers, ebgp false",
+                ibgp_only,
+                path(ebgp(2), same),
+                vec![path(ebgp(1), same)],
+                false,
+            ),
+            (
+                "iBGP peers",
+                ibgp_only,
+                path(ibgp(2), same),
+                vec![path(ibgp(1), same)],
+                true,
+            ),
+            (
+                "iBGP peers, ibgp false",
+                ebgp_only,
+                path(ibgp(2), same),
+                vec![path(ibgp(1), same)],
+                false,
+            ),
+            (
+                "eBGP over iBGP",
+                (true, true),
+                path(ibgp(1), same),
+                vec![path(ebgp(2), same)],
+                false,
+            ),
+            (
+                "shorter AS_PATH",
+                ebgp_only,
+                path(ebgp(2), |attrs| {
+                    attrs.as_path[0].asn_list.push(Asn::new(65002).unwrap())
+                }),
+                vec![path(ebgp(1), same)],
+                false,
+            ),
+            (
+                "two sessions to one router",
+                ebgp_only,
+                path(ebgp_source(test_ip(2), test_bgp_id(1)), same),
+                vec![path(ebgp(1), same)],
+                false,
+            ),
+            (
+                "current best from a confederation peer",
+                ebgp_only,
+                path(ebgp(2), confed),
+                vec![path(ebgp(1), same)],
+                false,
+            ),
+            (
+                "new path from a confederation peer",
+                ebgp_only,
+                path(ebgp(2), same),
+                vec![path(ebgp(1), confed)],
+                false,
+            ),
+            (
+                "lost on MED to a path that isn't the new best",
+                ebgp_only,
+                path(ebgp(2), |attrs| attrs.med = Some(20)),
+                vec![
+                    path(ebgp(3), |attrs| attrs.med = Some(10)),
+                    path(ebgp(1), |attrs| {
+                        attrs.as_path[0].asn_list = vec![Asn::new(65002).unwrap()]
+                    }),
+                ],
+                false,
+            ),
+        ];
+
+        for (name, (ebgp, ibgp), current, others, stays) in tests {
+            let mut paths: Vec<AcceptedPath> = others
+                .into_iter()
+                .chain([current.clone()])
+                .map(|path| accepted(path, 0))
+                .collect();
+            let tie_break = TieBreak {
+                current_best: Some(&current),
+                prefer_current: PreferCurrentPathConfig { ebgp, ibgp },
+            };
+            rank_paths(&mut paths, tie_break);
+            assert_eq!(paths[0].path.source() == current.source(), stays, "{name}");
         }
     }
 

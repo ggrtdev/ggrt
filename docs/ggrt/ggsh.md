@@ -182,6 +182,9 @@ bgp-ls max-ls-entries <u32>
 
 graceful-restart selection-deferral-time <seconds>
 
+prefer-current-path ebgp <bool>
+prefer-current-path ibgp <bool>
+
 telemetry json                                 # JSON sink (mutually exclusive with cloudwatch-emf)
 telemetry cloudwatch-emf namespace <namespace> # CloudWatch EMF sink
 telemetry prometheus                           # Prometheus endpoint, default 127.0.0.1:9273

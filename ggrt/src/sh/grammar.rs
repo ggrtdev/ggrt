@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use ggrt::conf::lang_bgp::{
-    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey, RpkiCacheKey,
-    ServerGracefulRestartKey, ValueKind,
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PolicyRuleKey,
+    PreferCurrentPathKey, RpkiCacheKey, ServerGracefulRestartKey, ValueKind,
 };
 use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
@@ -166,6 +166,21 @@ impl SchemaKey for ServerGracefulRestartKey {
     }
 }
 
+impl SchemaKey for PreferCurrentPathKey {
+    fn all() -> &'static [Self] {
+        PreferCurrentPathKey::all()
+    }
+    fn as_str(&self) -> &'static str {
+        PreferCurrentPathKey::as_str(self)
+    }
+    fn help(&self) -> &'static str {
+        PreferCurrentPathKey::help(self)
+    }
+    fn value_kind(&self) -> ValueKind {
+        PreferCurrentPathKey::value_kind(self)
+    }
+}
+
 impl SchemaKey for KribKey {
     fn all() -> &'static [Self] {
         KribKey::all()
@@ -270,6 +285,7 @@ pub fn tree_config_bgp() -> Vec<Node> {
     nodes.push(rpki_cache_subtree());
     nodes.push(bgp_ls_subtree());
     nodes.push(graceful_restart_subtree());
+    nodes.push(prefer_current_path_subtree());
     nodes.push(telemetry_subtree());
     nodes
 }
@@ -549,6 +565,17 @@ fn graceful_restart_subtree() -> Node {
     ))
 }
 
+/// `prefer-current-path <key> <value>` subtree.
+fn prefer_current_path_subtree() -> Node {
+    Node::keyword(
+        "prefer-current-path",
+        "Whether tied paths keep the current best path",
+    )
+    .children(setting_leaves::<PreferCurrentPathKey>(
+        Command::SetPreferCurrentPath,
+    ))
+}
+
 /// `telemetry ...` subtree. json and cloudwatch-emf are mutually exclusive;
 /// enforced in the apply handlers.
 fn telemetry_subtree() -> Node {
@@ -684,6 +711,18 @@ fn unset_subtree() -> Vec<Node> {
         .children(graceful_restart_children.collect()),
     );
 
+    let prefer_current_path_children = PreferCurrentPathKey::all().iter().map(|&key| {
+        Node::keyword(key.as_str(), key.help()).cmd(Command::UnsetPreferCurrentPathSetting(key))
+    });
+    nodes.push(
+        Node::keyword(
+            "prefer-current-path",
+            "Remove the prefer-current-path block or a setting",
+        )
+        .cmd(Command::UnsetPreferCurrentPath)
+        .children(prefer_current_path_children.collect()),
+    );
+
     nodes.push(
         Node::keyword("telemetry", "Remove the telemetry block or a sub-block")
             .cmd(Command::UnsetTelemetry)
@@ -741,6 +780,7 @@ mod tests {
             "rpki-cache",
             "bgp-ls",
             "graceful-restart",
+            "prefer-current-path",
             "telemetry",
         ] {
             assert!(names.contains(&fixed), "tree_config_bgp missing {}", fixed);

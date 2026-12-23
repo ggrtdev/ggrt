@@ -46,7 +46,7 @@ use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Afi, AfiSafiConfig, Asn, Safi};
+use ggrt::conf::bgp::{Afi, AfiSafiConfig, Asn, PreferCurrentPathConfig, Safi};
 use ggrt::net::IpNetwork;
 use std::net::Ipv4Addr;
 
@@ -1162,7 +1162,8 @@ async fn test_med_comparison_restricted_to_same_as() {
 #[tokio::test]
 async fn test_med_best_path_independent_of_arrival_order() {
     // RFC 4271 Section 9.1.2.2(c): S2 loses on MED to S1 (same AS), then S3
-    // beats S1 on BGP ID. S3 must win whatever the arrival order.
+    // beats S1 on BGP ID. Without prefer-current-path, S3 must win whatever the
+    // arrival order.
     //
     //   S1(AS65001, MED=10, id 3.3.3.3) ---\
     //   S2(AS65001, MED=20, id 1.1.1.1) ----+--- S4(AS65004)
@@ -1188,13 +1189,9 @@ async fn test_med_best_path_independent_of_arrival_order() {
         90,
     ))
     .await;
-    let server4 = start_test_server(bgp_config(
-        65004,
-        "127.0.0.4:0",
-        Ipv4Addr::new(4, 4, 4, 4),
-        90,
-    ))
-    .await;
+    let mut config = bgp_config(65004, "127.0.0.4:0", Ipv4Addr::new(4, 4, 4, 4), 90);
+    config.prefer_current_path.ebgp = false;
+    let server4 = start_test_server(config).await;
 
     for server in [&server1, &server2, &server3] {
         server.add_peer(&server4).await;
@@ -1262,6 +1259,106 @@ async fn test_med_best_path_independent_of_arrival_order() {
         )],
     )])
     .await;
+}
+
+/// Two peers send equally good paths. With `prefer-current-path`, the current
+/// best stays best when the one with the lower BGP ID comes back, and other
+/// peers get no UPDATE for it. Committing `false` moves it to the lowest BGP ID.
+///
+///   127.0.0.2 (id 127.0.0.2) ---\
+///   127.0.0.3 (id 127.0.0.3) ----+--- server (AS65001) --- observer (AS65009)
+#[tokio::test]
+async fn test_prefer_current_path() {
+    // (peers' ASN, ebgp, ibgp)
+    for (asn, ebgp, ibgp) in [(65002, true, false), (65001, false, true)] {
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
+        config.prefer_current_path = PreferCurrentPathConfig { ebgp, ibgp };
+        let server = start_test_server(config).await;
+
+        let mut low = connect_fake_peer(&server, "127.0.0.2", asn).await;
+        let mut high = connect_fake_peer(&server, "127.0.0.3", asn).await;
+        for addr in ["127.0.0.2", "127.0.0.3"] {
+            apply_import_accept_all(&server, addr).await;
+        }
+        let mut observer = FakePeer::new("127.0.0.9:0", 65009).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.9".to_string(),
+                Some(SessionConfig {
+                    port: Some(observer.port() as u32),
+                    min_route_advertisement_interval_secs: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_export_accept_all(&server, "127.0.0.9").await;
+        observer
+            .accept_and_handshake(65009, Ipv4Addr::new(9, 9, 9, 9), None)
+            .await;
+
+        // The community says which peer a path is from.
+        let announce = |fake: &FakePeer, comm: u32, prefix: &[u8]| {
+            build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_4byte(vec![65002]),
+                    &attr_nh(fake.addr.parse().unwrap()),
+                    &attr_local_pref(100),
+                    &attr_comms(&[comm]),
+                ],
+                prefix,
+                None,
+            )
+        };
+        const PREFIX: &[u8] = &[24, 10, 0, 0];
+        const MARKER: &[u8] = &[24, 10, 0, 1];
+
+        low.send_raw(&announce(&low, 2, PREFIX)).await;
+        assert_eq!(read_comm(&mut observer).await, 2, "AS {asn}");
+        high.send_raw(&announce(&high, 3, PREFIX)).await;
+        poll_until(
+            || async {
+                let routes = server.client.list_routes(ListRoutesRequest::default());
+                routes.await.is_ok_and(|routes| routes[0].paths.len() == 2)
+            },
+            "Timeout waiting for both paths",
+        )
+        .await;
+
+        server
+            .client
+            .remove_peer("127.0.0.2".to_string())
+            .await
+            .unwrap();
+        assert_eq!(read_comm(&mut observer).await, 3, "AS {asn}");
+
+        // The lower BGP ID comes back. The next UPDATE is for the marker.
+        let mut low = connect_fake_peer(&server, "127.0.0.2", asn).await;
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        low.send_raw(&announce(&low, 2, PREFIX)).await;
+        low.send_raw(&announce(&low, 100, MARKER)).await;
+        assert_eq!(read_comm(&mut observer).await, 100, "AS {asn}");
+
+        let mut config = server.read_conf();
+        config.prefer_current_path = PreferCurrentPathConfig {
+            ebgp: false,
+            ibgp: false,
+        };
+        server
+            .apply_config(config.to_conf_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(read_comm(&mut observer).await, 2, "AS {asn}: set to false");
+    }
+}
+
+/// The community of the next UPDATE `fake` gets.
+async fn read_comm(fake: &mut FakePeer) -> u32 {
+    let update = fake.read_update().await;
+    update.comms().unwrap()[0].0
 }
 
 #[tokio::test]

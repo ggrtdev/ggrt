@@ -23,7 +23,7 @@ use ggrt::bgp::grpc::proto::{
     SessionConfig, SetPolicyAssignmentRequest, StatementConfig,
 };
 use ggrt::bgp::wire::msg_update_types::Origin;
-use ggrt::conf::bgp::{Asn, BgpConfig, HoldTime};
+use ggrt::conf::bgp::{Asn, BgpConfig, HoldTime, PreferCurrentPathConfig};
 use ggrt::net::IpNetwork;
 use std::env;
 use std::error::Error;
@@ -236,6 +236,11 @@ impl BgpdProcess {
             llgr: None,
             enhanced_rr_stale_ttl: Some(360),
             selection_deferral_secs: 120,
+            // The expected best paths don't depend on arrival order.
+            prefer_current_path: PreferCurrentPathConfig {
+                ebgp: false,
+                ibgp: false,
+            },
             bgp_ls: Default::default(),
             originate: Vec::new(),
             originate_ls: Vec::new(),

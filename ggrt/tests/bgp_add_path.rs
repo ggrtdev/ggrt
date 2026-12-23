@@ -22,6 +22,7 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg::Message;
 use ggrt::bgp::wire::msg_update_types::PathId;
+use ggrt::conf::bgp::PreferCurrentPathConfig;
 use std::net::Ipv4Addr;
 
 /// ADD-PATH config: send all paths + receive path IDs
@@ -950,6 +951,95 @@ async fn test_addpath_graceful_restart_identical_readvertise() {
         "Identical re-advertised path should survive stale sweep",
     )
     .await;
+}
+
+/// Of two equally good paths from one peer, the one that was there first stays
+/// best, on eBGP and iBGP, although `prefer-current-path` is off for both.
+#[tokio::test]
+async fn test_addpath_tied_paths_keep_current_best() {
+    for peer_asn in [65001, 65002] {
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 90);
+        config.prefer_current_path = PreferCurrentPathConfig {
+            ebgp: false,
+            ibgp: false,
+        };
+        let server = start_test_server(config).await;
+        let mut fake = FakePeer::new("127.0.0.2:0", peer_asn).await;
+        server
+            .client
+            .add_peer(
+                "127.0.0.2".to_string(),
+                Some(SessionConfig {
+                    port: Some(fake.port() as u32),
+                    add_path_receive: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_import_accept_all(&server, "127.0.0.2").await;
+        fake.accept_and_handshake(
+            peer_asn,
+            Ipv4Addr::new(2, 2, 2, 2),
+            Some(vec![
+                build_multiprotocol_capability_ipv4_unicast(),
+                build_addpath_capability_ipv4_unicast(),
+                build_capability_4byte_asn(peer_asn),
+            ]),
+        )
+        .await;
+
+        // A higher MED is worse.
+        let announce = |path_id: u8, med: u32| {
+            build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_4byte(vec![65002]),
+                    &attr_nh(Ipv4Addr::new(127, 0, 0, path_id + 10)),
+                    &attr_med(med),
+                    &attr_local_pref(100),
+                ],
+                &addpath_nlri(u32::from(path_id), &[24, 10, 0, 0]),
+                None,
+            )
+        };
+        let withdraw = build_raw_update(&addpath_nlri(2, &[24, 10, 0, 0]), &[], &[], None);
+
+        // (message, expected (path ID, MED), best first)
+        let steps = [
+            (announce(2, 0), vec![(2, 0)]),
+            (announce(1, 0), vec![(2, 0), (1, 0)]),
+            (announce(3, 50), vec![(2, 0), (1, 0), (3, 50)]),
+            (announce(3, 51), vec![(2, 0), (1, 0), (3, 51)]),
+            (announce(3, 52), vec![(2, 0), (1, 0), (3, 52)]),
+            (withdraw, vec![(1, 0), (3, 52)]),
+            (announce(2, 0), vec![(1, 0), (2, 0), (3, 52)]),
+        ];
+        for (idx, (msg, expected)) in steps.into_iter().enumerate() {
+            fake.send_raw(&msg).await;
+            let expected: Vec<(String, Option<u32>)> = expected
+                .into_iter()
+                .map(|(path_id, med)| (format!("127.0.0.{}", path_id + 10), Some(med)))
+                .collect();
+            poll_until(
+                || async {
+                    let routes = server
+                        .client
+                        .list_routes(ListRoutesRequest::default())
+                        .await
+                        .unwrap();
+                    routes
+                        .into_iter()
+                        .flat_map(|route| route.paths)
+                        .map(|path| (path.next_hop, path.med))
+                        .eq(expected.iter().cloned())
+                },
+                &format!("AS {peer_asn}, step {idx}: expected {expected:?}"),
+            )
+            .await;
+        }
+    }
 }
 
 /// iBGP ADD-PATH: S3->S4 is iBGP (same ASN). Verifies iBGP export rules apply:

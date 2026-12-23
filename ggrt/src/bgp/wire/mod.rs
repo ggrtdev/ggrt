@@ -38,6 +38,7 @@ pub mod tunnel;
 pub mod utils;
 
 // Re-export AS4_PATH merge function for use by rib module
+pub(crate) use msg_update_as_path::is_confed_segment;
 pub use msg_update_as_path::merge_as_paths;
 
 #[cfg(test)]
