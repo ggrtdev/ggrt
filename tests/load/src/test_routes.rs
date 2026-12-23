@@ -24,10 +24,14 @@ use crate::{
     calculate_expected_best_paths, proto_path_to_rib_path, transform_path_for_ebgp_export,
 };
 use ggrt::bgp::grpc::proto::route;
-use ggrt::bgp::table::Path;
-use ggrt::net::IpNetwork;
+use ggrt::bgp::table::{
+    ImportDecision, Path, PathAttrs, PendingRoute, Rib, RouteKey, RoutePath, RouteSource,
+};
+use ggrt::bgp::wire::msg_update_types::{NextHopAddr, PathId};
+use ggrt::net::{IpNetwork, Ipv4Net};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
@@ -44,6 +48,12 @@ const CONVERGENCE_DOWNSTREAM_PEERS: usize = 2;
 const CONVERGENCE_TOTAL_ROUTES: usize = 1_000_000;
 const CONVERGENCE_TIMEOUT_SECS: u64 = 600;
 const CONVERGENCE_POLL_INTERVAL_SECS: u64 = 10;
+
+// ADD-PATH test: one peer sends many paths of one prefix, straight into the Rib
+const ADD_PATH_COUNT: u32 = 20_000;
+const ADD_PATH_PATHS_PER_UPDATE: usize = 400;
+const ADD_PATH_TIMEOUT_SECS: u64 = 5;
+const ADD_PATH_PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 const ROUTE_GEN_SEED: u64 = 12345; // Reproducible route generation
 
@@ -284,6 +294,52 @@ async fn verify_loc_rib(client: &mut BgpClient, expected_best_paths: &HashMap<Ip
             mismatches.len()
         );
     }
+}
+
+fn add_path_key() -> RouteKey {
+    RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
+        addr: Ipv4Addr::new(10, 0, 0, 0),
+        prefix_length: 24,
+    }))
+}
+
+fn add_path_announce(id: u32) -> PendingRoute {
+    let attrs = PathAttrs {
+        source: RouteSource::Ebgp {
+            peer_ip: IpAddr::V4(ADD_PATH_PEER_IP),
+            bgp_id: ADD_PATH_PEER_IP,
+            multihop: false,
+        },
+        ..PathAttrs::local(NextHopAddr::Ipv4(ADD_PATH_PEER_IP))
+    };
+    PendingRoute::Announce(RoutePath {
+        key: add_path_key(),
+        path: Arc::new(Path::new(attrs).with_remote_path_id(Some(PathId::from(id)))),
+    })
+}
+
+fn add_path_withdraw(id: u32) -> PendingRoute {
+    PendingRoute::Withdraw((add_path_key(), Some(PathId::from(id))))
+}
+
+/// Apply one route per path ID, and return how long it took.
+fn apply_add_path_updates(rib: &mut Rib, route: impl Fn(u32) -> PendingRoute) -> Duration {
+    let ids: Vec<u32> = (0..ADD_PATH_COUNT).collect();
+    let mut updates: Vec<Vec<PendingRoute>> = ids
+        .chunks(ADD_PATH_PATHS_PER_UPDATE)
+        .map(|ids| ids.iter().map(|id| route(*id)).collect())
+        .collect();
+    let started = Instant::now();
+    for routes in &mut updates {
+        rib.apply_update(
+            IpAddr::V4(ADD_PATH_PEER_IP),
+            routes,
+            &HashMap::new(),
+            |_| {},
+            |_, _| ImportDecision::Accept { igp_metric: 0 },
+        );
+    }
+    started.elapsed()
 }
 
 #[tokio::test]
@@ -651,4 +707,33 @@ async fn test_route_convergence() {
     );
 
     bgpd.kill();
+}
+
+#[test]
+fn test_many_paths_on_one_prefix() {
+    for track_nhs in [false, true] {
+        let mut rib = Rib::default();
+        rib.set_track_nhs(track_nhs);
+        let announced = apply_add_path_updates(&mut rib, add_path_announce);
+        assert_eq!(
+            rib.loc().get_all_paths(&add_path_key()).len(),
+            ADD_PATH_COUNT as usize
+        );
+        let withdrawn = apply_add_path_updates(&mut rib, add_path_withdraw);
+        assert!(rib.loc().is_empty());
+        println!(
+            "RESULT many_paths track_nhs={} announce_ms={} withdraw_ms={}",
+            track_nhs,
+            announced.as_millis(),
+            withdrawn.as_millis()
+        );
+        assert!(
+            announced.as_secs() < ADD_PATH_TIMEOUT_SECS,
+            "announce took {announced:?}"
+        );
+        assert!(
+            withdrawn.as_secs() < ADD_PATH_TIMEOUT_SECS,
+            "withdraw took {withdrawn:?}"
+        );
+    }
 }

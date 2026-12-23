@@ -19,7 +19,9 @@
 use super::BgpServer;
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::PeerOp;
-use crate::bgp::table::{ImportDecision, Path, PendingRoute, RouteDelta, RouteKey, RouteSource};
+use crate::bgp::table::{
+    ImportDecision, NhSource, Path, PendingRoute, RouteDelta, RouteKey, RouteSource,
+};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
     IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, NhUpdate, RouteLookup,
@@ -302,7 +304,7 @@ impl BgpServer {
         }
         let used: HashSet<Nh> = routes
             .keys()
-            .filter_map(|(source, nh)| {
+            .filter_map(|NhSource { source, nh }| {
                 let iface = self.session_iface(source.peer_ip()?);
                 forwarding_nh(*source, *nh, iface)
             })
@@ -402,7 +404,7 @@ impl BgpServer {
         }
         let mut peer_ips: HashSet<IpAddr> = HashSet::new();
         let mut routes: HashSet<RouteKey> = HashSet::new();
-        for ((source, nh), keys) in self.rib.routes_by_nh() {
+        for (NhSource { source, nh }, keys) in self.rib.routes_by_nh() {
             let Some(peer_ip) = source.peer_ip() else {
                 continue;
             };
@@ -475,7 +477,7 @@ impl BgpServer {
         }
         let mut nhs = HashSet::new();
         let mut keys = HashSet::new();
-        for ((source, nh), nh_keys) in self.rib.routes_by_nh() {
+        for (NhSource { source, nh }, nh_keys) in self.rib.routes_by_nh() {
             if source.peer_ip() != Some(peer_ip) {
                 continue;
             }

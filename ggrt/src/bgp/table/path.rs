@@ -232,8 +232,8 @@ impl Path {
     /// Same peer address and same remote path ID (ADD-PATH identity).
     /// The peer's BGP ID can differ between its sessions.
     pub fn matches_remote(&self, other: &Path) -> bool {
-        self.attrs.source.peer_ip() == other.attrs.source.peer_ip()
-            && self.remote_path_id == other.remote_path_id
+        self.remote_path_id == other.remote_path_id
+            && self.attrs.source.peer_ip() == other.attrs.source.peer_ip()
     }
 }
 
