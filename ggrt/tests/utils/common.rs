@@ -597,12 +597,23 @@ async fn start_test_server_with(
     let grpc_listener = bind_socket(&socket).expect("bind gRPC socket");
     grpc_listener.set_nonblocking(true).unwrap();
     let config_path = config_dir.path().join("ggrt.conf");
+    // Each server gets its own runtime to simulate a separate process. Worker
+    // count is capped because cargo runs tests in parallel and each test spins
+    // up several servers -- the default (one worker per core, per runtime)
+    // would land us with hundreds of threads fighting for the same CPUs.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let runtime_guard = runtime.enter();
     let mut server = if with_file {
         fs::write(&config_path, config.to_conf_str().unwrap()).expect("write initial ggrt.conf");
         BgpServer::new(config_path).expect("valid server config")
     } else {
         BgpServer::from_config(config).expect("valid server config")
     };
+    drop(runtime_guard);
     // TestServer.config mirrors what the daemon actually loaded -- not the
     // pre-write input. They diverge whenever the grammar can't round-trip
     // a field; tests should see what the daemon sees.
@@ -610,17 +621,8 @@ async fn start_test_server_with(
     let bgp = server.handle();
     let grpc_service = BgpGrpcService::new(bgp.clone());
 
-    // Each server gets its own runtime to simulate a separate process. Worker
-    // count is capped because cargo runs tests in parallel and each test spins
-    // up several servers -- the default (one worker per core, per runtime)
-    // would land us with hundreds of threads fighting for the same CPUs.
     let metrics = CaptureSink::new();
     server.telemetry.set_sink(Some(Arc::new(metrics.clone())));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
 
     // Spawn BGP server, with krib on the same runtime
     runtime.spawn(async move {

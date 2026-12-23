@@ -10,14 +10,16 @@ under [BGP](_index.md).
 
 ## Tasks and channels
 
-The server task holds all of BGP's routes, policies and config. BGP's other tasks
-send it messages. The BGP box has all of BGP's tasks:
+The server task holds all of BGP's routes and policies, and the config it runs
+with. BGP's other tasks send it messages. The BGP box has all of BGP's tasks:
 
 ```mermaid
 flowchart TD
   ggsh["ggsh"] <-->|gRPC| grpc
   subgraph bgp["BGP"]
     grpc["gRPC service"] -->|MgmtOp| server["server task: routes, policies, config"]
+    grpc -->|ConfigOp| config["config task: service bgp in ggrt.conf"]
+    config -->|"ServerOp: apply"| server
     server -->|PeerOp| peer["peer tasks, one per peer"]
     peer -->|PeerEvent| server
     server -->|BmpOp| bmp["BMP tasks, one per collector"]
@@ -39,9 +41,10 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
 
 | Channel | From | To | Carries |
 |---|---|---|---|
-| `MgmtOp` | gRPC, library users | server | Requests: add a peer, show routes, commit a config. At most 100 wait, then the sender waits. |
+| `MgmtOp` | gRPC, library users | server | Requests that don't involve the config text: show routes, reset a peer, shut down. At most 100 wait, then the sender waits. |
+| `ConfigOp` | gRPC, library users | config task | Requests to read or change the config: show it, add a peer, originate a route, commit a config. At most 100 wait, then the sender waits. |
 | `PeerEvent` | peer tasks and their timers | server | Received routes, session changes, expired timers, and metrics. Has the ID of the peer task. |
-| `ServerOp` | BMP and Prometheus tasks | server | Requests for statistics, and BMP metrics. |
+| `ServerOp` | config, BMP and Prometheus tasks | server | Config changes to apply, requests for statistics, and BMP metrics. |
 | `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
 | `KribOp` | server | krib | Best routes, and next hops to track. |
 | `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
@@ -58,13 +61,17 @@ An `Op` is a request: "do this". An `Event` is a fact: "this happened".
   long as the peer is configured and reconnects after failures. It also exits
   when the server is gone, so that no session stays up without it. See
   [Peer Sessions](sessions.md).
+- **The config task** makes one config change at a time: it builds and checks the
+  new config, writes it to `ggrt.conf`, and has the server apply it. It is a task
+  of its own, so that a slow disk doesn't hold up routes. Showing and checking the
+  config wait for a write that is running.
 - All peer tasks share one `PeerEvent` channel. With a channel per peer, the
   server would have to check every peer's channel for each message. With 1000
   idle peers, small messages like route refresh markers took 6 times as long
   that way.
 - The server accepts all incoming connections, and hands each to the task of
   the peer it comes from.
-- All channels but `MgmtOp` are unbounded, so sending never waits. What keeps a
+- All channels but `MgmtOp` and `ConfigOp` are unbounded, so sending never waits. What keeps a
   fast peer from filling up `PeerEvent` is a limit on its route updates, see
   below.
 

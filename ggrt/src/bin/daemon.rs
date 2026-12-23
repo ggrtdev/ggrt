@@ -79,6 +79,8 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         || conf_fs::read_service_block(&config, "bgp")
             .map_err(|e| format!("{}: {}", config.display(), e))?
             .is_some();
+    let runtime = Builder::new_multi_thread().enable_all().build()?;
+    let runtime_guard = runtime.enter();
     let server = has_bgp.then(|| {
         BgpServer::new(config.clone()).unwrap_or_else(|err| {
             eprintln!(
@@ -117,7 +119,7 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         })
         .init();
 
-    let runtime = Builder::new_multi_thread().enable_all().build()?;
+    drop(runtime_guard);
     runtime.block_on(serve(config, grpc_socket, server, krib_body))
 }
 

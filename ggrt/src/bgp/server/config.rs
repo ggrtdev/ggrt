@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! BGP-side commit orchestration. `commit_config` validates the new config,
-//! writes `ggrt.conf`, then applies it in memory. Also converts between
-//! `originate` and `originate-ls` config and Loc-RIB routes.
+//! Checks a new `service bgp` block, for the config task, and applies it in
+//! memory, for the server. Also converts between `originate` and
+//! `originate-ls` config and Loc-RIB routes.
 
 use super::rpki::rpki_cache_to_transport;
+use super::BgpServer;
 use super::Error;
-use super::{BgpServer, SERVICE_KIND};
-use crate::bgp::log::{error, info, warn};
+use crate::bgp::log::{info, warn};
 use crate::bgp::metrics;
 use crate::bgp::policy::tunnel::{attach_tunnels, find_tunnels, Tunnel};
 use crate::bgp::policy::PolicyContext;
@@ -39,7 +39,6 @@ use crate::bgp::wire::mp::{Afi, Safi};
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelConfig};
-use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::{remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
     is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpSetting, BgpStmt, LsAttrItem,
@@ -47,7 +46,7 @@ use crate::conf::lang_bgp::{
     OriginateLsRoute, OriginateRoute, RouteOrigin,
 };
 use crate::net::IpNetwork;
-use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
+use crate::telemetry::{EmfSink, JsonSink, Sink, Telemetry, Unit};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::mem;
@@ -56,25 +55,43 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A validated config and the policies built from it.
+/// A validated config, the block it comes from and the policies built from it.
 pub(crate) struct ValidatedConfig {
-    config: BgpConfig,
-    policy_ctx: PolicyContext,
+    pub(super) body: BgpServiceBody,
+    pub(super) config: BgpConfig,
+    pub(super) policy_ctx: PolicyContext,
 }
 
-/// Commit a whole `service bgp` block, plus reload metrics.
-pub(crate) async fn commit_config(
-    server: &mut BgpServer,
-    body: BgpServiceBody,
-) -> Result<(), Error> {
-    let start = Instant::now();
-    let result = apply_body(server, body).await;
-    let name = if result.is_ok() {
+impl ValidatedConfig {
+    pub(super) fn new(body: BgpServiceBody) -> Result<Self, String> {
+        let config = BgpConfig::from_body(&body)?;
+        let policy_ctx = validate_values(&config)?;
+        Ok(Self {
+            body,
+            config,
+            policy_ctx,
+        })
+    }
+
+    /// The `service bgp` block changed by `edit`. `None` if it stays the same.
+    pub(super) fn edit_body(
+        &self,
+        edit: impl FnOnce(&mut BgpServiceBody),
+    ) -> Option<BgpServiceBody> {
+        let mut body = self.body.clone();
+        edit(&mut body);
+        (body != self.body).then_some(body)
+    }
+}
+
+/// Emit whether a commit that started at `start` succeeded.
+pub(super) fn emit_reload_metric(telemetry: &Telemetry, start: Instant, succeeded: bool) {
+    let name = if succeeded {
         metrics::CONFIG_RELOAD_SUCCESS_COUNT
     } else {
         metrics::CONFIG_RELOAD_FAILURE_COUNT
     };
-    server.telemetry.metric(
+    telemetry.metric(
         name,
         1,
         Unit::Count,
@@ -82,39 +99,16 @@ pub(crate) async fn commit_config(
         &[],
         &[("DurationMs", &start.elapsed().as_millis())],
     );
-    result
-}
-
-/// Change the `service bgp` block with `edit` and apply it, unless it
-/// stays the same.
-pub(crate) async fn change_config(
-    server: &mut BgpServer,
-    edit: impl FnOnce(&mut BgpServiceBody),
-) -> Result<(), Error> {
-    let mut body = server.config_body.clone();
-    edit(&mut body);
-    if body == server.config_body {
-        return Ok(());
-    }
-    apply_body(server, body).await
-}
-
-/// Validate, write and apply a `service bgp` block. A failed validation or
-/// write changes nothing.
-async fn apply_body(server: &mut BgpServer, body: BgpServiceBody) -> Result<(), Error> {
-    let validated = check_body(server, &body)?;
-    write_config(server, &block_text(&body))?;
-    apply_config(server, validated, body).await;
-    Ok(())
 }
 
 /// Check a new `service bgp` block against the running config.
 pub(crate) fn check_body(
-    server: &BgpServer,
-    body: &BgpServiceBody,
+    running: &BgpConfig,
+    body: BgpServiceBody,
 ) -> Result<ValidatedConfig, Error> {
-    let new_config = BgpConfig::from_body(body).map_err(Error::InvalidArgument)?;
-    validate_config(&server.config, new_config)
+    let new = ValidatedConfig::new(body).map_err(Error::InvalidArgument)?;
+    validate_changes(running, &new.config).map_err(Error::InvalidArgument)?;
+    Ok(new)
 }
 
 /// The text of the `service bgp` block `body`, as written to `ggrt.conf`.
@@ -122,18 +116,8 @@ pub(crate) fn block_text(body: &BgpServiceBody) -> String {
     format!("{}\n", body)
 }
 
-/// Validate everything in a new config that can fail to apply.
-pub(crate) fn validate_config(old: &BgpConfig, new: BgpConfig) -> Result<ValidatedConfig, Error> {
-    validate_changes(old, &new).map_err(Error::InvalidArgument)?;
-    let policy_ctx = validate_values(&new).map_err(Error::InvalidArgument)?;
-    Ok(ValidatedConfig {
-        config: new,
-        policy_ctx,
-    })
-}
-
 /// Validate every value in `config` and build its policy context.
-pub(crate) fn validate_values(config: &BgpConfig) -> Result<PolicyContext, String> {
+fn validate_values(config: &BgpConfig) -> Result<PolicyContext, String> {
     config.validate()?;
     for cache in &config.rpki_caches {
         rpki_cache_to_transport(cache)?;
@@ -173,18 +157,6 @@ fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Resul
         }
     }
     Ok(())
-}
-
-/// Write the `service bgp` block `text` to `ggrt.conf`. No-op without a
-/// config file.
-fn write_config(server: &BgpServer, text: &str) -> Result<(), Error> {
-    let Some(path) = &server.config_path else {
-        return Ok(());
-    };
-    write_service_block(path, SERVICE_KIND, text, WRITE_LOCK_TIMEOUT).map_err(|e| {
-        error!(error = %e, "failed to write ggrt.conf");
-        Error::Internal(format!("failed to write ggrt.conf: {}", e))
-    })
 }
 
 /// What a peer config change means for the running session.
@@ -299,11 +271,13 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
     }
 }
 
-/// Apply a validated config, written as `body`, in memory. Runtime
-/// failures, such as a listener bind, are logged.
-async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: BgpServiceBody) {
-    let ValidatedConfig { config, policy_ctx } = validated;
-    server.config_body = body;
+/// Apply a validated config in memory. Runtime failures, such as a listener
+/// bind, are logged.
+pub(super) async fn apply_config(
+    server: &mut BgpServer,
+    config: BgpConfig,
+    policy_ctx: PolicyContext,
+) {
     let old_config = server.config.clone();
     let old_policy_ctx = mem::replace(&mut server.policy_ctx, policy_ctx);
     let mut refresh_peer_ips = server.reconfigure_peers(&config).await;
@@ -431,19 +405,20 @@ fn validate_changes(old: &BgpConfig, new: &BgpConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Replace the `originate` and `originate-ls` entries for these routes and
-/// save the config. A route listed twice keeps its last entry.
-pub(crate) async fn save_originates(
-    server: &mut BgpServer,
+/// The `service bgp` block with these `originate` and `originate-ls` entries,
+/// which replace those for the same routes. A route listed twice keeps its last
+/// entry. `None` if nothing changes.
+pub(crate) fn with_originates(
+    running: &ValidatedConfig,
     ip_entries: Vec<(IpNetwork, OriginateRoute)>,
     ls_entries: Vec<(LsNlri, OriginateLsRoute)>,
-) -> Result<(), Error> {
-    let identifier = server.config.bgp_ls.instance_id;
+) -> Option<BgpServiceBody> {
+    let identifier = running.config.bgp_ls.instance_id;
     info!(
         count = ip_entries.len() + ls_entries.len(),
         "saving originated routes via request"
     );
-    let edit = |body: &mut BgpServiceBody| {
+    running.edit_body(|body| {
         for (prefix, entry) in ip_entries {
             let stmt = BgpStmt::Setting(BgpSetting::Originate(Box::new(entry)));
             set_stmt(&mut body.items, stmt, |stmt| {
@@ -456,29 +431,23 @@ pub(crate) async fn save_originates(
                 ls_stmt_key(stmt, identifier).as_ref() == Some(&nlri)
             });
         }
-    };
-    change_config(server, edit).await
+    })
 }
 
-/// Remove the `originate` or `originate-ls` entry for a route and save the
-/// config. Returns whether there was one. A BGP-LS key must be canonical.
-pub(crate) async fn remove_originate(
-    server: &mut BgpServer,
+/// The `service bgp` block without the `originate` or `originate-ls` entry
+/// for a route. `None` if there is no entry. A BGP-LS key must be canonical.
+pub(crate) fn without_originate(
+    running: &ValidatedConfig,
     key: &RouteKey,
-) -> Result<bool, Error> {
-    let identifier = server.config.bgp_ls.instance_id;
-    let mut removed = false;
-    let edit = |body: &mut BgpServiceBody| {
-        removed = remove_stmts(&mut body.items, |stmt| match key {
-            RouteKey::Prefix(prefix) => ip_stmt_key(stmt).as_ref() == Some(prefix),
-            RouteKey::LinkState(nlri) => {
-                ls_stmt_key(stmt, identifier).as_ref() == Some(nlri.as_ref())
-            }
-            RouteKey::Evpn(_) => false,
-        });
-    };
-    change_config(server, edit).await?;
-    Ok(removed)
+) -> Option<BgpServiceBody> {
+    let identifier = running.config.bgp_ls.instance_id;
+    let mut body = running.body.clone();
+    let removed = remove_stmts(&mut body.items, |stmt| match key {
+        RouteKey::Prefix(prefix) => ip_stmt_key(stmt).as_ref() == Some(prefix),
+        RouteKey::LinkState(nlri) => ls_stmt_key(stmt, identifier).as_ref() == Some(nlri.as_ref()),
+        RouteKey::Evpn(_) => false,
+    });
+    removed.then_some(body)
 }
 
 fn ip_key(entry: &OriginateRoute) -> Option<IpNetwork> {
@@ -1104,9 +1073,8 @@ mod tests {
                 server.peers.insert(peer_ip.parse().unwrap(), peer);
             }
 
-            commit_config(&mut server, body(&CONF.replace(from, to)))
-                .await
-                .unwrap();
+            let validated = check_body(&server.config, body(&CONF.replace(from, to))).unwrap();
+            apply_config(&mut server, validated.config, validated.policy_ctx).await;
 
             let mut refreshed: Vec<String> = server
                 .peers

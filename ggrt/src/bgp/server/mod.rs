@@ -14,6 +14,7 @@
 
 mod bmp;
 pub(crate) mod config;
+mod config_task;
 mod handle;
 mod krib;
 pub(crate) mod metrics;
@@ -26,7 +27,8 @@ pub use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 pub(crate) use bmp::bmp_route_format;
 pub use bmp::{BmpOp, BmpPeerIdentity, BmpPeerStats, BmpTaskInfo};
 pub use config::build_telemetry_sink;
-use config::{originated_routes, validate_values};
+use config::{originated_routes, ValidatedConfig};
+use config_task::{ConfigOp, ConfigTask};
 pub use handle::{Error, Server, ServerInfo};
 pub use peer_info::{
     AdminState, ConnectionInfo, ConnectionState, LastSession, LocalNextHops, PeerInfo,
@@ -55,7 +57,6 @@ use crate::channel::{BoundedChannel, UnboundedChannel};
 use crate::conf::bgp::{Asn, BgpConfig, PeerConfig, PrometheusConfig};
 use crate::conf::fs::read_service_block;
 use crate::conf::lang::parse;
-use crate::conf::lang_bgp::BgpServiceBody;
 use crate::consts::CONN_ACCEPT_RETRY_DELAY_MS;
 use crate::krib::{
     start as start_krib, KernelError, KribClient, RouteInstall, RouteProtocol, SystemKernel,
@@ -168,6 +169,8 @@ pub struct BgpServer {
     pub(crate) local_addr: IpAddr,
     pub(crate) local_port: u16,
     mgmt_ops: BoundedChannel<MgmtOp>,
+    /// To the config task, which runs as long as the server exists.
+    config_op_tx: mpsc::Sender<ConfigOp>,
     server_ops: UnboundedChannel<ServerOp>,
     peer_events: UnboundedChannel<PeerEvent>,
     rpki_events: UnboundedChannel<RpkiEvent>,
@@ -184,12 +187,6 @@ pub struct BgpServer {
     listener: Option<StdTcpListener>,
     /// Peers with a TCP MD5 key on the listener
     listener_md5_peers: HashSet<IpAddr>,
-    /// Path to ggrt.conf. Config changes write the `service bgp` block
-    /// here. `None` when started from a `BgpConfig` value: changes stay in
-    /// memory.
-    pub(crate) config_path: Option<PathBuf>,
-    /// The running `service bgp` block.
-    pub(crate) config_body: BgpServiceBody,
     /// This server's telemetry. Hot reload swaps the sink through it.
     pub telemetry: Telemetry,
     /// Prometheus scrape listener: its config and task.
@@ -202,6 +199,12 @@ pub struct BgpServer {
 /// The `service` block this daemon owns in ggrt.conf.
 pub(crate) const SERVICE_KIND: &str = "bgp";
 
+/// How many management ops can wait before the sender waits.
+const MGMT_OP_QUEUE_SIZE: usize = 100;
+
+/// How many config ops can wait before the sender waits.
+const CONFIG_OP_QUEUE_SIZE: usize = 100;
+
 /// How often the server emits periodic metrics.
 const METRICS_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -211,7 +214,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 impl BgpServer {
     /// Read the `service bgp` block of `ggrt.conf` at `config_path`, then
     /// construct the server. Other blocks are not parsed. Every config
-    /// change is saved to `config_path`.
+    /// change is saved to `config_path`. Fails outside a tokio runtime.
     pub fn new(config_path: PathBuf) -> Result<Self, Error> {
         let invalid = |e: String| Error::InvalidConfig(format!("{}: {}", config_path.display(), e));
         let text = read_service_block(&config_path, SERVICE_KIND)
@@ -222,22 +225,27 @@ impl BgpServer {
             .bgp()
             .cloned()
             .ok_or_else(|| invalid("missing 'service bgp' block".to_string()))?;
-        let config = BgpConfig::from_body(&body).map_err(invalid)?;
-        let mut server = Self::from_config(config)?;
-        server.config_path = Some(config_path);
-        server.config_body = body;
-        Ok(server)
+        let running = ValidatedConfig::new(body).map_err(invalid)?;
+        Self::build(running, Some(config_path))
     }
 
     /// Construct the server from a config value. Nothing is read from or
-    /// written to disk: config changes apply in memory.
+    /// written to disk: config changes apply in memory. Fails outside a tokio
+    /// runtime.
     pub fn from_config(mut config: BgpConfig) -> Result<Self, Error> {
         for peer in &mut config.peers {
             peer.fill_name();
         }
-        let config_body = config.to_bgp_service_body().map_err(Error::InvalidConfig)?;
-        let config = BgpConfig::from_body(&config_body).map_err(Error::InvalidConfig)?;
-        let policy_ctx = validate_values(&config).map_err(Error::InvalidConfig)?;
+        let body = config.to_bgp_service_body().map_err(Error::InvalidConfig)?;
+        let running = ValidatedConfig::new(body).map_err(Error::InvalidConfig)?;
+        Self::build(running, None)
+    }
+
+    /// Without a path, config changes stay in memory.
+    fn build(running: ValidatedConfig, config_path: Option<PathBuf>) -> Result<Self, Error> {
+        let runtime = Handle::try_current().map_err(|e| Error::Internal(e.to_string()))?;
+        let config = running.config.clone();
+        let policy_ctx = running.policy_ctx.clone();
         let local_bgp_id = u32::from(config.router_id);
         let sock_addr: SocketAddr = config.listen_addr.parse().map_err(|_| {
             Error::InvalidConfig(format!("invalid listen address {}", config.listen_addr))
@@ -247,8 +255,17 @@ impl BgpServer {
         let telemetry = Telemetry::new(config.router_id.to_string());
         telemetry.set_sink(build_telemetry_sink(&config));
 
+        let server_ops = UnboundedChannel::new();
+        let (config_op_tx, config_op_rx) = mpsc::channel(CONFIG_OP_QUEUE_SIZE);
+        let config_task = ConfigTask {
+            path: config_path,
+            running,
+            server_op_tx: server_ops.tx.clone(),
+            telemetry: telemetry.clone(),
+        };
+        runtime.spawn(config_task.run(config_op_rx));
+
         Ok(BgpServer {
-            config_body,
             peers: HashMap::new(),
             rib: Rib::new(LocRibConfig {
                 max_ls_entries: config.bgp_ls.max_ls_entries,
@@ -259,8 +276,9 @@ impl BgpServer {
             local_bgp_id,
             local_addr,
             local_port: sock_addr.port(),
-            mgmt_ops: BoundedChannel::new(100),
-            server_ops: UnboundedChannel::new(),
+            mgmt_ops: BoundedChannel::new(MGMT_OP_QUEUE_SIZE),
+            config_op_tx,
+            server_ops,
             peer_events: UnboundedChannel::new(),
             rpki_events: UnboundedChannel::new(),
             last_peer_task_num: 0,
@@ -270,7 +288,6 @@ impl BgpServer {
             listener_fd: None,
             listener: None,
             listener_md5_peers: HashSet::new(),
-            config_path: None,
             telemetry,
             prometheus_listener: None,
             krib: Krib::disconnected(),
@@ -280,7 +297,7 @@ impl BgpServer {
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
-        Server::new(self.mgmt_ops.tx.clone())
+        Server::new(self.mgmt_ops.tx.clone(), self.config_op_tx.clone())
     }
 
     /// Uses this krib. Without one, the server starts its own, which
@@ -460,10 +477,14 @@ impl BgpServer {
         }
     }
 
-    /// Close every session and wait until the Ceases are written and the peer
-    /// tasks exit, then stop BMP, RTR and Prometheus tasks.
+    /// Close every session and wait until the Ceases are written, the peer
+    /// tasks exit and a config write finishes, then stop BMP, RTR and
+    /// Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
+        // Ends the config task, after a write that is running.
+        self.server_ops.rx.close();
+        while self.server_ops.rx.try_recv().is_ok() {}
         let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
         if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
@@ -487,11 +508,15 @@ impl BgpServer {
                 peer_op_tx.closed().await;
             }
         };
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, peers_done)
-            .await
-            .is_err()
-        {
+        let (peers_done, write_done) = tokio::join!(
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, peers_done),
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, self.config_op_tx.closed()),
+        );
+        if peers_done.is_err() {
             warn!("peer tasks did not stop within the shutdown timeout");
+        }
+        if write_done.is_err() {
+            warn!("ggrt.conf was not written within the shutdown timeout");
         }
 
         self.bmp_tasks.clear();
@@ -629,6 +654,7 @@ impl Drop for ServerThread {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
+    use super::config_task::ConfigOp;
     use super::ops_peer::PeerTaskId;
     use super::*;
     use crate::bgp::peer::{PeerCapabilities, PeerOp};
@@ -638,6 +664,7 @@ pub(crate) mod test_helpers {
     use crate::conf::testutil::TempDir;
     use std::fs;
     use std::net::Ipv4Addr;
+    use tokio::sync::oneshot;
 
     pub(crate) fn peer_info() -> PeerInfo {
         let (peer_op_tx, _peer_op_rx) = mpsc::unbounded_channel();
@@ -662,6 +689,22 @@ pub(crate) mod test_helpers {
         fs::write(&path, config.to_conf_str().unwrap()).unwrap();
         let server = BgpServer::new(path).expect("valid config");
         (server, dir)
+    }
+
+    /// Send the config task an op, with the server handling what the task
+    /// asks for.
+    pub(crate) async fn change_config(
+        server: &mut BgpServer,
+        op: impl FnOnce(oneshot::Sender<Result<(), Error>>) -> ConfigOp,
+    ) -> Result<(), Error> {
+        let (tx, mut rx) = oneshot::channel();
+        server.config_op_tx.send(op(tx)).await.unwrap();
+        loop {
+            tokio::select! {
+                result = &mut rx => return result.unwrap(),
+                Some(op) = server.server_ops.rx.recv() => server.handle_server_op(op).await,
+            }
+        }
     }
 
     pub(crate) fn peer_ip() -> IpAddr {
@@ -728,8 +771,8 @@ mod tests {
     use tokio::runtime::Builder as RuntimeBuilder;
     use tokio::time::{sleep, timeout};
 
-    #[test]
-    fn test_from_config() {
+    #[tokio::test]
+    async fn test_from_config() {
         let valid = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
 
@@ -755,7 +798,7 @@ mod tests {
         ];
         for (name, config, want_err) in cases {
             match (BgpServer::from_config(config), want_err) {
-                (Ok(server), None) => assert!(server.config_path.is_none(), "{name}"),
+                (Ok(_), None) => {}
                 (Err(err), Some(want)) => {
                     assert!(err.to_string().contains(want), "{name}: {err}")
                 }
@@ -765,8 +808,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_resolve_policies() {
+    #[tokio::test]
+    async fn test_resolve_policies() {
         struct TestCase {
             desc: &'static str,
             user_policies: Vec<&'static str>,
@@ -860,7 +903,8 @@ mod tests {
     #[tokio::test]
     async fn test_stopped_after_server_panic() {
         let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(1);
-        let bgp = Server::new(mgmt_op_tx);
+        let (config_op_tx, _) = mpsc::channel(1);
+        let bgp = Server::new(mgmt_op_tx, config_op_tx);
         let thread = ServerThread::spawn(async move {
             let _mgmt_op_rx = mgmt_op_rx;
             panic!("server panic");
