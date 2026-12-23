@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Load test for RPKI updates against full tables from several peers.
+//! Load tests for RPKI updates.
 
 use crate::generate_test_routes;
+use crate::sender::SenderConnection;
 use crate::utils::{
     announce, create_load_test_policies, establish_upstream_peers, BgpClient, BgpdProcess,
 };
@@ -25,6 +26,7 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::rpki::rtr::{
     CacheResponse, EndOfData, Ipv4Prefix, Message, ParseError, Serial, SerialNotify,
 };
+use ggrt::bgp::rpki::vrp::Vrp;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -32,12 +34,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
-const PEERS: usize = 4;
-const ROUTES: usize = 1_000_000;
-const UPDATES: usize = 20;
 const BAD_ASN: u32 = 64999;
 
-/// An RTR cache that sends one VRP per update.
+/// An RTR cache.
 struct Cache {
     stream: TcpStream,
     serial: u32,
@@ -59,32 +58,35 @@ impl Cache {
         }
     }
 
-    /// Send a VRP for `prefix` from BAD_ASN, announced or withdrawn.
-    async fn send(&mut self, prefix: Ipv4Net, announce: bool) {
+    /// Send `vrps` in one response, announced or withdrawn.
+    async fn send(&mut self, vrps: &[Vrp], announce: bool) {
         self.serial += 1;
-        let messages = [
-            Message::CacheResponse(CacheResponse { session_id: 1 }),
+        let mut messages = vec![Message::CacheResponse(CacheResponse { session_id: 1 })];
+        messages.extend(vrps.iter().map(|vrp| {
+            let IpNetwork::V4(prefix) = vrp.prefix else {
+                panic!("v4 only")
+            };
             Message::Ipv4Prefix(Ipv4Prefix {
                 flags: announce as u8,
                 prefix_length: prefix.prefix_length,
-                max_length: prefix.prefix_length,
+                max_length: vrp.max_length,
                 prefix: prefix.addr,
-                asn: BAD_ASN,
-            }),
-            Message::EndOfData(EndOfData {
-                session_id: 1,
-                serial: Serial(self.serial),
-                refresh_interval: 3600,
-                retry_interval: 600,
-                expire_interval: 7200,
-            }),
-        ];
+                asn: vrp.origin_as,
+            })
+        }));
+        messages.push(Message::EndOfData(EndOfData {
+            session_id: 1,
+            serial: Serial(self.serial),
+            refresh_interval: 3600,
+            retry_interval: 600,
+            expire_interval: 7200,
+        }));
         let bytes: Vec<u8> = messages.iter().flat_map(Message::serialize).collect();
         self.stream.write_all(&bytes).await.unwrap();
     }
 
-    /// Notify, wait for the Serial Query, then send the VRP.
-    async fn update(&mut self, prefix: Ipv4Net, announce: bool) {
+    /// Notify, wait for the Serial Query, then send `vrps`.
+    async fn update(&mut self, vrps: &[Vrp], announce: bool) {
         let notify = Message::SerialNotify(SerialNotify {
             session_id: 1,
             serial: Serial(self.serial + 1),
@@ -92,7 +94,7 @@ impl Cache {
         self.stream.write_all(&notify.serialize()).await.unwrap();
         let msg = self.read_message().await;
         assert!(matches!(msg, Message::SerialQuery(_)), "got {msg:?}");
-        self.send(prefix, announce).await;
+        self.send(vrps, announce).await;
     }
 }
 
@@ -120,10 +122,16 @@ fn median(mut times: Vec<Duration>) -> Duration {
     times[times.len() / 2]
 }
 
-/// Times how long one VRP change takes to reject, then restore, a prefix's
-/// routes when 4 peers each send 1M routes.
-#[tokio::test]
-async fn test_rpki_update_load() {
+/// A bgpd that rejects RPKI-invalid routes, with a cache and `peer_count`
+/// upstream peers.
+struct RpkiSetup {
+    bgpd: BgpdProcess,
+    client: BgpClient,
+    cache: Cache,
+    peers: Vec<SenderConnection>,
+}
+
+async fn setup_rpki(peer_count: usize) -> RpkiSetup {
     tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init()
@@ -173,15 +181,19 @@ async fn test_rpki_update_load() {
     let mut cache = Cache { stream, serial: 0 };
     let msg = cache.read_message().await;
     assert!(matches!(msg, Message::ResetQuery(_)), "got {msg:?}");
-    let unused = Ipv4Net {
-        addr: Ipv4Addr::new(192, 0, 2, 0),
-        prefix_length: 24,
+    let unused = Vrp {
+        prefix: IpNetwork::V4(Ipv4Net {
+            addr: Ipv4Addr::new(192, 0, 2, 0),
+            prefix_length: 24,
+        }),
+        max_length: 24,
+        origin_as: BAD_ASN,
     };
-    cache.send(unused, true).await;
+    cache.send(&[unused], true).await;
 
     let target = format!("127.0.0.1:{}", bgpd.bgp_port);
-    let mut peers = establish_upstream_peers(&target, &mut client, PEERS).await;
-    for peer in 0..PEERS {
+    let peers = establish_upstream_peers(&target, &mut client, peer_count).await;
+    for peer in 0..peer_count {
         client
             .set_policy_assignment(SetPolicyAssignmentRequest {
                 peer_addr: format!("127.0.0.{}", 1 + peer),
@@ -194,38 +206,105 @@ async fn test_rpki_update_load() {
             .unwrap();
     }
 
-    let table = generate_test_routes(Ipv4Addr::new(10, 0, 0, 0), ROUTES, 24);
-    let full = (ROUTES * PEERS) as u64;
-    let start = Instant::now();
-    for peer in &mut peers {
-        announce(peer, &table).await;
+    RpkiSetup {
+        bgpd,
+        client,
+        cache,
+        peers,
     }
-    wait_paths(&mut client, full).await;
-    let ingest = start.elapsed();
+}
 
-    // Each round invalidates one prefix, then withdraws the VRP.
+/// Each round announces its VRPs, which reject `invalid_count` of the
+/// `path_count` paths, then withdraws them. Returns the median time of each step.
+async fn time_updates(
+    setup: &mut RpkiSetup,
+    rounds: &[Vec<Vrp>],
+    path_count: u64,
+    invalid_count: u64,
+) -> (Duration, Duration) {
     let mut invalidate = Vec::new();
     let mut revalidate = Vec::new();
-    for round in 0..UPDATES {
-        let IpNetwork::V4(prefix) = table[round * (ROUTES / UPDATES)] else {
-            panic!("v4 only")
-        };
-        let update_start = Instant::now();
-        cache.update(prefix, true).await;
-        wait_paths(&mut client, full - PEERS as u64).await;
-        invalidate.push(update_start.elapsed());
+    for vrps in rounds {
+        let start = Instant::now();
+        setup.cache.update(vrps, true).await;
+        wait_paths(&mut setup.client, path_count - invalid_count).await;
+        invalidate.push(start.elapsed());
 
-        let update_start = Instant::now();
-        cache.update(prefix, false).await;
-        wait_paths(&mut client, full).await;
-        revalidate.push(update_start.elapsed());
+        let start = Instant::now();
+        setup.cache.update(vrps, false).await;
+        wait_paths(&mut setup.client, path_count).await;
+        revalidate.push(start.elapsed());
     }
+    (median(invalidate), median(revalidate))
+}
+
+/// Times how long one VRP change takes to reject, then restore, a prefix's
+/// routes when 4 peers each send 1M routes.
+#[tokio::test]
+async fn test_rpki_update_load() {
+    const PEERS: usize = 4;
+    const ROUTES: usize = 1_000_000;
+    const UPDATES: usize = 20;
+
+    let mut setup = setup_rpki(PEERS).await;
+    let table = generate_test_routes(Ipv4Addr::new(10, 0, 0, 0), ROUTES, 24);
+    let path_count = (ROUTES * PEERS) as u64;
+    let start = Instant::now();
+    for peer in &mut setup.peers {
+        announce(peer, &table).await;
+    }
+    wait_paths(&mut setup.client, path_count).await;
+    let ingest = start.elapsed();
+
+    let rounds: Vec<Vec<Vrp>> = table
+        .iter()
+        .step_by(ROUTES / UPDATES)
+        .map(|&prefix| {
+            vec![Vrp {
+                prefix,
+                max_length: prefix.prefix_len(),
+                origin_as: BAD_ASN,
+            }]
+        })
+        .collect();
+    let (invalidate, revalidate) =
+        time_updates(&mut setup, &rounds, path_count, PEERS as u64).await;
 
     println!(
-        "RESULT peers={PEERS} routes={ROUTES} ingest={ingest:?} invalidate={:?} revalidate={:?}",
-        median(invalidate),
-        median(revalidate),
+        "RESULT peers={PEERS} routes={ROUTES} ingest={ingest:?} invalidate={invalidate:?} revalidate={revalidate:?}",
     );
-    drop(peers);
-    bgpd.kill();
+    setup.bgpd.kill();
+}
+
+/// Times how long 20,000 VRPs on one prefix take to reject, then restore, the
+/// 5,000 routes under it.
+#[tokio::test]
+async fn test_rpki_many_vrps_on_one_prefix_load() {
+    const ROUTES: usize = 5_000;
+    const VRPS: u32 = 20_000;
+    const UPDATES: usize = 3;
+
+    let mut setup = setup_rpki(1).await;
+    let table = generate_test_routes(Ipv4Addr::new(10, 0, 0, 0), ROUTES, 24);
+    announce(&mut setup.peers[0], &table).await;
+    let path_count = ROUTES as u64;
+    wait_paths(&mut setup.client, path_count).await;
+
+    let vrps: Vec<Vrp> = (0..VRPS)
+        .map(|idx| Vrp {
+            prefix: IpNetwork::V4(Ipv4Net {
+                addr: Ipv4Addr::new(10, 0, 0, 0),
+                prefix_length: 8,
+            }),
+            max_length: 24,
+            origin_as: 100_000 + idx,
+        })
+        .collect();
+    let rounds = vec![vrps; UPDATES];
+    let (invalidate, revalidate) = time_updates(&mut setup, &rounds, path_count, path_count).await;
+
+    println!(
+        "RESULT vrps={VRPS} routes={ROUTES} invalidate={invalidate:?} revalidate={revalidate:?}",
+    );
+    setup.bgpd.kill();
 }

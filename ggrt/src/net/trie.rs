@@ -17,7 +17,7 @@
 //! Supports subtree (more-specific) and covering (less-specific) queries.
 //! Arena-allocated with implicit path compression.
 
-use crate::net::{Ipv4Net, Ipv6Net};
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Trait for types that can be used as trie keys.
@@ -443,6 +443,29 @@ impl<K: Prefix, V> Default for PrefixTrie<K, V> {
     }
 }
 
+/// The prefixes no other one in `prefixes` covers, each once.
+pub(crate) fn filter_uncovered(prefixes: impl IntoIterator<Item = IpNetwork>) -> Vec<IpNetwork> {
+    let mut prefixes: Vec<IpNetwork> = prefixes.into_iter().collect();
+    // Shorter first, so a prefix comes after any that covers it.
+    prefixes.sort_unstable_by_key(IpNetwork::prefix_len);
+    let mut ipv4 = PrefixTrie::new();
+    let mut ipv6 = PrefixTrie::new();
+    prefixes.retain(|prefix| match prefix {
+        IpNetwork::V4(net) => insert_uncovered(&mut ipv4, *net),
+        IpNetwork::V6(net) => insert_uncovered(&mut ipv6, *net),
+    });
+    prefixes
+}
+
+/// Insert `key` unless an entry covers it. Returns whether it was inserted.
+fn insert_uncovered<K: Prefix>(trie: &mut PrefixTrie<K, ()>, key: K) -> bool {
+    let uncovered = trie.covering(&key).is_empty();
+    if uncovered {
+        trie.insert(key, ());
+    }
+    uncovered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +749,45 @@ mod tests {
         assert_eq!(trie.nodes.len(), nodes_after_insert);
         assert!(trie.free_list.is_empty());
         assert_eq!(trie.get(&prefix), Some(&2));
+    }
+
+    #[test]
+    fn test_filter_uncovered() {
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            ("empty", &[], &[]),
+            (
+                "duplicates",
+                &["10.0.0.0/8", "10.0.0.0/8", "10.0.0.0/8"],
+                &["10.0.0.0/8"],
+            ),
+            (
+                "nested, longest first",
+                &["10.1.1.0/24", "10.1.0.0/16", "10.0.0.0/8", "11.0.0.0/8"],
+                &["10.0.0.0/8", "11.0.0.0/8"],
+            ),
+            (
+                "siblings",
+                &["10.0.0.0/24", "10.0.1.0/24"],
+                &["10.0.0.0/24", "10.0.1.0/24"],
+            ),
+            (
+                "default route covers its own family only",
+                &[
+                    "0.0.0.0/0",
+                    "10.0.0.0/8",
+                    "2001:db8:1::/48",
+                    "2001:db8::/32",
+                ],
+                &["0.0.0.0/0", "2001:db8::/32"],
+            ),
+        ];
+        let parse = |list: &[&str]| -> Vec<IpNetwork> {
+            list.iter().map(|prefix| prefix.parse().unwrap()).collect()
+        };
+        for (name, prefixes, expected) in cases {
+            let mut got = filter_uncovered(parse(prefixes));
+            got.sort_by_key(|prefix| prefix.to_string());
+            assert_eq!(got, parse(expected), "{name}");
+        }
     }
 }

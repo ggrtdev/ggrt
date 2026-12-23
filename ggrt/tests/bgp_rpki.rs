@@ -464,17 +464,21 @@ async fn test_rpki_vrp_update_reevaluation() {
     )])
     .await;
 
-    // Inject VRP: 10.0.0.0/8 max /24 AS 65002 -> all three routes become Valid
-    let vrp = vrp4(10, 0, 0, 0, 8, 24, 65002);
+    // One update with a VRP inside another: 10.0.0.0/24 is too long for the
+    // /8 VRP, and the /16 VRP allows 10.1.0.0/24.
+    let vrps = [
+        vrp4(10, 0, 0, 0, 8, 8, 65002),
+        vrp4(10, 1, 0, 0, 16, 24, 65002),
+    ];
     cache.send_notify().await;
     cache.read_serial_query().await;
-    cache.send_vrps(std::slice::from_ref(&vrp)).await;
+    cache.send_vrps(&vrps).await;
 
     poll_rib(&[(
         &server1,
         vec![
             rpki_v4_route("10.0.0.0/8", RpkiValidation::RpkiValid, &server2),
-            rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiValid, &server2),
+            rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiInvalid, &server2),
             rpki_v4_route("10.1.0.0/24", RpkiValidation::RpkiValid, &server2),
         ],
     )])
@@ -483,7 +487,7 @@ async fn test_rpki_vrp_update_reevaluation() {
     // Withdraw VRPs -> routes go back to NotFound
     cache.send_notify().await;
     cache.read_serial_query().await;
-    cache.send_vrp_withdrawals(std::slice::from_ref(&vrp)).await;
+    cache.send_vrp_withdrawals(&vrps).await;
 
     poll_rib(&[(
         &server1,
