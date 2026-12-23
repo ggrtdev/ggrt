@@ -160,7 +160,7 @@ impl<'a> Resolver<'a> {
         let nh_prefixes = self.routes.covering(nh_addr);
         for (prefix, dest) in nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0) {
             for route in dest.routes_to_resolve() {
-                if !can_resolve(dest, &route, &nh) {
+                if !can_resolve(dest, &route, &nh, self.up_ifaces) {
                     continue;
                 }
                 let lookup = RouteLookup {
@@ -268,16 +268,25 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// Of our routes, only the selected one, unless the kernel refused it or it
-/// has `nh` itself: a route can't be used to reach its own next hop.
-fn can_resolve(dest: &Destination, route: &Route, nh: &NextHop) -> bool {
+/// Of our routes, only the selected one, unless the kernel refused it, its
+/// prefix is a connected subnet or it has `nh` itself: a route can't be used to
+/// reach its own next hop.
+fn can_resolve(
+    dest: &Destination,
+    route: &Route,
+    nh: &NextHop,
+    up_ifaces: &HashSet<InterfaceIndex>,
+) -> bool {
     match route {
         Route::Kernel(_) => true,
         Route::Protocol { group, .. } => {
             let selected = dest
                 .selected()
                 .is_some_and(|(_, selected)| Arc::ptr_eq(selected, group));
-            selected && !dest.is_refused() && !group.nhs.contains_key(nh)
+            selected
+                && !dest.is_refused()
+                && !dest.is_connected(up_ifaces)
+                && !group.nhs.contains_key(nh)
         }
     }
 }
@@ -402,7 +411,7 @@ mod tests {
     use crate::krib::kernel::{FibRoute, KernelError};
     use crate::krib::rib::Rib;
     use crate::krib::tbl_group::NextHopMode;
-    use crate::krib::tbl_route::FibState;
+    use crate::krib::tbl_route::InstallState;
     use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
 
     fn recursive(addr: &str) -> NextHop {
@@ -425,6 +434,7 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             metric: 0,
             ours: false,
+            connected: gateway.is_none(),
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: gateway.map_or(Via::Interface(ifindex), |gateway| {
@@ -444,7 +454,7 @@ mod tests {
     /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
     fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.set_up_ifaces(HashSet::from([1, 3].map(iface_index)));
+        rib.replace_up_ifaces(HashSet::from([1, 3].map(iface_index)));
         rib.replace_kernel_routes(kernel_routes);
         rib
     }
@@ -505,7 +515,7 @@ mod tests {
             set("172.23.0.0/16", vec![recursive("10.255.0.4")]),
         ]);
         let refused = "172.23.0.0/16".parse().unwrap();
-        rib.set_fib_state(&refused, FibState::Failed(KernelError::Unreachable));
+        rib.set_install_state(&refused, InstallState::Failed(KernelError::Unreachable));
         // (name, next hops of the route, kernel next hops)
         let cases = vec![
             ("direct", vec![direct("192.0.2.1")], vec![("192.0.2.1", 1)]),

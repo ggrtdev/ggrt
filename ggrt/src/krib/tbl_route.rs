@@ -49,6 +49,8 @@ pub enum Route {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelRouteInfo {
     pub metric: u32,
+    /// As in `FibRoute`.
+    pub connected: bool,
     pub kind: FibRouteKind,
     pub nhs: Vec<FibNextHop>,
     /// As in `FibRoute`.
@@ -82,6 +84,7 @@ impl From<FibRoute> for Route {
     fn from(route: FibRoute) -> Self {
         Route::Kernel(Box::new(KernelRouteInfo {
             metric: route.metric,
+            connected: route.connected,
             kind: route.kind,
             nhs: route.nhs,
             other_attrs: route.other_attrs,
@@ -89,12 +92,12 @@ impl From<FibRoute> for Route {
     }
 }
 
-/// Whether the kernel has our route for a prefix.
+/// Where our route for a prefix stands in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum FibState {
+pub enum InstallState {
     #[default]
     NotInstalled,
-    /// The kernel still has this route from the last run.
+    /// The kernel still has this route from before a restart.
     Stale(Box<FibRoute>),
     /// With the next hop group it points to, if any.
     Installed(Option<NextHopGroupId>),
@@ -102,24 +105,26 @@ pub enum FibState {
     Failed(KernelError),
 }
 
-impl FibState {
+impl InstallState {
     pub fn is_installed(&self) -> bool {
-        matches!(self, FibState::Installed(_) | FibState::Stale(_))
+        matches!(self, InstallState::Installed(_) | InstallState::Stale(_))
     }
 
     pub fn stale(&self) -> Option<&FibRoute> {
         match self {
-            FibState::Stale(stale) => Some(stale),
-            FibState::NotInstalled | FibState::Installed(_) | FibState::Failed(_) => None,
+            InstallState::Stale(stale) => Some(stale),
+            InstallState::NotInstalled | InstallState::Installed(_) | InstallState::Failed(_) => {
+                None
+            }
         }
     }
 
     /// The next hop group our route in the kernel points to.
     pub fn nh_group(&self) -> Option<NextHopGroupId> {
         match self {
-            FibState::Installed(id) => *id,
-            FibState::Stale(stale) => stale.nh_group,
-            FibState::NotInstalled | FibState::Failed(_) => None,
+            InstallState::Installed(id) => *id,
+            InstallState::Stale(stale) => stale.nh_group,
+            InstallState::NotInstalled | InstallState::Failed(_) => None,
         }
     }
 }
@@ -129,7 +134,7 @@ impl FibState {
 pub struct Destination {
     /// Lowest metric first, ours before the kernel's when equal.
     routes: Vec<Route>,
-    pub fib_state: FibState,
+    pub install_state: InstallState,
 }
 
 impl Destination {
@@ -140,7 +145,7 @@ impl Destination {
     /// The routes that next hops may resolve through, lowest metric first. Has
     /// the stale one while no protocol has a route.
     pub fn routes_to_resolve(&self) -> impl Iterator<Item = Cow<'_, Route>> {
-        let stale = self.fib_state.stale();
+        let stale = self.install_state.stale();
         let stale = stale.filter(|_| self.selected().is_none());
         let position = stale.map_or(0, |stale| {
             self.routes
@@ -152,8 +157,15 @@ impl Destination {
         before.chain(stale).chain(after.iter().map(Cow::Borrowed))
     }
 
-    pub fn is_stale(&self) -> bool {
-        self.fib_state.stale().is_some()
+    /// Whether we have a route for the prefix: from a protocol, or stale from
+    /// before a restart.
+    pub fn has_our_route(&self) -> bool {
+        self.selected().is_some() || self.has_stale_route()
+    }
+
+    /// Whether the kernel still has our route from before a restart.
+    pub fn has_stale_route(&self) -> bool {
+        self.install_state.stale().is_some()
     }
 
     /// Adds a route. A protocol's replaces the one it had. The kernel can have
@@ -237,12 +249,23 @@ impl Destination {
 
     /// The kernel refused our route.
     pub fn is_refused(&self) -> bool {
-        matches!(self.fib_state, FibState::Failed(_))
+        matches!(self.install_state, InstallState::Failed(_))
+    }
+
+    /// Whether the prefix is the subnet of an interface that is up.
+    pub fn is_connected(&self, up_ifaces: &HashSet<InterfaceIndex>) -> bool {
+        self.routes
+            .iter()
+            .flat_map(|route| match route {
+                Route::Kernel(info) if info.connected => info.nhs.as_slice(),
+                Route::Kernel(_) | Route::Protocol { .. } => &[],
+            })
+            .any(|nh| up_ifaces.contains(&nh.via.ifindex()))
     }
 
     /// Interfaces the kernel's routes and our stale one go through.
     pub fn ifaces(&self) -> HashSet<InterfaceIndex> {
-        let stale = self.fib_state.stale();
+        let stale = self.install_state.stale();
         self.routes
             .iter()
             .flat_map(|route| match route {
@@ -255,7 +278,7 @@ impl Destination {
     }
 
     fn is_empty(&self) -> bool {
-        self.routes.is_empty() && self.fib_state == FibState::NotInstalled
+        self.routes.is_empty() && self.install_state == InstallState::NotInstalled
     }
 }
 
@@ -343,6 +366,7 @@ impl RouteTable {
                     prefix,
                     metric: info.metric,
                     ours: false,
+                    connected: info.connected,
                     kind: info.kind,
                     nhs: info.nhs.clone(),
                     nh_group: None,
@@ -362,6 +386,7 @@ mod tests {
     fn kernel_route(metric: u32, gateway: &str) -> Route {
         Route::Kernel(Box::new(KernelRouteInfo {
             metric,
+            connected: false,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: Via::Gateway(Gateway {
@@ -440,6 +465,7 @@ mod tests {
                 "10.9.0.0/16",
                 Route::Kernel(Box::new(KernelRouteInfo {
                     metric: 0,
+                    connected: false,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
                     other_attrs: Box::default(),

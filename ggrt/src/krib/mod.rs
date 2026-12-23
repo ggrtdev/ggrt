@@ -343,6 +343,8 @@ pub enum RouteState {
     Stale,
     /// From the OS or another program.
     Kernel,
+    /// Not installed: one of our interfaces is on this subnet.
+    Skipped,
 }
 
 /// A route krib has, and its state.

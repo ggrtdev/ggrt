@@ -367,6 +367,10 @@ fn tree_show_krib() -> Vec<Node> {
         (RouteState::Failed, "Routes the kernel refused"),
         (RouteState::Stale, "Our routes from the last run"),
         (RouteState::Kernel, "Routes of the OS and other programs"),
+        (
+            RouteState::Skipped,
+            "Routes not installed because an interface is on their subnet",
+        ),
     ];
     let mut filters: Vec<Node> = states
         .into_iter()

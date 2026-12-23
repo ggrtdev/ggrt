@@ -54,6 +54,7 @@ Returns our routes and the kernel's other routes as a stream of `Route`, IPv4 fi
 | `ROUTE_STATE_FAILED` | The kernel refused it, see `error` |
 | `ROUTE_STATE_STALE` | Ours from before a restart, not sent again yet |
 | `ROUTE_STATE_KERNEL` | From the OS or another program |
+| `ROUTE_STATE_SKIPPED` | We don't install it, because one of our interfaces is on this subnet. The kernel reaches the subnet directly |
 
 Fails with `INVALID_ARGUMENT` if the prefix can't be parsed.
 
