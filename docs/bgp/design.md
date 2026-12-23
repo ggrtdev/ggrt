@@ -170,8 +170,9 @@ flowchart LR
   `accepted` paths are the Loc-RIB.
 - IPv4 and IPv6 tables are prefix tries.
 - Each peer's Adj-RIB-Out is a table of its own.
-- Each peer also has an index of the prefixes it sent, so work on one peer's
-  routes costs only as much as that peer's table.
+- Each peer also has an index of the prefixes it sent, with stale ones apart, so
+  work on one peer's routes costs only as much as that peer's table, and a sweep
+  only as much as its stale routes.
 
 ### How a route flows
 
