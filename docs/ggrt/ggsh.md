@@ -160,7 +160,7 @@ peer <name> family <afi> <safi> export policy <policy>
 ```
 policy <name> match <set-name> <accept|reject>
 policy <name> default <accept|reject>
-prefix-list <name> <prefix>
+prefix-list <name> <prefix> [exact | ge <N> | le <M> | ge <N> le <M>]
 ```
 
 ### Service Blocks
@@ -214,7 +214,7 @@ unset peer <name> remote-as           # Clear one peer setting
 unset peer <name> family <afi> <safi> # Remove a family block
 unset policy <name>                   # Remove a policy
 unset prefix-list <name>              # Remove a prefix-list
-unset prefix-list <name> <prefix>     # Remove one entry
+unset prefix-list <name> <prefix> [exact | ge <N> | le <M> | ge <N> le <M>]  # Remove one entry
 unset bmp-server <addr>
 unset rpki-cache <addr>
 unset bgp-ls
