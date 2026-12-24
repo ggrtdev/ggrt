@@ -49,6 +49,8 @@ pub(super) struct PeerConn {
     /// OPEN we sent on this connection.
     pub(super) sent_open: Option<OpenMessage>,
     read_task: JoinHandle<()>,
+    /// Ends once the last message is written.
+    pub(super) write_task: Option<JoinHandle<()>>,
 }
 
 /// The write task ends with the connection, unless it is writing a
@@ -92,7 +94,7 @@ impl PeerConn {
         let local_addr = tx.local_addr().ok();
         let remote_addr = tx.peer_addr().ok();
         let (msg_tx, outgoing) = mpsc::unbounded_channel();
-        tokio::spawn(write_messages(tx, remote_addr, outgoing));
+        let write_task = tokio::spawn(write_messages(tx, remote_addr, outgoing));
 
         PeerConn {
             msg_rx,
@@ -101,6 +103,7 @@ impl PeerConn {
             remote_addr,
             sent_open: None,
             read_task,
+            write_task: Some(write_task),
         }
     }
 

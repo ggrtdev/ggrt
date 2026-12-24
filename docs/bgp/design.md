@@ -106,6 +106,13 @@ flowchart LR
 - **A failed write** only stops sending. We still read what the peer sent before
   the connection failed, so a NOTIFICATION among it isn't mistaken for a lost
   connection.
+- **A commit that stops several peers.** A session between loopbacks can run
+  over a route learned from the peer on the link. If a commit removed both peers
+  and deleted that route first, the Cease of the loopback session couldn't leave,
+  and the other side would keep the session until its hold timer expires. So a
+  commit first sends the Cease of every peer it removes, restarts or shuts down,
+  and then removes their routes. It waits at most 1 second for a peer that isn't
+  reading, then goes on.
 
 ## Routes
 

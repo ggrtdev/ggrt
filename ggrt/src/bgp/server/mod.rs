@@ -43,8 +43,7 @@ pub(crate) mod prometheus;
 pub(crate) mod propagate;
 
 use crate::bgp::log::{error, info, warn};
-use crate::bgp::peer::BgpState;
-use crate::bgp::peer::{PeerOp, PeerStatistics};
+use crate::bgp::peer::{BgpState, PeerStatistics};
 use crate::bgp::policy::{Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiEvent, RpkiOp};
 use crate::bgp::rpki::vrp::VrpTable;
@@ -69,6 +68,7 @@ use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use ops_peer::PeerEvent;
+use peer::{PeerStop, PeerStopKind};
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -459,22 +459,28 @@ impl BgpServer {
         }
     }
 
-    /// Close every session and wait for the peer tasks to exit, then stop BMP,
-    /// RTR and Prometheus tasks.
+    /// Close every session and wait until the Ceases are written and the peer
+    /// tasks exit, then stop BMP, RTR and Prometheus tasks.
     async fn shutdown(&mut self) {
         info!("BGP server shutting down");
         let retains_fib = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.krib.retains_fib()).await;
         if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
+        let stops: Vec<PeerStop> = self
+            .peers
+            .keys()
+            .map(|peer_ip| PeerStop {
+                peer_ip: *peer_ip,
+                kind: PeerStopKind::Remove(CeaseSubcode::AdministrativeShutdown),
+            })
+            .collect();
+        self.stop_peers(&stops, SHUTDOWN_TIMEOUT).await;
         let peer_op_txs: Vec<_> = self
             .peers
             .drain()
             .map(|(_, peer)| peer.peer_op_tx)
             .collect();
-        for peer_op_tx in &peer_op_txs {
-            let _ = peer_op_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
-        }
         let peers_done = async {
             for peer_op_tx in &peer_op_txs {
                 peer_op_tx.closed().await;
@@ -616,7 +622,7 @@ impl Drop for ServerThread {
 pub(crate) mod test_helpers {
     use super::ops_peer::PeerTaskId;
     use super::*;
-    use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::peer::{PeerCapabilities, PeerOp};
     use crate::bgp::table::{PendingRoute, RoutePath};
     use crate::bgp::test_helpers::create_test_path;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};

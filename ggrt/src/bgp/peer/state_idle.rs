@@ -59,14 +59,18 @@ impl Peer {
                         Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                             self.deferred_afi_safis = afi_safis;
                         }
-                        Some(PeerOp::ManualStop) => {
+                        Some(PeerOp::ManualStop(peer_stopped_tx)) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
+                            self.notify_stopped(peer_stopped_tx);
                             // Re-enter Idle without the IdleHoldTimer
                             self.set_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
-                        Some(PeerOp::Shutdown(_)) => return true,
+                        Some(PeerOp::Shutdown(_, peer_stopped_tx)) => {
+                            self.notify_stopped(peer_stopped_tx);
+                            return true;
+                        }
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
                             self.set_stopped();
@@ -119,14 +123,18 @@ impl Peer {
                         Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                             self.deferred_afi_safis = afi_safis;
                         }
-                        Some(PeerOp::ManualStop) => {
+                        Some(PeerOp::ManualStop(peer_stopped_tx)) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
+                            self.notify_stopped(peer_stopped_tx);
                             // Re-enter Idle without the IdleHoldTimer
                             self.set_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
-                        Some(PeerOp::Shutdown(_)) => return true,
+                        Some(PeerOp::Shutdown(_, peer_stopped_tx)) => {
+                            self.notify_stopped(peer_stopped_tx);
+                            return true;
+                        }
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
                             self.set_stopped();
