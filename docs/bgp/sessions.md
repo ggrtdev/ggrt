@@ -99,6 +99,10 @@ The rules:
   If the peer closes it instead, we drop it and keep the session.
   Without graceful restart, the new connection is closed with a CEASE
   (Connection Collision Resolution).
+- A connection to an address other than the peer's `local-addr` belongs to
+  another peering (RFC 4271 Section 8.2.1) and gets a CEASE. Without
+  `local-addr`, the same goes for a connection to an address other than
+  the one an Established session uses.
 
 ## Errors in UPDATEs
 
