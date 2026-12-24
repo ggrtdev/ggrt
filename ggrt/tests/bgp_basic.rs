@@ -488,6 +488,7 @@ async fn test_as_loop_prevention() {
 async fn test_ipv6_route_exchange() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig {
         afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+        rs_client: Some(true),
         ..PeerConfig::default()
     })
     .await;
@@ -514,16 +515,20 @@ async fn test_ipv6_route_exchange() {
     .await;
 
     // Poll for both IPv4 and IPv6 routes to appear in Server1's RIB
-    // eBGP: IPv4 next hop rewritten to sender's address
-    // Cross-family (IPv6 route over IPv4 session): IPv6 next hop preserved
     poll_rib(&[(
         &server1,
         vec![
-            expected_route("10.0.0.0/24", PathParams::from_peer(&server2)),
+            expected_route(
+                "10.0.0.0/24",
+                PathParams {
+                    next_hop: "192.168.1.1".to_string(),
+                    ..PathParams::from_peer(&server2)
+                },
+            ),
             expected_route(
                 "2001:db8::/32",
                 PathParams {
-                    next_hop: "2001:db8::1".to_string(), // IPv6 next hop preserved
+                    next_hop: "2001:db8::1".to_string(),
                     ..PathParams::from_peer(&server2)
                 },
             ),
@@ -556,65 +561,6 @@ async fn test_ipv6_route_exchange() {
     assert!(verify_peers(&server2, vec![server1.to_peer(BgpState::Established)],).await);
 }
 
-#[tokio::test]
-async fn test_ipv6_route_over_ipv4_session_keeps_nh() {
-    let server1 = start_test_server(bgp_config(
-        65001,
-        "127.0.0.1:0",
-        Ipv4Addr::new(1, 1, 1, 1),
-        90,
-    ))
-    .await;
-
-    let server2 = start_test_server(bgp_config(
-        65002,
-        "127.0.0.2:0",
-        Ipv4Addr::new(2, 2, 2, 2),
-        90,
-    ))
-    .await;
-
-    let [server1, server2] = chain_servers(
-        [server1, server2],
-        PeerConfig {
-            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
-            ..PeerConfig::default()
-        },
-    )
-    .await;
-
-    // Server2 announces IPv6 route with explicit next-hop
-    announce_and_verify_route(
-        &server2,
-        &[&server1],
-        RouteParams::Ip(Box::new(IpRouteParams {
-            prefix: "2001:db8::/32".to_string(),
-            next_hop: "2001:db8::1".to_string(),
-            ..Default::default()
-        })),
-        // IPv6 route over an IPv4 session keeps its explicit next hop (RFC 2545).
-        PathParams {
-            next_hop: "2001:db8::1".to_string(),
-            ..PathParams::from_peer(&server2)
-        },
-    )
-    .await;
-
-    // Withdraw the route
-    server2
-        .client
-        .remove_route(RemoveRouteRequest {
-            key: Some(remove_route_request::Key::Prefix(
-                "2001:db8::/32".to_string(),
-            )),
-        })
-        .await
-        .expect("Failed to withdraw IPv6 route");
-
-    poll_route_withdrawal(&[&server1]).await;
-    assert!(verify_peers(&server1, vec![server2.to_peer(BgpState::Established)],).await);
-    assert!(verify_peers(&server2, vec![server1.to_peer(BgpState::Established)],).await);
-}
 #[tokio::test]
 async fn test_route_advertised_when_peer_becomes_established() {
     let server = start_test_server(bgp_config(
@@ -844,62 +790,56 @@ async fn test_adj_rib_out_no_stale_on_best_change() {
 
 /// On an IPv6 socket, the OS reports the server's address on an IPv4 session as
 /// ::ffff:127.0.0.1. The server must treat it as 127.0.0.1: IPv4 routes get
-/// 127.0.0.1 as next hop, IPv6 routes keep their own next hop.
+/// 127.0.0.1 as next hop, and IPv6 routes aren't sent.
 #[tokio::test]
 async fn test_ebgp_nh_with_v4_mapped_local_addr() {
-    let ipv6_nh: Ipv6Addr = "2001:db8::1".parse().unwrap();
-    // (attrs after ORIGIN and AS_PATH, IPv4 NLRI, expected next hop at the other peer)
-    let cases = [
-        (
-            attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
-            vec![24, 10, 0, 0],
-            NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
-        ),
+    let mut config = test_config(65001, 1);
+    config.listen_addr = "[::ffff:127.0.0.1]:0".to_string();
+    let server = start_test_server(config).await;
+
+    for addr in ["::ffff:127.0.0.2", "::ffff:127.0.0.3"] {
+        server
+            .client
+            .add_peer(
+                addr.to_string(),
+                Some(SessionConfig {
+                    afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        apply_permit_all(&server, addr).await;
+    }
+
+    let mut fakes = Vec::new();
+    for (local_ip, asn, router_id) in [("127.0.0.2", 65002, 2), ("127.0.0.3", 65003, 3)] {
+        fakes.push(
+            FakePeer::connect_and_handshake(
+                Some(local_ip),
+                &server,
+                asn,
+                Ipv4Addr::new(router_id, router_id, router_id, router_id),
+                Some(vec![
+                    build_multiprotocol_capability_ipv4_unicast(),
+                    build_multiprotocol_capability_ipv6_unicast(),
+                    build_capability_4byte_asn(asn),
+                ]),
+            )
+            .await,
+        );
+    }
+
+    // (attrs after ORIGIN and AS_PATH, IPv4 NLRI). The IPv6 route goes first, so
+    // that it would arrive before the IPv4 one.
+    let ipv6_nh = "2001:db8::1".parse().unwrap();
+    for (nh_attr, nlri) in [
         (
             attr_mp_reach_ipv6(ipv6_nh, &[32, 0x20, 0x01, 0x0d, 0xb8]),
             vec![],
-            NextHopAddr::Ipv6(ipv6_nh),
         ),
-    ];
-
-    for (nh_attr, nlri, expected) in cases {
-        let mut config = test_config(65001, 1);
-        config.listen_addr = "[::ffff:127.0.0.1]:0".to_string();
-        let server = start_test_server(config).await;
-
-        for addr in ["::ffff:127.0.0.2", "::ffff:127.0.0.3"] {
-            server
-                .client
-                .add_peer(
-                    addr.to_string(),
-                    Some(SessionConfig {
-                        afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .unwrap();
-            apply_permit_all(&server, addr).await;
-        }
-
-        let mut fakes = Vec::new();
-        for (local_ip, asn, router_id) in [("127.0.0.2", 65002, 2), ("127.0.0.3", 65003, 3)] {
-            fakes.push(
-                FakePeer::connect_and_handshake(
-                    Some(local_ip),
-                    &server,
-                    asn,
-                    Ipv4Addr::new(router_id, router_id, router_id, router_id),
-                    Some(vec![
-                        build_multiprotocol_capability_ipv4_unicast(),
-                        build_multiprotocol_capability_ipv6_unicast(),
-                        build_capability_4byte_asn(asn),
-                    ]),
-                )
-                .await,
-            );
-        }
-
+        (attr_nh(Ipv4Addr::new(192, 168, 1, 1)), vec![24, 10, 0, 0]),
+    ] {
         let update = build_raw_update(
             &[],
             &[
@@ -911,10 +851,17 @@ async fn test_ebgp_nh_with_v4_mapped_local_addr() {
             None,
         );
         fakes[0].send_raw(&update).await;
-
-        let received = fakes[1].read_update().await;
-        assert_eq!(received.nh(), Some(expected));
     }
+
+    let received = fakes[1].read_update().await;
+    assert_eq!(
+        received.nlri_prefixes(),
+        vec!["10.0.0.0/24".parse().unwrap()]
+    );
+    assert_eq!(
+        received.nh(),
+        Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)))
+    );
 }
 
 /// Test next-hop-self: B rewrites NEXT_HOP to its own address before advertising
@@ -1097,8 +1044,8 @@ fn attr_mp_reach_ipv4_with_ipv6_nh(nh: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
 
 /// RFC 8950: with Extended Next Hop Encoding negotiated over an IPv6 eBGP
 /// session, IPv4 routes are sent and received with IPv6 next hops in
-/// MP_REACH_NLRI. Without it, IPv4 routes keep their IPv4 next hop and an IPv6
-/// next hop for IPv4 NLRI is an error.
+/// MP_REACH_NLRI. Without it, IPv4 routes aren't sent and an IPv6 next hop for
+/// IPv4 NLRI is an error.
 #[tokio::test]
 async fn test_extended_next_hop() {
     // (server enables extended-next-hop, fake peer advertises it)
@@ -1140,7 +1087,7 @@ async fn test_extended_next_hop() {
         }
 
         // Send: eBGP rewrites the next hop to our session address. It is IPv6,
-        // so without the capability the IPv4 next hop is kept.
+        // so without the capability the route isn't sent.
         announce_route(
             &server,
             RouteParams::Ip(Box::new(IpRouteParams {
@@ -1150,19 +1097,15 @@ async fn test_extended_next_hop() {
             })),
         )
         .await;
-        let update = peer.read_update().await;
-        let (expected_nh, in_mp_reach) = if negotiated {
-            (NextHopAddr::Ipv6(Ipv6Addr::LOCALHOST), true)
-        } else {
-            (NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), false)
-        };
-        assert_eq!(update.nh(), Some(expected_nh));
-        assert_eq!(update.nlri_prefixes(), vec!["10.1.0.0/24".parse().unwrap()]);
-        let has_mp_reach = update
-            .path_attributes()
-            .iter()
-            .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_)));
-        assert_eq!(has_mp_reach, in_mp_reach);
+        if negotiated {
+            let update = peer.read_update().await;
+            assert_eq!(update.nh(), Some(NextHopAddr::Ipv6(Ipv6Addr::LOCALHOST)));
+            assert_eq!(update.nlri_prefixes(), vec!["10.1.0.0/24".parse().unwrap()]);
+            assert!(update
+                .path_attributes()
+                .iter()
+                .any(|attr| matches!(attr.value, PathAttrValue::MpReachNlri(_))));
+        }
 
         // Receive: IPv4 route with an IPv6 next hop.
         let nh: Ipv6Addr = "2001:db8::9".parse().unwrap();
@@ -1195,7 +1138,8 @@ async fn test_extended_next_hop() {
             )
             .await;
         } else {
-            // RFC 7606 Section 7.11: malformed MP_REACH_NLRI resets the session
+            // RFC 7606 Section 7.11: malformed MP_REACH_NLRI resets the session.
+            // An UPDATE with 10.1.0.0/24 before it would fail the read.
             let notif = peer.read_notification().await;
             assert!(
                 matches!(notif.error(), BgpError::UpdateMessageError(_)),
@@ -1829,13 +1773,15 @@ async fn test_large_update_is_split() {
         ],
         PeerConfig {
             afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            rs_client: Some(true),
             ..PeerConfig::default()
         },
     )
     .await;
 
-    // FakePeer reads reject messages over 4096 octets
-    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65003).await;
+    // FakePeer reads reject messages over 4096 octets. It is an iBGP peer, so
+    // the IPv6 routes keep their next hop.
+    let mut fake = connect_fake_peer(&hub, "127.0.0.3", 65002).await;
 
     // More of each family than fits in one 4096-octet UPDATE
     let ipv4 = (0..1100).map(|i| (format!("10.{}.{}.0/24", i / 256, i % 256), "192.168.1.1"));
@@ -1845,7 +1791,7 @@ async fn test_large_update_is_split() {
         use_4byte_asn: true,
         add_path: AfiSafiMask::NONE,
         afi_safis: AfiSafiMask::ALL,
-        is_ebgp: true,
+        is_ebgp: false,
         enhanced_rr: false,
         extended_next_hop: AfiSafiMask::NONE,
     };
@@ -1881,7 +1827,7 @@ async fn test_large_update_is_split() {
     }
 
     // A new peer gets the table dump: one batch per family, split to fit
-    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65004).await;
+    let mut late = connect_fake_peer(&hub, "127.0.0.4", 65002).await;
     let mut dumped = HashSet::new();
     let mut updates = 0;
     while dumped.len() < prefixes.len() {

@@ -34,6 +34,9 @@ pub struct PeerConfig {
     pub add_path_send: Option<bool>,
     pub add_path_receive: Option<bool>,
     pub send_rpki_community: Option<bool>,
+    /// Route server clients get next hops unchanged, so IPv6 routes can be sent
+    /// over an IPv4 session on loopback.
+    pub rs_client: Option<bool>,
     pub afi_safis: Vec<AfiSafiConfig>,
 }
 
@@ -295,6 +298,7 @@ pub async fn chain_servers<const N: usize>(
         }),
         add_path_receive: config.add_path_receive,
         send_rpki_community: config.send_rpki_community,
+        rs_client: config.rs_client,
         afi_safis: config.afi_safis.clone(),
         ..Default::default()
     };
