@@ -23,7 +23,7 @@ use ggrt::conf::testutil::TempDir;
 use ggrt::krib::grpc::proto::{krib_service_client::KribServiceClient, ListNextHopsRequest};
 use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -45,6 +45,14 @@ fn test_daemon_name() {
 
 /// A daemon child, killed when dropped.
 struct Daemon(Child);
+
+impl Daemon {
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill(2) on our own child's pid.
+        let rc = unsafe { libc::kill(self.0.id() as libc::pid_t, signal) };
+        assert_eq!(rc, 0, "kill: {}", io::Error::last_os_error());
+    }
+}
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -172,9 +180,59 @@ async fn test_grpc_without_bgp() {
     };
     poll_until(serves_krib, "krib's gRPC never came up").await;
 
-    // SAFETY: kill(2) on our own child's pid.
-    let rc = unsafe { libc::kill(daemon.0.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(rc, 0, "kill: {}", io::Error::last_os_error());
+    daemon.signal(libc::SIGTERM);
     assert!(daemon.0.wait().unwrap().success());
     assert!(!socket.exists());
+}
+
+// SIGHUP leaves the daemon running, also when its log goes away with the
+// terminal. SIGTERM still stops it cleanly.
+#[tokio::test]
+async fn test_daemon_ignores_sighup() {
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("ggrt.conf");
+    fs::write(
+        &config,
+        "service bgp {\n  asn 65000\n  router-id 5.5.5.5\n  listen-addr 127.0.0.1:0\n}\n",
+    )
+    .unwrap();
+    let socket = dir.path().join("ggbgpd.sock");
+    let (log, writer) = io::pipe().unwrap();
+    let mut log = BufReader::new(log);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ggbgpd"));
+    cmd.arg("--config")
+        .arg(&config)
+        .arg("--grpc-socket")
+        .arg(&socket)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer);
+    let mut daemon = Daemon(cmd.spawn().unwrap());
+    // Close our copies of the pipe's write end.
+    drop(cmd);
+    let url = format!("unix:{}", socket.display());
+    poll_until(
+        || async { BgpClient::connect(url.clone()).await.is_ok() },
+        "gRPC never came up",
+    )
+    .await;
+    let client = BgpClient::connect(url).await.unwrap();
+
+    daemon.signal(libc::SIGHUP);
+    let mut line = String::new();
+    while !line.contains("received SIGHUP") {
+        line.clear();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "daemon exited");
+    }
+
+    drop(log);
+    daemon.signal(libc::SIGHUP);
+    client
+        .add_peer("192.0.2.1".to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(client.get_peers().await.unwrap().len(), 1);
+
+    daemon.signal(libc::SIGTERM);
+    assert!(daemon.0.wait().unwrap().success());
 }
