@@ -468,6 +468,48 @@ def test_next_hop_behind_gateway(topo: Topo) -> None:
     assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
 
 
+def test_refused_route_is_retried(topo: Topo) -> None:
+    """r1 sends r2 an eBGP route with itself as the next hop. Someone added a
+    static route on r2 that covers this next hop:
+
+    route                   next hop
+    2001:db8:99::/48        2001:db8:200::1, r1, from BGP
+    2001:db8:200::1/128     2001:db8:200::9, nobody, static
+
+    The kernel refuses the first while it has the second. Once the second is
+    deleted, r2 must install the first via r1.
+    """
+    r1, r2 = linked_pair(topo)
+    # An iBGP next hop would resolve through the static route, so they use eBGP.
+    # Without a policy, eBGP peers exchange no routes.
+    accept_all = block("policy accept-all", "default accept")
+    family = block(
+        "family ipv6 unicast", "import policy accept-all", "export policy accept-all"
+    )
+    # An interface event also makes r2 try again, so its addresses must be ready.
+    poll_until(lambda: not r2.ip("-6 addr show tentative"), "addresses still tentative")
+    r2.ip(f"-6 route add {r1.addr_v6}/128 via 2001:db8:200::9 dev {r2.iface}")
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", accept_all, peer_conf("r1", r1.addr, family), asn=65002,
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        accept_all,
+        f"originate {PREFIX_V6} nexthop {r1.addr_v6}",
+        peer_conf("r2", r2.addr, family, remote_as=65002),
+    ))
+
+    poll_until(
+        lambda: r2.krib_shows(f"routes {PREFIX_V6}", r"failed: next hop unreachable$"),
+        "route not refused",
+    )
+    r2.ip(f"-6 route del {r1.addr_v6}/128")
+    poll_until(
+        lambda: r2.has_our_route(PREFIX_V6, r1.addr_v6, r2.iface),
+        "refused route not installed",
+    )
+
+
 def test_connected_subnet(topo: Topo) -> None:
     """We (r1) don't install a BGP route for a subnet that we are on ourselves.
 

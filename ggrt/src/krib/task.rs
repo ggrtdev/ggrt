@@ -410,7 +410,7 @@ impl<B: Kernel> KribTask<B> {
         let gateways = groups.iter().flat_map(|write| {
             let (GroupWrite::Create { resolved, .. } | GroupWrite::Replace { resolved, .. }) =
                 write;
-            resolved.gateways.keys().map(|gateway| gateway.addr)
+            resolved.gateway_addrs()
         });
         let first = self.rib.unwanted_covering(gateways);
         self.delete_unwanted(first).await;
@@ -462,6 +462,8 @@ impl<B: Kernel> KribTask<B> {
                 Ok(installed) => self.rib.set_install_state(&prefix, installed),
                 Err(err) => {
                     failed_installs.add(prefix, &err);
+                    // Before the deletes below: one may let the kernel accept it.
+                    self.rib.route_refused(&prefix, &err);
                     *self.install_failures.entry(err.reason()).or_default() += 1;
                     // A failed replace leaves the old route in the kernel.
                     let failed = InstallState::Failed(err);
@@ -1514,6 +1516,14 @@ mod tests {
             .collect()
     }
 
+    /// Like `route_gateways`, for routes with one gateway: (prefix, gateway).
+    fn one_gateway_each(routes: &[(&str, &str)]) -> BTreeMap<String, Vec<String>> {
+        let routes = routes.iter();
+        routes
+            .map(|(prefix, gateway)| (prefix.to_string(), vec![gateway.to_string()]))
+            .collect()
+    }
+
     #[tokio::test]
     async fn test_nh_groups() {
         let kernel = connect(MemoryKernel::with_nh_groups());
@@ -1933,11 +1943,7 @@ mod tests {
             for (changes, gateways) in steps.clone() {
                 task.handle_op(KribOp::BestRouteChange(changes)).await;
                 write_all(&mut task).await;
-                let expected: BTreeMap<String, Vec<String>> = gateways
-                    .into_iter()
-                    .map(|(prefix, gateway)| (prefix.to_string(), vec![gateway.to_string()]))
-                    .collect();
-                assert_eq!(route_gateways(&kernel), expected);
+                assert_eq!(route_gateways(&kernel), one_gateway_each(&gateways));
             }
             assert!(task.install_failures.is_empty());
         }
@@ -1994,6 +2000,131 @@ mod tests {
                 assert_eq!(route_gateways(&kernel), expected, "{}", name);
                 assert!(task.install_failures.is_empty(), "{}", name);
                 drop(client);
+            }
+        }
+    }
+
+    /// Linux refuses an IPv6 gateway behind another gateway. A route refused for
+    /// that is written again when the route that covers its gateway changes or
+    /// goes away.
+    #[tokio::test]
+    async fn test_refused_route_is_retried() {
+        const LEAF: &str = "2001:db8:100::/48";
+        const COVER: &str = "2001:db8:1::1/128";
+        const SUBNET: &str = "2001:db8:1::/65";
+        const ROUTER1: &str = "2001:db8:1::1";
+        const ROUTER2: &str = "2001:db8:1::2";
+        const ROUTER2_HOST: &str = "2001:db8:1::2/128";
+        const ROUTER3: &str = "2001:db8:1:0:8000::1";
+
+        #[derive(Clone)]
+        enum Step {
+            Bgp(Vec<KribChange>),
+            /// Adds or replaces another program's route.
+            AddOther(FibRoute),
+            /// Deletes the other program's `COVER` with this metric.
+            DeleteOther(u32),
+        }
+        let leaves = [
+            LEAF,
+            "2001:db8:101::/48",
+            "2001:db8:102::/48",
+            "2001:db8:103::/48",
+        ];
+        let set_leaves = |gateway| leaves.map(|prefix| set(prefix, gateway)).to_vec();
+        let leaves_via = |gateway| leaves.map(|prefix| (prefix, gateway)).to_vec();
+        // (name, steps and the gateways in the kernel after each, failed
+        // installs without and with next hop groups). The routes of a group
+        // that is refused again don't fail again.
+        let cases = [
+            (
+                "ours is withdrawn",
+                vec![
+                    (Step::Bgp(vec![set(COVER, ROUTER2)]), vec![(COVER, ROUTER2)]),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![(COVER, ROUTER2)]),
+                    (Step::Bgp(vec![remove(COVER)]), vec![(LEAF, ROUTER1)]),
+                ],
+                [1, 1],
+            ),
+            (
+                "another program's two are deleted",
+                vec![
+                    (Step::AddOther(other_route(COVER, 0, ROUTER2)), vec![]),
+                    (Step::AddOther(other_route(COVER, 1, ROUTER2)), vec![]),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![]),
+                    (Step::DeleteOther(0), vec![]),
+                    (Step::DeleteOther(1), vec![(LEAF, ROUTER1)]),
+                ],
+                [2, 1],
+            ),
+            (
+                "another program's is replaced",
+                vec![
+                    (Step::AddOther(other_route(COVER, 0, ROUTER2)), vec![]),
+                    (Step::Bgp(vec![set(LEAF, ROUTER1)]), vec![]),
+                    (
+                        Step::AddOther(connected_route(COVER, 2)),
+                        vec![(LEAF, ROUTER1)],
+                    ),
+                ],
+                [1, 1],
+            ),
+            (
+                "its own old route is deleted",
+                vec![
+                    (
+                        Step::Bgp(vec![set(SUBNET, ROUTER3)]),
+                        vec![(SUBNET, ROUTER3)],
+                    ),
+                    (
+                        Step::Bgp(vec![set(SUBNET, ROUTER1)]),
+                        vec![(SUBNET, ROUTER1)],
+                    ),
+                ],
+                [1, 1],
+            ),
+            (
+                "the old route of another refused one is deleted",
+                vec![
+                    (
+                        Step::AddOther(other_route(ROUTER2_HOST, 0, ROUTER3)),
+                        vec![],
+                    ),
+                    (
+                        Step::Bgp([set_leaves(ROUTER3), vec![set(SUBNET, ROUTER3)]].concat()),
+                        [leaves_via(ROUTER3), vec![(SUBNET, ROUTER3)]].concat(),
+                    ),
+                    (
+                        Step::Bgp([set_leaves(ROUTER1), vec![set(SUBNET, ROUTER2)]].concat()),
+                        leaves_via(ROUTER1),
+                    ),
+                ],
+                [6, 5],
+            ),
+        ];
+        let kernels = [MemoryKernel::new, MemoryKernel::with_nh_groups];
+        for (name, steps, failed_installs) in cases {
+            for (new_kernel, expected_failures) in kernels.into_iter().zip(failed_installs) {
+                let kernel = connect(new_kernel());
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                let (mut task, _client) = new_task_with_client(&kernel).await;
+                for (idx, (step, gateways)) in steps.clone().into_iter().enumerate() {
+                    match step {
+                        Step::Bgp(changes) => {
+                            task.handle_op(KribOp::BestRouteChange(changes)).await;
+                        }
+                        Step::AddOther(route) => kernel.add_other_route(route, true),
+                        Step::DeleteOther(metric) => {
+                            kernel.delete_other_route(net(COVER), metric, true);
+                        }
+                    }
+                    handle_queued_ops(&mut task).await;
+                    write_all(&mut task).await;
+                    let expected = one_gateway_each(&gateways);
+                    assert_eq!(route_gateways(&kernel), expected, "{} step {}", name, idx);
+                }
+                let failures: u64 = task.install_failures.values().sum();
+                assert_eq!(failures, expected_failures, "{}", name);
             }
         }
     }

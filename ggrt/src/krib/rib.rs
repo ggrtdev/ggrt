@@ -75,6 +75,9 @@ pub struct Rib {
     to_resolve: HashSet<IpNetwork>,
     /// Prefixes whose route in the kernel may have to be written or deleted.
     changed_prefixes: HashSet<IpNetwork>,
+    /// Prefixes whose route in the kernel is another one now, or gone: what was
+    /// refused with a gateway inside them has to be written again.
+    to_retry: HashSet<IpNetwork>,
 }
 
 impl Rib {
@@ -478,14 +481,26 @@ impl Rib {
         }
     }
 
-    /// Changes the kernel's routes or our stale one for a prefix with `update`,
-    /// which returns whether next hops may resolve differently. If the prefix
-    /// becomes or stops being a connected subnet, our route has to be written.
+    /// Changes the kernel's routes for a prefix with `update`, which returns
+    /// whether they changed.
     fn update_kernel_routes(
         &mut self,
         prefix: IpNetwork,
         update: impl FnOnce(&mut Destination) -> bool,
     ) {
+        if self.update_dest(prefix, update) {
+            self.retry_inside(prefix);
+        }
+    }
+
+    /// Changes the kernel's routes or our stale one for a prefix with `update`.
+    /// Both return whether next hops may resolve differently. If the prefix
+    /// becomes or stops being a connected subnet, our route has to be written.
+    fn update_dest(
+        &mut self,
+        prefix: IpNetwork,
+        update: impl FnOnce(&mut Destination) -> bool,
+    ) -> bool {
         let dest = self.routes.get_or_insert(prefix);
         let before = dest.ifaces();
         let was_connected = dest.is_connected(&self.up_ifaces);
@@ -496,7 +511,7 @@ impl Rib {
         }
         self.routes.remove_if_empty(&prefix);
         if !updated {
-            return;
+            return false;
         }
         for ifindex in before.difference(&after) {
             unlink(&mut self.iface_routes, ifindex, &prefix);
@@ -506,6 +521,41 @@ impl Rib {
             routes.insert(prefix);
         }
         self.to_resolve.insert(prefix);
+        true
+    }
+
+    /// The kernel's route for `prefix` is another one now, or gone.
+    fn retry_inside(&mut self, prefix: IpNetwork) {
+        if self.groups.has_unreachable() {
+            self.to_retry.insert(prefix);
+        }
+    }
+
+    /// Finds the refused groups and routes that have to be written again.
+    fn retry_unreachable(&mut self) {
+        for changed in mem::take(&mut self.to_retry) {
+            for group in self.groups.retry_unreachable(&changed) {
+                let refused = self.groups.routes(&group).filter(|prefix| {
+                    let dest = self.routes.get(prefix);
+                    dest.is_some_and(Destination::is_refused)
+                });
+                self.changed_prefixes.extend(refused);
+            }
+        }
+    }
+
+    /// The kernel refused our route for `prefix`.
+    pub fn route_refused(&mut self, prefix: &IpNetwork, err: &KernelError) {
+        if *err != KernelError::Unreachable {
+            return;
+        }
+        let dest = self.routes.get(prefix);
+        let Some((_, group)) = dest.and_then(Destination::selected) else {
+            return;
+        };
+        if let Some(resolved) = resolve_group(&self.next_hops, group) {
+            self.groups.set_unreachable(group, resolved);
+        }
     }
 
     /// Our routes in the kernel that are withdrawn or for a connected subnet,
@@ -540,13 +590,14 @@ impl Rib {
 
     /// Whether there is anything to write to the kernel, or delete from it.
     pub fn needs_writing(&self) -> bool {
-        self.groups.has_work() || !self.changed_prefixes.is_empty()
+        self.groups.has_work() || !self.changed_prefixes.is_empty() || !self.to_retry.is_empty()
     }
 
     /// Takes what to write to the kernel next, up to `max` groups or routes.
     /// The results have to be reported before the next call: a route needs its
     /// group's id, and a group can go only after its routes.
     pub fn take_writes(&mut self, max: usize) -> Option<KernelWrites> {
+        self.retry_unreachable();
         while self.groups.has_changed() {
             let groups = self.take_group_writes(max);
             if !groups.is_empty() {
@@ -722,17 +773,21 @@ impl Rib {
                 self.groups.dec_routes(id);
             }
         }
+        let was_installed = self.install_state(prefix).is_installed();
+        let installed = state.is_installed();
         let metric = self.metric;
-        self.update_kernel_routes(*prefix, |dest| {
+        self.update_dest(*prefix, |dest| {
             // Next hops resolve through a stale route, but not a refused one.
             let was_refused = dest.is_refused();
             let changed = dest.install_state.stale() != state.stale();
-            let installed = state.is_installed();
             dest.install_state = state;
             // Ours took the place of any other route at our metric.
             let replaced = installed && dest.remove_kernel(metric);
             changed || replaced || dest.is_refused() != was_refused
         });
+        if was_installed && !installed {
+            self.retry_inside(*prefix);
+        }
     }
 
     /// Our route to install for `prefix`. None if there is no route, nothing
