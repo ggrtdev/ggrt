@@ -348,6 +348,17 @@ def test_recursive_next_hop(topo: Topo) -> None:
     poll_installed("10.200.0.4")
 
     r2.ip("route del 10.255.0.1/32")
+    poll_installed("10.200.0.3")
+
+    # A route for one TOS doesn't apply to the next hop, though it is more specific.
+    r2.ip("route add 10.255.0.1/32 tos 0x10 via 10.200.0.4")
+    poll_while(
+        lambda: r2.has_our_route(PREFIX, "10.200.0.3", r2.iface),
+        "moved to a route for one TOS",
+        5,
+    )
+    r2.ip("route del 10.255.0.1/32 tos 0x10")
+
     r2.ip("route del 10.255.0.0/16")
     poll_until(unused, "route still used without a route to its next hop")
 

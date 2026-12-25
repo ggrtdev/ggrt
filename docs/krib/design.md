@@ -297,7 +297,9 @@ krib follows every route in the main table, connected subnets included.
   reports one of them, we don't store it a second time: `observed` says
   what the kernel has.
 - Each route is unicast with next hops, or blackhole, unreachable or
-  prohibit. Other tables and cached routes are left out.
+  prohibit. Other tables and cached routes are left out. So are routes for
+  only some traffic: one TOS (`tos 0x10`) or one source prefix
+  (`from 2001:db8::/48`). A next hop lookup has only an address.
 
 ### FIB sync
 
