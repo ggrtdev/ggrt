@@ -57,6 +57,7 @@ use crate::conf::bgp::{Asn, BgpConfig, PeerConfig, PrometheusConfig};
 use crate::conf::fs::read_service_block;
 use crate::conf::lang::parse;
 use crate::conf::lang_bgp::BgpServiceBody;
+use crate::consts::CONN_ACCEPT_RETRY_DELAY_MS;
 use crate::krib::{
     start as start_krib, KernelError, KribClient, RouteInstall, RouteProtocol, SystemKernel,
 };
@@ -81,10 +82,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::{self, JoinHandle};
+use tokio::time::{sleep_until, Instant};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
 pub(crate) fn parse_prefix_and_nexthop(
@@ -390,6 +392,8 @@ impl BgpServer {
     }
 
     async fn serve(mut self, listener: TcpListener) {
+        let mut listener = BgpListener::new(listener);
+
         // Periodic metrics (peer counts, uptime, RIB sizes, memory)
         let mut metrics_interval = tokio::time::interval(METRICS_INTERVAL);
         metrics_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -400,7 +404,7 @@ impl BgpServer {
             let deferral_deadline = self.deferral_deadline();
             tokio::select! {
                 // Handle incoming BGP connections
-                Ok((stream, _)) = listener.accept() => {
+                stream = listener.accept() => {
                     self.accept_peer(stream).await;
                 }
 
@@ -526,6 +530,45 @@ impl BgpServer {
                     info!(?key, "originated configured route");
                 }
                 Err(err) => warn!(?key, ?err, "loc-rib rejected configured originate"),
+            }
+        }
+    }
+}
+
+/// The BGP port's listener. Failed accepts are logged and retried.
+struct BgpListener {
+    listener: TcpListener,
+    /// When to accept again. Set from a failed accept until one succeeds.
+    retry_at: Option<Instant>,
+}
+
+impl BgpListener {
+    fn new(listener: TcpListener) -> Self {
+        Self {
+            listener,
+            retry_at: None,
+        }
+    }
+
+    /// The next connection. Cancel safe: a pending retry keeps its deadline.
+    async fn accept(&mut self) -> TcpStream {
+        loop {
+            if let Some(retry_at) = self.retry_at {
+                sleep_until(retry_at).await;
+            }
+            match self.listener.accept().await {
+                Ok((stream, _)) => {
+                    if self.retry_at.take().is_some() {
+                        info!("accepting BGP connections again");
+                    }
+                    return stream;
+                }
+                Err(e) => {
+                    if self.retry_at.is_none() {
+                        warn!(error = %e, "failed to accept BGP connection; retrying");
+                    }
+                    self.retry_at = Some(Instant::now() + CONN_ACCEPT_RETRY_DELAY_MS);
+                }
             }
         }
     }

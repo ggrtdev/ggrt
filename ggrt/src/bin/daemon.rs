@@ -21,6 +21,7 @@ use ggrt::bgp::Server as Bgp;
 use ggrt::conf::fs as conf_fs;
 use ggrt::conf::lang::parse;
 use ggrt::conf::lang_krib::KribServiceBody;
+use ggrt::consts::CONN_ACCEPT_RETRY_DELAY_MS;
 use ggrt::krib::config::ConfigClient;
 use ggrt::krib::grpc::proto::krib_service_server::KribServiceServer;
 use ggrt::krib::grpc::KribGrpcService;
@@ -249,9 +250,6 @@ async fn bgp_stopped(bgp: Option<&Bgp>) {
     }
 }
 
-/// Pause before accepting again after a failed accept.
-const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-
 /// gRPC clients accepted on a Unix socket, for `serve_with_incoming`.
 /// Accept errors such as running out of file descriptors are logged and
 /// retried, never passed on: tonic stops serving on most of them.
@@ -294,7 +292,7 @@ impl Stream for UnixListenerStream {
                         this.failing = true;
                         warn!(error = %e, "failed to accept gRPC client; retrying");
                     }
-                    this.retry = Some(Box::pin(sleep(ACCEPT_RETRY)));
+                    this.retry = Some(Box::pin(sleep(CONN_ACCEPT_RETRY_DELAY_MS)));
                 }
             }
         }
