@@ -352,10 +352,12 @@ impl Peer {
         if local_id != remote_id {
             return local_id > remote_id;
         }
-        let remote_asn = extract_capabilities(open)
-            .four_octet_asn
-            .unwrap_or(open.asn);
-        self.local_config.asn > remote_asn
+        let local_asn = self.local_config.asn;
+        match extract_capabilities(open).four_octet_asn {
+            Some(remote_asn) => local_asn > remote_asn,
+            // A 2-byte-only peer sees a 4-byte ASN as AS_TRANS (RFC 6793 Section 4.2.1).
+            None => local_asn.with_as_trans() > open.asn,
+        }
     }
 
     /// True if `conn` wins the collision with the held connection.
@@ -559,34 +561,65 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_wins_collision() {
-        // Local: bgp_id 1.1.1.1, asn 65000 (from create_test_peer_with_state)
-        // (name, remote_bgp_id, remote_asn, local_wins)
+        // Local: bgp_id 1.1.1.1 (from create_test_peer_with_state)
+        // (name, local_asn, remote_bgp_id, remote_asn, local_wins)
         let cases = vec![
-            ("higher remote id", Ipv4Addr::new(2, 2, 2, 2), 65001, false),
-            ("lower remote id", Ipv4Addr::new(0, 0, 0, 1), 65001, true),
+            (
+                "higher remote id",
+                65000,
+                Ipv4Addr::new(2, 2, 2, 2),
+                65001,
+                false,
+            ),
+            (
+                "lower remote id",
+                65000,
+                Ipv4Addr::new(0, 0, 0, 1),
+                65001,
+                true,
+            ),
             // RFC 6286: equal IDs tie-break on AS
             (
                 "equal id, higher remote asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 65001,
                 false,
             ),
             (
                 "equal id, lower remote asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 64999,
                 true,
             ),
             (
                 "equal id, equal asn",
+                65000,
                 Ipv4Addr::new(1, 1, 1, 1),
                 65000,
                 false,
             ),
+            // RFC 6793: a 2-byte-only peer sees us as AS_TRANS
+            (
+                "equal id, 2-byte peer above AS_TRANS",
+                4200000001,
+                Ipv4Addr::new(1, 1, 1, 1),
+                65001,
+                false,
+            ),
+            (
+                "equal id, 2-byte peer below AS_TRANS",
+                4200000001,
+                Ipv4Addr::new(1, 1, 1, 1),
+                100,
+                true,
+            ),
         ];
 
-        for (name, remote_id, remote_asn, expected) in cases {
-            let peer = create_test_peer_with_state(BgpState::OpenSent).await;
+        for (name, local_asn, remote_id, remote_asn, expected) in cases {
+            let mut peer = create_test_peer_with_state(BgpState::OpenSent).await;
+            peer.local_config.asn = Asn::new(local_asn).unwrap();
             let open = OpenMessage::new(
                 Asn::new(remote_asn).unwrap(),
                 HoldTime::default(),
