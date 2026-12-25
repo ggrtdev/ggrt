@@ -87,5 +87,9 @@ A malformed attribute doesn't reset the session (RFC 7606):
 - Most bad optional attributes: the attribute is dropped and the route
   kept.
 - LOCAL_PREF from an eBGP peer is ignored.
+- Announced multicast prefixes (`224.0.0.0/4`, `ff00::/8`) and IPv6 link-local
+  ones (`fe80::/10`) are ignored and logged (RFC 4271 Section 6.3). Otherwise a
+  peer announcing `fe80::/64` could take over our traffic to a neighbor at
+  `fe80::2`. The other routes in the UPDATE are kept.
 - Routes for an address family that wasn't negotiated are dropped before
   they are parsed. An unknown AFI or SAFI code still resets the session.
