@@ -140,23 +140,25 @@ impl RestartManager {
     }
 }
 
-/// Whether we expect End-of-RIB for the family from the peer. Not without
-/// graceful restart, or if it restarted too (RFC 4724 Section 4.1).
+/// Whether we expect End-of-RIB for the family from the peer. We don't if
+/// either side has graceful restart off (RFC 4724 Section 4), or if the peer
+/// restarted too (RFC 4724 Section 4.1).
 fn sends_eor(config: &BgpConfig, peer_ip: IpAddr, peer: &PeerInfo, afi_safi: &AfiSafi) -> bool {
     if peer.admin_state != AdminState::Up {
         return false;
     }
+    let peer_config = config.find_peer(peer_ip);
     let conn = peer.established_conn();
     match conn.and_then(|conn| conn.capabilities.as_ref()) {
         Some(capabilities) => {
-            let graceful_restart = capabilities.graceful_restart.as_ref();
-            graceful_restart.is_some_and(|capability| !capability.restart_state)
+            let graceful_restart_enabled =
+                peer_config.is_some_and(|peer| peer.graceful_restart.enabled);
+            let peer_graceful_restart = capabilities.graceful_restart.as_ref();
+            graceful_restart_enabled
+                && peer_graceful_restart.is_some_and(|capability| !capability.restart_state)
                 && capabilities.supports_afi_safi(afi_safi)
         }
-        None => {
-            let peer_config = config.find_peer(peer_ip);
-            peer_config.is_some_and(|peer| peer.advertised_afi_safis().contains(afi_safi))
-        }
+        None => peer_config.is_some_and(|peer| peer.advertised_afi_safis().contains(afi_safi)),
     }
 }
 
@@ -264,7 +266,7 @@ mod tests {
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
-    use crate::conf::bgp::{Asn, RestartTime};
+    use crate::conf::bgp::{Asn, GracefulRestartConfig, RestartTime};
     use crate::krib::{
         self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
@@ -307,28 +309,55 @@ mod tests {
                 families: vec![],
             })
         };
-        // (name, the peer's capability, End-of-RIB received,
-        // selection-deferral-time, routes selected)
+        // (name, graceful restart enabled here, the peer's capability,
+        // End-of-RIB received, selection-deferral-time, routes selected)
         let cases = [
-            ("no End-of-RIB", graceful_restart(false), false, 120, false),
-            ("End-of-RIB", graceful_restart(false), true, 120, true),
+            (
+                "no End-of-RIB",
+                true,
+                graceful_restart(false),
+                false,
+                120,
+                false,
+            ),
+            ("End-of-RIB", true, graceful_restart(false), true, 120, true),
             (
                 "peer restarted too",
+                true,
                 graceful_restart(true),
                 false,
                 120,
                 true,
             ),
-            ("no graceful restart", None, false, 120, true),
-            ("timer expired", graceful_restart(false), false, 0, true),
+            ("no graceful restart", true, None, false, 120, true),
+            (
+                "graceful restart disabled here",
+                false,
+                graceful_restart(false),
+                false,
+                120,
+                true,
+            ),
+            (
+                "timer expired",
+                true,
+                graceful_restart(false),
+                false,
+                0,
+                true,
+            ),
         ];
         let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
-        for (name, graceful_restart, eor_received, deferral_secs, selected) in cases {
+        for (name, enabled, graceful_restart, eor_received, deferral_secs, selected) in cases {
             let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1));
             config.selection_deferral_secs = deferral_secs;
             config.peers.push(PeerConfig {
                 addr: Some("10.0.0.1".parse().unwrap()),
+                graceful_restart: GracefulRestartConfig {
+                    enabled,
+                    ..Default::default()
+                },
                 ..Default::default()
             });
             let mut server = BgpServer::from_config(config).unwrap();

@@ -155,6 +155,9 @@ Speaker, and defer route selection until our peers have sent their routes
 - We don't wait for peers that are shut down, don't have graceful restart, or
   set the R bit (RFC 4724 Section 4.1). A route that only such a peer sends can
   be deleted from the kernel, and is installed again when the peer sends it.
+- The same goes for peers with `graceful-restart { enabled false }` in our
+  config, once their session is up. We don't offer them graceful restart, so we
+  don't count on End-of-RIB from them.
 - We also wait until krib has told us which next hops can be reached.
 - `selection-deferral-time` limits the wait, for example if a peer is down.
 - If none of our routes are in the kernel when we start, for example after a
