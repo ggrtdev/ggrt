@@ -18,7 +18,7 @@ arbitrary = { version = "1", features = ["derive"] }
 bgpkit-parser = { version = "0.25", default-features = false, features = ["parser"] }
 bytes = "1"
 libfuzzer-sys = "0.4"
-ggrt = { path = "../ggrt" }
+ggrt = { path = "../../ggrt" }
 thin-vec = "0.2"
 tokio = { version = "1", features = ["full"] }
 

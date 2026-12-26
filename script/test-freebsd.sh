@@ -10,5 +10,5 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --bin ggbgpd --bin ggsh
 cargo nextest run --workspace --exclude loadtests --no-fail-fast
 cargo build --release --bin ggbgpd --bin ggsh
-./systests/basic.sh
-./systests/ggsh.sh
+# Other system tests need Linux.
+python3 -B -m pytest tests/system --ignore-glob="*/test_linux_*"

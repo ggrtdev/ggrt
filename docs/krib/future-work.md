@@ -21,7 +21,7 @@ multipath, VRFs, redistribution and the [other items](#later).
   there gives `EEXIST`: we report `Exists` and never replace it.
 - Reading routes: a `sysctl NET_RT_DUMP`, and route events on the socket
   we already watch, skipping our own (`rtm_pid`).
-- Tests: `systests/linux.sh` run in `make test-freebsd`. Needs root in
+- Tests: `tests/system/test_linux_krib.py` run in `make test-freebsd`. Needs root in
   the FreeBSD CI VM.
 
 ## Others' next hop objects

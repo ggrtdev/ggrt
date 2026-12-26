@@ -42,10 +42,12 @@ crates:
   `ggrt/build.rs`.
 - `docker/` - Dockerfile and compose file.
 - `docs/` - user and developer docs, plain Markdown.
-- `systests/` - shell system tests against release binaries (`linux.sh`
-  needs root).
-- `loadtests/` - load tests against a release `ggbgpd` (excluded from
-  `make test`).
+- `tests/` - tests that aren't part of the `ggrt` crate.
+  - `system` - pytest system tests against release binaries
+    (`test_linux_*.py` need root).
+  - `load` - load tests against a release `ggbgpd` (excluded from
+    `make test`).
+  - `fuzz` - cargo-fuzz targets, in their own workspace.
 - `script/` - protoc setup, cross builds, license headers, FreeBSD setup and tests.
 
 `ggbgpd` takes `--config ggrt.conf` (brace-delimited). Routing config has
@@ -102,16 +104,17 @@ feature does today. How to write docs is in the
 ## Commands
 
 You need `protoc` >= 3.15. `make setup` installs it if it's missing. `make test`
-runs tests with `cargo-nextest` and installs it if it's missing.
+runs tests with `cargo-nextest` and installs it if it's missing. The system
+tests need Python >= 3.12 and `pytest`, from OS packages.
 
 ```bash
 make                # setup + cargo build --release
 make lint           # clippy, warnings are errors
-make test           # lint, all tests with nextest, then systest and systest-ggsh
+make test           # lint, all tests with nextest, then systest
 make ci             # make test + systest-linux (needs sudo), same as CI
 make test-freebsd   # CI's FreeBSD tests in the Lima VM "freebsd"
 make fmt            # cargo fmt
-make systest        # basic system tests (also systest-ggsh, systest-linux)
+make systest        # system tests that need no root (also systest-linux)
 make loadtest       # load tests, release build, single-threaded
 make build version=v0.6.3-dev platform=linux/arm64   # cross build into release/<version>/
 ```

@@ -17,17 +17,17 @@ pub mod route_generator;
 pub mod sender;
 
 #[cfg(test)]
-mod krib_test;
+mod test_krib;
 #[cfg(test)]
-mod load_test;
+mod test_memory;
 #[cfg(test)]
-mod memory_test;
+mod test_route_refresh;
 #[cfg(test)]
-mod route_refresh_test;
+mod test_routes;
 #[cfg(test)]
-mod rpki_test;
+mod test_rpki;
 #[cfg(test)]
-mod update_flood_test;
+mod test_update_flood;
 #[cfg(test)]
 mod utils;
 
