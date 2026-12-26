@@ -29,11 +29,13 @@ use super::kernel::{
     FibSnapshot, IfaceChange, Kernel, KernelError, ObservedNh, ObservedRoute, ObservedRouteKind,
     RouteOutcome,
 };
-use super::nh::{GroupEvent, GroupState, GroupUpdate, LostGroup, NhMode, ResolvedGroup};
+use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, NhMode, ResolvedGroup};
 use super::resolve::{split_weights, Gateways, ResolvedNh, Resolver};
 use super::tbl_group::GroupTable;
 use super::tbl_nh::NhTable;
-use super::tbl_route::{Destination, KernelRouteInfo, NhGroup, ObservedInstall, Route, RouteTable};
+use super::tbl_route::{
+    Destination, KernelRouteInfo, NhGroup, ObservedInstall, Route, RouteCount, RouteTable,
+};
 use super::{
     IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Nh, NhInfo, NhUpdate, ProtocolRoute,
     RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight, WorkQueue,
@@ -323,7 +325,7 @@ impl RouteManager {
         for group in self.groups.take_changed() {
             events.push(GroupEvent::Resolved {
                 resolved: resolve_group(&self.nhs, &group),
-                route_num: self.groups.routes(&group).count(),
+                route_count: self.groups.route_count(&group),
                 group,
             });
         }
@@ -702,10 +704,9 @@ impl RouteManager {
         self.to_reconcile.has_ready()
     }
 
-    /// Reconciles up to `max` prefixes. Returns what to write to the kernel for
-    /// them. What the kernel refused is left out until its backoff is over, unless it
-    /// changed.
-    pub fn reconcile(&mut self, max: usize) -> Vec<RouteWrite> {
+    /// Decides what to write to the kernel for up to `max` prefixes. What the kernel
+    /// refused is left out until its backoff is over, unless it changed.
+    pub fn plan_route_changes(&mut self, max: usize) -> Vec<RouteWrite> {
         let prefixes = self.take_to_reconcile(max).into_iter();
         prefixes
             .filter_map(|prefix| self.reconcile_route(prefix))
@@ -754,8 +755,8 @@ impl RouteManager {
     /// Applies the new states of groups. Their selected routes have to be written,
     /// unless they use the group in the kernel already. If it has none, they have to
     /// be deleted, or fail.
-    pub fn update_groups(&mut self, updates: Vec<GroupUpdate>) {
-        for GroupUpdate { group, state } in updates {
+    pub fn update_groups(&mut self, changes: Vec<GroupStateChange>) {
+        for GroupStateChange { group, state } in changes {
             self.groups.set_state(&group, state);
             let assigned = self.groups.assigned_id(&group);
             let routes = self.groups.routes(&group).filter(|prefix| {
@@ -892,6 +893,11 @@ impl RouteManager {
     pub fn route_nhs(&self, prefix: &IpNetwork) -> Option<Vec<IntendedNh>> {
         let (_, group) = self.routes.get(prefix)?.selected()?;
         Some(resolve_group(&self.nhs, group)?.into_nhs())
+    }
+
+    /// How many prefixes with a route there are, ours or the kernel's.
+    pub fn route_count(&self) -> RouteCount {
+        self.routes.count()
     }
 
     /// How many routes the kernel has from us.

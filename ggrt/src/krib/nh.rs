@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use super::kernel::{KernelError, NhGroupId};
 use super::resolve::Gateways;
-use super::tbl_route::NhGroup;
+use super::tbl_route::{NhGroup, RouteCount};
 use super::IntendedNh;
 
 /// How we write a route's next hops, depending on the kernel.
@@ -75,7 +75,7 @@ pub enum GroupEvent {
         /// None if nothing in it resolves.
         resolved: Option<ResolvedGroup>,
         /// How many routes it has.
-        route_num: usize,
+        route_count: RouteCount,
     },
     /// The group is no longer in use.
     Removed(Arc<NhGroup>),
@@ -87,7 +87,7 @@ pub enum GroupEvent {
 
 /// The new state of a group, for its routes.
 #[derive(Debug, PartialEq, Eq)]
-pub struct GroupUpdate {
+pub struct GroupStateChange {
     pub group: Arc<NhGroup>,
     pub state: GroupState,
 }

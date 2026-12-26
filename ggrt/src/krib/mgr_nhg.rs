@@ -25,8 +25,8 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::kernel::{Gateway, KernelError, NhGroupId, NhId, NhObject, ObservedNh, Via};
-use super::nh::{GroupEvent, GroupState, GroupUpdate, LostGroup, ResolvedGroup};
-use super::tbl_route::NhGroup;
+use super::nh::{GroupEvent, GroupState, GroupStateChange, LostGroup, ResolvedGroup};
+use super::tbl_route::{NhGroup, RouteCount};
 use super::WorkQueue;
 
 /// Ids of our next hops and groups. All programs on the host share the ids, so
@@ -36,6 +36,10 @@ pub const FIRST_ID: NonZeroU32 = match NonZeroU32::new(210_000_000) {
     None => NonZeroU32::MIN,
 };
 const LAST_ID: u32 = 219_999_999;
+
+/// Replace a group only if it has at least 1/128 of the table's routes.
+/// Otherwise, writing its routes again is faster.
+const GROUP_REPLACE_MIN_ROUTES_DIVISOR: usize = 128;
 
 /// A group to write to the kernel.
 #[derive(Debug)]
@@ -64,7 +68,7 @@ struct GroupEntry {
     /// None if nothing in it resolves.
     resolved: Option<ResolvedGroup>,
     /// How many routes it had when it last changed.
-    route_num: usize,
+    route_count: RouteCount,
     state: GroupState,
 }
 
@@ -85,6 +89,14 @@ struct ObservedGroup {
     used: bool,
 }
 
+/// How to move routes to their new gateways.
+enum RouteMoveStrategy {
+    /// Replace the group they use with this.
+    ReplaceGroup(ResolvedGroup),
+    /// Leave the group as it is, and write the routes again, to another group.
+    RewriteRoutes,
+}
+
 /// A group, with what it resolves to now.
 type GroupResolution = (Option<ResolvedGroup>, Arc<NhGroup>);
 
@@ -96,7 +108,7 @@ pub struct NhGroupManager {
     groups: HashMap<Arc<NhGroup>, GroupEntry>,
     intended: HashMap<NhGroupId, IntendedGroup>,
     /// The intended groups by what they resolve to. Several can have the same: we
-    /// don't merge them, as that would rewrite routes.
+    /// don't merge large ones, as that would rewrite many routes.
     by_intended: HashMap<ResolvedGroup, Vec<NhGroupId>>,
     /// The groups in the kernel, as far as we know. Those that aren't intended are
     /// deleted once no route uses them.
@@ -152,11 +164,11 @@ impl NhGroupManager {
                 GroupEvent::Resolved {
                     group,
                     resolved,
-                    route_num,
+                    route_count,
                 } => {
                     let entry = self.groups.entry(Arc::clone(&group)).or_default();
                     entry.resolved = resolved;
-                    entry.route_num = route_num;
+                    entry.route_count = route_count;
                     self.changed.insert(group);
                 }
                 GroupEvent::Removed(group) => {
@@ -190,15 +202,18 @@ impl NhGroupManager {
         next.into_iter().flatten().min()
     }
 
-    /// Reconciles up to `max` groups in `changed`, and those that share one in the
-    /// kernel with them. Returns what to write, and the groups that now use another
-    /// one in the kernel.
-    pub fn reconcile(&mut self, max: usize) -> (Vec<GroupWrite>, Vec<GroupUpdate>) {
-        let (ids, unassigned) = self.update_intended(max);
+    /// Decides what to do about up to `max` changed groups. Returns the writes for
+    /// the krib task to make, and the groups whose state changed.
+    pub fn plan_group_changes(
+        &mut self,
+        max: usize,
+        table_route_count: RouteCount,
+    ) -> (Vec<GroupWrite>, Vec<GroupStateChange>) {
+        let (ids, unassigned) = self.update_intended(max, table_route_count);
         let (creates, reassigned) = self.assign_groups(unassigned);
         let replaces = ids.into_iter().filter_map(|id| self.reconcile_group(id));
         let writes = replaces.chain(creates).collect();
-        (writes, self.updates(reassigned))
+        (writes, self.state_changes(reassigned))
     }
 
     /// Compares the group we intend with the one the kernel has. Returns what to
@@ -214,10 +229,11 @@ impl NhGroupManager {
 
     /// Updates the intended groups that up to `max` groups in `changed` share.
     /// Returns their ids, and the groups that share none, with what they resolve to.
-    ///
-    /// If all groups that share one move, it moves with them: one write moves all
-    /// routes. If some stay, or stale routes may use it, the others leave it.
-    fn update_intended(&mut self, max: usize) -> (Vec<NhGroupId>, Vec<GroupResolution>) {
+    fn update_intended(
+        &mut self,
+        max: usize,
+        table_route_count: RouteCount,
+    ) -> (Vec<NhGroupId>, Vec<GroupResolution>) {
         let mut ids = Vec::new();
         let mut unassigned = Vec::new();
         let mut handled = HashSet::new();
@@ -232,8 +248,6 @@ impl NhGroupManager {
                 continue;
             };
             ids.push(id);
-            let mut kept = shared.resolved.clone();
-            let replaceable = !shared.stale;
             let members: Vec<_> = shared
                 .groups
                 .iter()
@@ -243,15 +257,13 @@ impl NhGroupManager {
                 self.changed.skip(member);
                 handled.insert(Arc::clone(member));
             }
-            let some_stay = members
-                .iter()
-                .any(|(resolved, _)| resolved.as_ref() == Some(&kept));
-            if replaceable && !some_stay {
-                if let Some(new) = self.most_routes(&members) {
-                    kept = new.clone();
-                    self.set_intended(id, new);
+            let kept = match self.choose_route_move_strategy(shared, &members, table_route_count) {
+                RouteMoveStrategy::ReplaceGroup(new) => {
+                    self.set_intended(id, new.clone());
+                    new
                 }
-            }
+                RouteMoveStrategy::RewriteRoutes => shared.resolved.clone(),
+            };
             for (resolved, group) in members {
                 if resolved.as_ref() != Some(&kept) {
                     self.unassign(&group);
@@ -260,6 +272,55 @@ impl NhGroupManager {
             }
         }
         (ids, unassigned)
+    }
+
+    /// How to move the routes of the groups in `members`, which share this one.
+    fn choose_route_move_strategy(
+        &self,
+        shared: &IntendedGroup,
+        members: &[GroupResolution],
+        table_route_count: RouteCount,
+    ) -> RouteMoveStrategy {
+        let some_stay = members
+            .iter()
+            .any(|(resolved, _)| resolved.as_ref() == Some(&shared.resolved));
+        // Stale routes may still use a stale group.
+        if some_stay || shared.stale || self.is_rewrite_faster(members, table_route_count) {
+            return RouteMoveStrategy::RewriteRoutes;
+        }
+        match self.most_routes(members) {
+            Some(new) => RouteMoveStrategy::ReplaceGroup(new),
+            None => RouteMoveStrategy::RewriteRoutes,
+        }
+    }
+
+    /// Whether writing the routes of these groups again is faster than replacing the
+    /// one they share.
+    fn is_rewrite_faster(
+        &self,
+        members: &[GroupResolution],
+        table_route_count: RouteCount,
+    ) -> bool {
+        let entries = members
+            .iter()
+            .filter_map(|(_, group)| self.groups.get(group));
+        let mut route_count = RouteCount::default();
+        for entry in entries {
+            route_count.ipv4 += entry.route_count.ipv4;
+            route_count.ipv6 += entry.route_count.ipv6;
+        }
+        // Linux walks only the tables of the families that use the group.
+        let mut walked_count = 0;
+        if route_count.ipv4 > 0 {
+            walked_count += table_route_count.ipv4;
+        }
+        if route_count.ipv6 > 0 {
+            walked_count += table_route_count.ipv6;
+        }
+        route_count
+            .total()
+            .saturating_mul(GROUP_REPLACE_MIN_ROUTES_DIVISOR)
+            < walked_count
     }
 
     /// Assigns each of these to an intended group with the same gateways. Returns the
@@ -298,7 +359,7 @@ impl NhGroupManager {
         &mut self,
         write: GroupWrite,
         result: Result<NhGroupId, KernelError>,
-    ) -> Vec<GroupUpdate> {
+    ) -> Vec<GroupStateChange> {
         let groups = match result {
             Ok(id) => {
                 match write {
@@ -331,14 +392,14 @@ impl NhGroupManager {
                 failed
             }
         };
-        self.updates(groups)
+        self.state_changes(groups)
     }
 
     /// The states of these groups, for their routes.
-    fn updates(&self, groups: Vec<Arc<NhGroup>>) -> Vec<GroupUpdate> {
+    fn state_changes(&self, groups: Vec<Arc<NhGroup>>) -> Vec<GroupStateChange> {
         let with_state = |group: Arc<NhGroup>| {
             let state = self.state(&group)?.clone();
-            Some(GroupUpdate { group, state })
+            Some(GroupStateChange { group, state })
         };
         groups.into_iter().filter_map(with_state).collect()
     }
@@ -610,7 +671,7 @@ impl NhGroupManager {
         let mut routes: HashMap<&ResolvedGroup, usize> = HashMap::new();
         for (resolved, group) in members {
             if let (Some(resolved), Some(entry)) = (resolved, self.groups.get(group)) {
-                *routes.entry(resolved).or_default() += entry.route_num;
+                *routes.entry(resolved).or_default() += entry.route_count.total();
             }
         }
         let (resolved, _) = routes.into_iter().max_by_key(|(_, count)| *count)?;
@@ -839,8 +900,8 @@ mod tests {
         let id = group_id(7);
         let (first, second) = (resolved(&["192.0.2.1"]), resolved(&["192.0.2.2"]));
         let group = group("10.255.0.1");
-        let update = |state: GroupState| {
-            vec![GroupUpdate {
+        let change = |state: GroupState| {
+            vec![GroupStateChange {
                 group: Arc::clone(&group),
                 state,
             }]
@@ -850,18 +911,18 @@ mod tests {
             nhg_mgr.apply_group_events(vec![GroupEvent::Resolved {
                 group: Arc::clone(&group),
                 resolved: Some(resolved.clone()),
-                route_num: 1,
+                route_count: RouteCount { ipv4: 1, ipv6: 0 },
             }]);
-            let (mut writes, updates) = nhg_mgr.reconcile(1);
-            assert!(updates.is_empty());
+            let (mut writes, changes) = nhg_mgr.plan_group_changes(1, RouteCount::default());
+            assert!(changes.is_empty());
             writes.pop()
         };
 
         let create = next_write(&mut nhg_mgr, &first).unwrap();
         assert!(matches!(create, GroupWrite::Create { .. }));
         assert!(nhg_mgr.observed.is_empty());
-        let updates = nhg_mgr.apply_write_result(create, Ok(id));
-        assert_eq!(updates, update(GroupState::Assigned(id)));
+        let changes = nhg_mgr.apply_write_result(create, Ok(id));
+        assert_eq!(changes, change(GroupState::Assigned(id)));
         assert_eq!(nhg_mgr.observed(id), Some(&first));
         assert!(next_write(&mut nhg_mgr, &first).is_none());
 
@@ -879,9 +940,9 @@ mod tests {
 
         // A refused replace leaves the old group, which has to go.
         let replace = next_write(&mut nhg_mgr, &second).unwrap();
-        let updates = nhg_mgr.apply_write_result(replace, Err(KernelError::Unsupported));
+        let changes = nhg_mgr.apply_write_result(replace, Err(KernelError::Unsupported));
         let refused = GroupState::Refused(KernelError::Unsupported);
-        assert_eq!(updates, update(refused));
+        assert_eq!(changes, change(refused));
         assert_eq!(nhg_mgr.observed(id), Some(&first));
         assert_eq!(nhg_mgr.take_to_delete(), vec![id]);
         assert!(nhg_mgr.take_to_delete().is_empty());
@@ -895,9 +956,9 @@ mod tests {
         assert!(nhg_mgr.observed.is_empty());
 
         // Refused again with the same error: its routes know already.
-        let (mut writes, _) = nhg_mgr.reconcile(1);
+        let (mut writes, _) = nhg_mgr.plan_group_changes(1, RouteCount::default());
         let create = writes.pop().unwrap();
-        let updates = nhg_mgr.apply_write_result(create, Err(KernelError::Unsupported));
-        assert!(updates.is_empty());
+        let changes = nhg_mgr.apply_write_result(create, Err(KernelError::Unsupported));
+        assert!(changes.is_empty());
     }
 }

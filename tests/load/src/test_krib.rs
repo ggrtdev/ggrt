@@ -261,11 +261,12 @@ async fn run(nhs: usize, nh_groups: bool) {
         let mut times = Vec::new();
         for round in 0..6 {
             let before = writes.load(Ordering::Relaxed);
-            // With groups, one write moves the routes. The first time one next
-            // hop moves, it leaves the others' group, which rewrites its routes.
+            // With groups, one write moves the routes. The one next hop has few
+            // routes, so they move to a new group, which rewrites them. The last
+            // time, they join the others' group, which has that gateway already.
             let expected = match (nh_groups, name, round) {
-                (false, ..) => affected,
-                (true, "one", 0) => affected + 1,
+                (false, ..) | (true, "one", 5) => affected,
+                (true, "one", _) => affected + 1,
                 (true, ..) => 1,
             };
             let gateway = format!("192.0.2.{}", 100 + round);
