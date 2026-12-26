@@ -121,7 +121,7 @@ impl<B: Kernel> KribTask<B> {
     ) -> Self {
         KribTask {
             kernel,
-            route_mgr: RouteManager::new(route_install.metric().unwrap_or(0), NhMode::Inline),
+            route_mgr: RouteManager::new(route_install.metric(), NhMode::Inline),
             nhg_mgr: NhGroupManager::default(),
             route_install,
             metrics: KribMetrics::new(telemetry, route_install.is_on()),
@@ -180,8 +180,7 @@ impl<B: Kernel> KribTask<B> {
     }
 
     fn init_route_mgr(&mut self, nh_mode: NhMode, ifaces: Vec<IfaceInfo>) {
-        let metric = self.route_install.metric().unwrap_or(0);
-        self.route_mgr = RouteManager::new(metric, nh_mode);
+        self.route_mgr = RouteManager::new(self.route_install.metric(), nh_mode);
         self.route_mgr.replace_ifaces(ifaces.into());
     }
 
@@ -190,7 +189,7 @@ impl<B: Kernel> KribTask<B> {
         let mut missing = Vec::new();
         for route in routes {
             let installed = self.route_mgr.observed(&route.prefix).may_be_installed();
-            if route.ours && route.metric == self.route_mgr.metric() && !installed {
+            if route.ours && Some(route.metric) == self.route_mgr.metric() && !installed {
                 missing.push(route.clone());
             }
         }
@@ -213,7 +212,7 @@ impl<B: Kernel> KribTask<B> {
     /// Adds the gateways to a route of ours that may be stale: if it points to a
     /// group, the kernel's route has only the group's id.
     fn add_group_nhs(&self, route: &mut ObservedRoute) {
-        if self.converged || !route.ours || route.metric != self.route_mgr.metric() {
+        if self.converged || !route.ours || Some(route.metric) != self.route_mgr.metric() {
             return;
         }
         if let Some(id) = route.nh_id {
@@ -228,7 +227,7 @@ impl<B: Kernel> KribTask<B> {
     ) -> Result<(), KernelError> {
         let mut by_metric: BTreeMap<u32, Vec<IpNetwork>> = BTreeMap::new();
         for route in routes {
-            if route.ours && route.metric != self.route_mgr.metric() {
+            if route.ours && Some(route.metric) != self.route_mgr.metric() {
                 by_metric
                     .entry(route.metric)
                     .or_default()
@@ -470,13 +469,13 @@ impl<B: Kernel> KribTask<B> {
                 }
                 KernelEvent::RouteAdded(mut route) => {
                     self.add_group_nhs(&mut route);
-                    self.route_mgr.add_kernel_route(route);
+                    self.route_mgr.observed_route_added(route);
                 }
                 KernelEvent::RouteReplaced(mut route) => {
                     self.add_group_nhs(&mut route);
-                    self.route_mgr.replace_kernel_route(route);
+                    self.route_mgr.observed_route_replaced(route);
                 }
-                KernelEvent::RouteDeleted(route) => self.route_mgr.remove_kernel_route(&route),
+                KernelEvent::RouteDeleted(route) => self.route_mgr.observed_route_deleted(&route),
                 KernelEvent::EventsLost => {
                     warn!("lost events from the kernel, reading its routes again");
                     self.events_lost = true;
@@ -1679,8 +1678,8 @@ mod tests {
         assert_eq!(stats(&mut task).await.route_repairs, 4);
     }
 
-    /// A read can have changes whose events we haven't handled yet. Those aren't
-    /// mistakes.
+    /// A read can have changes whose events we haven't handled yet, or whose routes we
+    /// haven't written again yet. Those aren't mistakes.
     #[tokio::test]
     async fn test_waiting_events_are_no_repairs() {
         let kernel = connected_kernel();
@@ -1707,6 +1706,39 @@ mod tests {
                 .is_some()
         });
         assert_eq!(found, [true, false]);
+
+        type Change = fn(&MemoryKernel);
+        // (name, what another program does, whether events are lost)
+        let cases: [(&str, Change, bool); 3] = [
+            (
+                "ours deleted",
+                |kernel| kernel.delete_route_by_other(&net("10.0.0.0/24")),
+                false,
+            ),
+            (
+                "ours deleted, events lost",
+                |kernel| kernel.delete_route_by_other(&net("10.0.0.0/24")),
+                true,
+            ),
+            (
+                "route added next to ours",
+                |kernel| kernel.add_other_route(other_route("10.0.0.0/24", 20, "192.0.2.9"), true),
+                false,
+            ),
+        ];
+        for (name, change, events_lost) in cases {
+            change(&kernel);
+            if events_lost {
+                kernel.lose_events();
+            }
+            let events = task.kernel.take_events().await;
+            task.handle_kernel_events(events).await;
+            task.sync_fib().await;
+            let repairs = stats(&mut task).await.route_repairs;
+            assert_eq!(repairs, 0, "{}", name);
+            write_all(&mut task).await;
+            assert_eq!(kernel.routes().len(), 1, "{}", name);
+        }
     }
 
     /// NetworkManager adds a route per address: two in one subnet differ only
@@ -1806,9 +1838,9 @@ mod tests {
         other_weight.nhs[0].weight = Weight::new(2).unwrap();
         let cases = [
             (
-                "echo of our own write",
+                "the route we have already",
                 KernelEvent::RouteAdded(ours(20, "192.0.2.1")),
-                false,
+                true,
             ),
             (
                 "our route with another weight",
@@ -1941,6 +1973,154 @@ mod tests {
             write_all(&mut task).await;
             assert!(kernel.routes().is_empty(), "{}: withdrawn", prefix);
         }
+    }
+
+    /// The kernel's event for a route we have replaced since doesn't make us
+    /// forget the new one.
+    #[tokio::test]
+    async fn test_late_event_for_replaced_route() {
+        let prefix = "2001:db8:100::/48";
+        let old_gateway = "2001:db8:1::1";
+        let old = ObservedRoute {
+            ours: true,
+            ..other_route(prefix, 20, old_gateway)
+        };
+        let events = [
+            ("ours deleted", KernelEvent::RouteDeleted(old)),
+            (
+                "ours replaced by another program",
+                KernelEvent::RouteReplaced(other_route(prefix, 20, "2001:db8:1::9")),
+            ),
+        ];
+        let withdraw = || KribOp::BestRouteChange(vec![remove(prefix)]);
+        // (name, ops after the event, whether the kernel keeps our route)
+        type Ops = Box<dyn Fn() -> Vec<KribOp>>;
+        let cases: Vec<(&str, Ops, bool)> = vec![
+            ("route kept", Box::new(Vec::new), true),
+            ("withdrawn", Box::new(move || vec![withdraw()]), false),
+            (
+                "shutdown",
+                Box::new(|| vec![KribOp::Shutdown(oneshot::channel().0)]),
+                false,
+            ),
+        ];
+        for (event_name, event) in events {
+            for (name, ops, kept) in &cases {
+                let kernel = connected_kernel();
+                kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+                let mut task = new_task(&kernel).await;
+                for gateway in [old_gateway, "2001:db8:1::2"] {
+                    task.handle_op(KribOp::BestRouteChange(vec![set(prefix, gateway)]))
+                        .await;
+                    write_all(&mut task).await;
+                }
+
+                task.handle_kernel_events(vec![event.clone()]).await;
+                let mut stopped = false;
+                for op in ops() {
+                    stopped = task.handle_op(op).await;
+                }
+                if !stopped {
+                    write_all(&mut task).await;
+                }
+                let expected = kept.then(|| installed(prefix, "2001:db8:1::2"));
+                assert_eq!(
+                    kernel.routes().remove(&net(prefix)),
+                    expected,
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+                assert_eq!(
+                    task.route_mgr.installed_count(),
+                    usize::from(*kept),
+                    "{}, {}",
+                    event_name,
+                    name
+                );
+            }
+        }
+    }
+
+    /// After an event at our metric for a stale route's prefix, the kernel has our
+    /// route only if BGP sends it again.
+    #[tokio::test]
+    async fn test_event_for_stale_route() {
+        const PREFIX: &str = "10.0.0.0/24";
+        type Change = fn(&MemoryKernel);
+        // (name, what another program does, whether BGP sends the route again)
+        let cases: [(&str, Change, bool); 3] = [
+            (
+                "route added next to it, not sent again",
+                |kernel| kernel.add_other_route(other_route(PREFIX, 20, "192.0.2.9"), true),
+                false,
+            ),
+            (
+                "deleted, sent again",
+                |kernel| kernel.delete_route_by_other(&net(PREFIX)),
+                true,
+            ),
+            (
+                "replaced, sent again",
+                |kernel| {
+                    kernel.remove_route(&net(PREFIX));
+                    kernel.add_other_route(other_route(PREFIX, 20, "192.0.2.9"), true);
+                },
+                true,
+            ),
+        ];
+        for (name, change, sent_again) in cases {
+            let mut kernel = connected_kernel();
+            let route = installed(PREFIX, "192.0.2.1");
+            assert_eq!(kernel.add_routes(20, &[route]).await, vec![Ok(())]);
+            let mut task = new_task(&kernel).await;
+
+            change(&kernel);
+            handle_waiting(&mut task).await;
+            if sent_again {
+                let routes = vec![set(PREFIX, "192.0.2.1")];
+                task.handle_op(KribOp::BestRouteChange(routes)).await;
+            }
+            write_all(&mut task).await;
+            let expected = sent_again.then(|| installed(PREFIX, "192.0.2.1"));
+            assert_eq!(kernel.routes().remove(&net(PREFIX)), expected, "{}", name);
+
+            task.delete_stale();
+            write_all(&mut task).await;
+            assert_eq!(
+                kernel.routes().remove(&net(PREFIX)),
+                expected,
+                "{}: converged",
+                name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refused_route_is_installed_once_the_other_is_deleted() {
+        let prefix = net("10.0.0.0/24");
+        let kernel = connected_kernel();
+        let (mut task, _client) = new_task_with_client(&kernel).await;
+        let change = KribOp::BestRouteChange(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        task.handle_op(change).await;
+        write_all(&mut task).await;
+
+        // `ip route prepend`: the kernel then refuses to replace ours.
+        kernel.set_error(prefix, Some(KernelError::Exists));
+        kernel.add_other_route(other_route("10.0.0.0/24", 20, "192.0.2.9"), true);
+        handle_waiting(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(install_result(&task, &prefix), Err(KernelError::Exists));
+        assert!(kernel.routes().is_empty());
+
+        kernel.set_error(prefix, None);
+        kernel.delete_other_route(prefix, 20, true);
+        handle_waiting(&mut task).await;
+        write_all(&mut task).await;
+        assert_eq!(
+            kernel.routes(),
+            HashMap::from([(prefix, installed("10.0.0.0/24", "192.0.2.1"))])
+        );
     }
 
     #[tokio::test]

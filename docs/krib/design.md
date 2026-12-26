@@ -386,12 +386,9 @@ minute after the last read: events get lost when a lot changes, and more can get
 while we read. Say we read at 10:00:00 and lose events at 10:00:05 and 10:00:20: we
 read once, at 10:01:00.
 
-**When we read all routes again**, every 10 minutes (`fib-sync-interval`) or after
-lost events, we compare them with our copy and correct it. If something was wrong, we
-log a warning and count it in `KribRouteRepairCount` (see
-[metrics](../ggrt/metrics.md)). We don't count a prefix if we have yet to handle an
-event about it. If that event is an interface change that can affect next hops, we
-count nothing for this read. Until the next complete read, we may use a wrong route.
+**Every 10 minutes** (`fib-sync-interval`), and after lost events, we read all the
+kernel's routes and correct our copy. If we had missed a change, we log a warning and
+count it in `KribRouteRepairCount` (see [metrics](../ggrt/metrics.md)).
 
 #### Incomplete reads
 
@@ -438,6 +435,33 @@ installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 |---|---|
 | `ip route del 10.0.0.0/24 metric 20` | adds ours again |
 | `ip route replace 10.0.0.0/24 via 192.0.2.9 metric 20` | replaces it with ours: metric 20 is ours |
+| `ip route prepend 10.0.0.0/24 via 192.0.2.9 metric 20` | the kernel has both routes, and refuses to write ours again (`File exists`), so we delete ours. After 1 second we write it again, and it replaces the other one |
+
+An event can be late, so it doesn't tell us what the kernel has now. Say
+`2001:db8:5::/48` moves from eth0 to eth1, and then eth0 goes down:
+
+| Step | In the kernel |
+|---|---|
+| eth0 goes down. The kernel deletes our route and sends an event | nothing |
+| Before we see the event, we write the route through eth1 | `2001:db8:5::/48 dev eth1` |
+| We see the event: our route through eth0 was deleted | `2001:db8:5::/48 dev eth1` |
+
+If we now took our route for gone and BGP withdrew it, we would delete nothing,
+and the route through eth1 would stay in the kernel until the next
+[full read](#full-reads).
+
+So after any event about a route at our metric, ours or not, we don't know what the
+kernel has, and write the prefix again:
+
+| BGP | We |
+|---|---|
+| still has the route | write it. If the kernel has it already, nothing changes |
+| has withdrawn it | delete it. If it is gone already, that is fine |
+
+If our route is [stale](#startup-and-shutdown), we haven't written it since we
+started, so an event about it isn't late, and we use what it says. If another program
+adds or deletes a route at our metric, we delete our stale one, and write it again once
+BGP sends it.
 
 A route someone adds at another metric is a separate route next to ours.
 We leave it alone, and the kernel uses the one with the lower metric.
@@ -530,7 +554,8 @@ A prefix of ours must be written to the kernel when:
 - its selected route changed,
 - one of its next hops resolves differently,
 - it became or stopped being a [connected subnet](#connected-subnets),
-- or the kernel lost or changed our route.
+- someone added, changed or deleted a route for it at our metric, ours included,
+- or a read of the kernel's routes shows that ours is missing or different.
 
 With [next hop objects](#next-hop-objects), a next hop that resolves
 differently usually doesn't change the routes. krib changes the group
@@ -578,7 +603,9 @@ subnet. For a refused group or a connected subnet, we delete a route from before
 restart right away.
 
 What the kernel has is unknown after an interface goes down: Linux deletes routes
-through it without an event. So we write those again.
+through it without an event. It is also unknown after
+[an event about a route at our metric](#when-someone-changes-our-route). So we write
+those again.
 
 **When the kernel refuses a write**, what we intend and what the kernel has still
 differ, so we write again until they match. We can't always know when the kernel would
@@ -597,7 +624,8 @@ Say BGP sends `10.5.0.0/16` with next hop `192.168.1.1`, and the kernel refuses 
   minutes and `10.6.0.0/16` fails for the first time, we retry `10.6.0.0/16` after 1
   second. Once the kernel accepts a write, the next failure starts at 1 second again.
 - A change doesn't wait for the backoff. If BGP sends another next hop, or the gateway
-  changes to `192.168.1.7`, we write the route right away.
+  changes to `192.168.1.7`, we write the route right away. The same goes if someone adds
+  or deletes a route for `10.5.0.0/16` at our metric, as theirs may have been in the way.
 - If BGP withdraws the route, or its next hop no longer resolves, there is nothing to
   write, and the route is no longer `Failed`.
 - We store the error in the prefix's `install_err`. Next hops can't go through a

@@ -442,7 +442,7 @@ mod tests {
 
     /// A route manager with these routes in the kernel, and interfaces 1 and 3 up.
     fn route_mgr(kernel_routes: Vec<ObservedRoute>) -> RouteManager {
-        let mut route_mgr = RouteManager::new(20, NhMode::Inline);
+        let mut route_mgr = RouteManager::new(Some(20), NhMode::Inline);
         let ifaces = [1, 3].map(|index| IfaceInfo {
             index: iface_index(index),
             name: format!("eth{}", index),
@@ -857,12 +857,12 @@ mod tests {
         // but now a broader route may be tried.
         route_mgr.apply_changes(vec![set("10.2.0.0/16", vec![recursive("172.16.0.1")])]);
         assert_eq!(resolved(&mut route_mgr, "20.0.0.0/24"), via("192.0.2.1"));
-        route_mgr.remove_kernel_route(&observed_route("10.0.0.0/8", Some("192.0.2.1"), 1));
+        route_mgr.observed_route_deleted(&observed_route("10.0.0.0/8", Some("192.0.2.1"), 1));
         assert!(
             resolved(&mut route_mgr, "20.0.0.0/24").is_empty(),
             "unreachable"
         );
-        route_mgr.add_kernel_route(observed_route("172.16.0.0/16", Some("192.0.2.2"), 1));
+        route_mgr.observed_route_added(observed_route("172.16.0.0/16", Some("192.0.2.2"), 1));
         assert_eq!(resolved(&mut route_mgr, "20.0.0.0/24"), via("192.0.2.2"));
     }
 
@@ -915,7 +915,7 @@ mod tests {
         route_mgr.apply_changes(vec![set("10.254.0.0/16", vec![recursive("10.255.0.1")])]);
         for (name, gateways, nhs, expected) in cases {
             // Replaces the route of the last case.
-            route_mgr.replace_kernel_route(ObservedRoute {
+            route_mgr.observed_route_replaced(ObservedRoute {
                 nhs: gateways
                     .iter()
                     .map(|(gateway, share)| {
@@ -965,7 +965,7 @@ mod tests {
             }),
             weight(2),
         ));
-        route_mgr.replace_kernel_route(other_weights);
+        route_mgr.observed_route_replaced(other_weights);
         route_mgr.resolve_nhs();
         let mut to_write = route_mgr.take_to_reconcile(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());
