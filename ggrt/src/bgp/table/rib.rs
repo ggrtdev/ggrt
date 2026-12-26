@@ -13,15 +13,14 @@
 // limitations under the License.
 
 use crate::bgp::log::{debug, info, warn};
-use crate::bgp::peer::PendingRoute;
 use crate::bgp::table::path_id::{BitmapPathIdAllocator, PathIdAllocator};
 use crate::bgp::table::rib_in::AdjRibIn;
 use crate::bgp::table::rib_loc::{LocRib, LocRibConfig, LocRibError};
 use crate::bgp::table::rib_out::AdjRibOut;
 use crate::bgp::table::stale::filter_and_mark_llgr_stale;
 use crate::bgp::table::{
-    rank_paths, AcceptedPath, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource,
-    RouteTable, DEFAULT_LOCAL_PREF,
+    rank_paths, AcceptedPath, Path, PathAttrs, PendingRoute, PerFamily, RouteKey, RoutePath,
+    RouteSource, RouteTable, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::mp::{Afi, AfiSafi};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};

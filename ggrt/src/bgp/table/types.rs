@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::peer::SessionType;
 use crate::bgp::table::path::Path;
 use crate::bgp::wire::ls_nlri::LsNlri;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
@@ -41,6 +40,35 @@ impl RouteKey {
 
 /// (route_key, remote_path_id) -- None means remove all paths from peer (non-ADD-PATH)
 pub type Withdrawal = (RouteKey, Option<PathId>);
+
+/// A pending route announcement or withdrawal awaiting flush to server.
+#[derive(Debug, Clone)]
+pub enum PendingRoute {
+    Announce(RoutePath),
+    Withdraw(Withdrawal),
+}
+
+impl PendingRoute {
+    pub fn route_key(&self) -> RouteKey {
+        match self {
+            PendingRoute::Announce(route_path) => route_path.key.clone(),
+            PendingRoute::Withdraw((key, _)) => key.clone(),
+        }
+    }
+
+    /// Split a slice into separate announced and withdrawn lists.
+    pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<Withdrawal>) {
+        let mut announced = Vec::new();
+        let mut withdrawn = Vec::new();
+        for route in routes {
+            match route {
+                PendingRoute::Announce(route_path) => announced.push(route_path.clone()),
+                PendingRoute::Withdraw(withdrawal) => withdrawn.push(withdrawal.clone()),
+            }
+        }
+        (announced, withdrawn)
+    }
+}
 
 /// Split withdrawals into IP (as Nlri), LS (SAFI 71), and LS-VPN (SAFI 72)
 /// for separate UPDATE encoding.
@@ -82,6 +110,26 @@ impl RoutePath {
         Self {
             key,
             path: Arc::new(path),
+        }
+    }
+}
+
+/// Type of BGP session based on AS relationship
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionType {
+    /// External BGP session (different AS)
+    Ebgp,
+    /// Internal BGP session (same AS)
+    Ibgp,
+}
+
+impl SessionType {
+    /// The session between our AS and the peer's.
+    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
+        if local_asn == peer_asn {
+            SessionType::Ibgp
+        } else {
+            SessionType::Ebgp
         }
     }
 }

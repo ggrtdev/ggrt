@@ -16,13 +16,12 @@
 
 use super::{AdminState, BgpServer, BmpOp};
 use crate::bgp::log::{info, warn};
-use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp, PendingRoute, SessionType};
+use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
-use crate::bgp::table::Interned;
-use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
-    filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
+    filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
+    RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
 };
 use crate::bgp::wire::comm;
 use crate::bgp::wire::comm_ext::is_rpki_state_comm;

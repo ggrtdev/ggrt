@@ -77,8 +77,7 @@ impl<'a> AdjRibIn<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::bgp::peer::PendingRoute;
-    use crate::bgp::table::{ImportDecision, Rib, RouteKey, RoutePath};
+    use crate::bgp::table::{ImportDecision, PendingRoute, Rib, RouteKey, RoutePath};
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,

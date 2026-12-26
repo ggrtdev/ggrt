@@ -22,11 +22,11 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use ggrt::bgp::peer::PendingRoute;
 use ggrt::bgp::table::rib_loc::LocRib;
 use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
-    ImportDecision, Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
+    ImportDecision, Path, PathAttrs, PendingRoute, Rib, RouteKey, RoutePath, RouteSource,
+    DEFAULT_LOCAL_PREF,
 };
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,

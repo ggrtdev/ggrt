@@ -18,8 +18,7 @@
 
 use super::BgpServer;
 use crate::bgp::log::{info, warn};
-use crate::bgp::peer::PendingRoute;
-use crate::bgp::table::{ImportDecision, Path, RouteDelta, RouteKey, RouteSource};
+use crate::bgp::table::{ImportDecision, Path, PendingRoute, RouteDelta, RouteKey, RouteSource};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
     InterfaceIndex, InterfaceInfo, KribClient, KribEvent, NextHop, NextHopState, NextHopUpdate,

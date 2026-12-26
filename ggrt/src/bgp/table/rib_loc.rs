@@ -112,10 +112,10 @@ impl<'a> LocRib<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::peer::PendingRoute;
     use crate::bgp::table::path_id::PathIdAllocator;
-    use crate::bgp::table::ImportDecision;
-    use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RoutePath, RouteSource};
+    use crate::bgp::table::{
+        ImportDecision, PathAttrs, PendingRoute, Rib, RouteDelta, RoutePath, RouteSource,
+    };
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::ls_nlri::LsNlri;
     use crate::bgp::wire::mp::Afi;

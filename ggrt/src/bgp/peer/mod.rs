@@ -14,7 +14,7 @@
 
 use crate::bgp::log::{debug, error};
 use crate::bgp::server::ops::ServerOp;
-use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
+use crate::bgp::table::{PendingRoute, RoutePath, SessionType, Withdrawal};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
@@ -101,35 +101,6 @@ enum QueuedMessage {
     /// (RFC 4271 Section 9.2.1.1).
     EndOfRib(Vec<u8>),
     RouteRefresh(Vec<u8>),
-}
-
-/// A pending route announcement or withdrawal awaiting flush to server.
-#[derive(Debug, Clone)]
-pub enum PendingRoute {
-    Announce(RoutePath),
-    Withdraw(Withdrawal),
-}
-
-impl PendingRoute {
-    pub fn route_key(&self) -> RouteKey {
-        match self {
-            PendingRoute::Announce(route_path) => route_path.key.clone(),
-            PendingRoute::Withdraw((key, _)) => key.clone(),
-        }
-    }
-
-    /// Split a slice into separate announced and withdrawn lists.
-    pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<Withdrawal>) {
-        let mut announced = Vec::new();
-        let mut withdrawn = Vec::new();
-        for route in routes {
-            match route {
-                PendingRoute::Announce(route_path) => announced.push(route_path.clone()),
-                PendingRoute::Withdraw(withdrawal) => withdrawn.push(withdrawal.clone()),
-            }
-        }
-        (announced, withdrawn)
-    }
 }
 
 /// (announced routes, withdrawn routes)
@@ -269,26 +240,6 @@ pub enum PeerOp {
         session_num: u64,
         afi_safi: crate::bgp::wire::mp::AfiSafi,
     },
-}
-
-/// Type of BGP session based on AS relationship
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionType {
-    /// External BGP session (different AS)
-    Ebgp,
-    /// Internal BGP session (same AS)
-    Ibgp,
-}
-
-impl SessionType {
-    /// The session between our AS and the peer's.
-    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
-        if local_asn == peer_asn {
-            SessionType::Ibgp
-        } else {
-            SessionType::Ebgp
-        }
-    }
 }
 
 /// Statistics for BGP messages
