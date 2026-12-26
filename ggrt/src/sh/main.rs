@@ -14,6 +14,7 @@
 
 mod cmd_bgp;
 mod cmd_configure;
+mod cmd_configure_edit;
 mod cmd_krib;
 mod cmd_rpki;
 mod cmd_show;
