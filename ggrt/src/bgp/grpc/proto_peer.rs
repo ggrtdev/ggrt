@@ -24,6 +24,7 @@ use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
     AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerConfig,
 };
+use crate::conf::bgp::{RestartTime, StaleTime};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Convert internal BgpState to proto BgpState
@@ -69,7 +70,9 @@ pub(super) fn proto_to_peer_config(
             enabled: gr.enabled.unwrap_or(defaults.graceful_restart.enabled),
             restart_time: match gr.restart_time_secs {
                 Some(secs) => u16::try_from(secs)
-                    .map_err(|_| format!("graceful restart time {} is too large", secs))?,
+                    .ok()
+                    .and_then(RestartTime::new)
+                    .ok_or_else(|| format!("graceful restart time {} is too large", secs))?,
                 None => defaults.graceful_restart.restart_time,
             },
         }
@@ -153,7 +156,12 @@ fn proto_to_llgr_config(proto: Option<proto::LlgrConfig>) -> Result<Option<LlgrC
 
     Ok(Some(LlgrConfig {
         enabled: llgr.enabled.unwrap_or(true),
-        stale_time: llgr.stale_time_secs,
+        stale_time: llgr
+            .stale_time_secs
+            .map(|secs| {
+                StaleTime::new(secs).ok_or_else(|| format!("LLGR stale time {} is too large", secs))
+            })
+            .transpose()?,
         afi_safis,
     }))
 }
@@ -207,12 +215,12 @@ pub(super) fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
 
     let graceful_restart = Some(proto::GracefulRestartConfig {
         enabled: Some(config.graceful_restart.enabled),
-        restart_time_secs: Some(config.graceful_restart.restart_time as u32),
+        restart_time_secs: Some(config.graceful_restart.restart_time.get().into()),
     });
 
     let llgr = config.llgr.as_ref().map(|llgr| proto::LlgrConfig {
         enabled: Some(llgr.enabled),
-        stale_time_secs: llgr.stale_time,
+        stale_time_secs: llgr.stale_time.map(StaleTime::get),
         afi_safis: llgr
             .afi_safis
             .as_ref()
@@ -377,7 +385,7 @@ mod tests {
         .unwrap();
         let llgr = config.llgr.unwrap();
         assert!(llgr.enabled);
-        assert_eq!(llgr.stale_time, Some(3600));
+        assert_eq!(llgr.stale_time, StaleTime::new(3600));
         let afi_safis = llgr.afi_safis.unwrap();
         assert_eq!(afi_safis.len(), 1);
         assert_eq!(afi_safis[0], AfiSafi::new(Afi::Ipv4, Safi::Unicast));

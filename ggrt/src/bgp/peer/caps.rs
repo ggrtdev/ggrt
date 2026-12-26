@@ -235,6 +235,7 @@ mod tests {
     use super::*;
     use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_open_types::GracefulRestartFamily;
+    use crate::conf::bgp::RestartTime;
 
     #[test]
     fn test_negotiate_capabilities() {
@@ -243,7 +244,7 @@ mod tests {
         let add_path = |entries: Vec<(AfiSafi, AddPathMode)>| Some(AddPathCapability { entries });
         let graceful_restart = Some(GracefulRestartCapability {
             restart_state: false,
-            restart_time: 120,
+            restart_time: RestartTime::default(),
             families: vec![GracefulRestartFamily {
                 afi_safi: ipv4,
                 forwarding_preserved: false,

@@ -242,6 +242,7 @@ mod tests {
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
+    use crate::conf::bgp::RestartTime;
     use crate::krib::{
         self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
@@ -279,7 +280,7 @@ mod tests {
     async fn test_selection_is_deferred() {
         let graceful_restart = |restart_state| {
             Some(GracefulRestartCapability {
-                restart_time: 120,
+                restart_time: RestartTime::default(),
                 restart_state,
                 families: vec![],
             })

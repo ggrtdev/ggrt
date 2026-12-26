@@ -23,7 +23,8 @@ use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::comm_ext::from_rpki_state_comm;
 use ggrt::conf::bgp::{
-    BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RpkiCacheConfig, TransportType,
+    BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RestartTime, RpkiCacheConfig,
+    TransportType,
 };
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
@@ -572,7 +573,7 @@ async fn test_rpki_vrp_update_keeps_update_checks_on_stale_route() {
             passive_mode: true,
             graceful_restart: GracefulRestartConfig {
                 enabled: true,
-                restart_time: 120,
+                restart_time: RestartTime::default(),
             },
             ..Default::default()
         })

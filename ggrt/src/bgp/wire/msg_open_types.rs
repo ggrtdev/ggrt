@@ -14,6 +14,7 @@
 
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::reader::ByteReader;
+use crate::conf::bgp::{RestartTime, StaleTime};
 use std::collections::HashSet;
 use std::iter;
 
@@ -76,7 +77,7 @@ pub struct GracefulRestartFamily {
 /// Graceful Restart capability information
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct GracefulRestartCapability {
-    pub(crate) restart_time: u16,
+    pub(crate) restart_time: RestartTime,
     pub(crate) restart_state: bool,
     pub(crate) families: Vec<GracefulRestartFamily>,
 }
@@ -103,8 +104,7 @@ pub struct LlgrEntry {
     pub afi_safi: AfiSafi,
     /// F-bit: forwarding state preserved during LLGR
     pub forwarding_preserved: bool,
-    /// Long-Lived Stale Time in seconds (24-bit on wire)
-    pub stale_time: u32,
+    pub stale_time: StaleTime,
 }
 
 /// RFC 9494: Long-Lived Graceful Restart capability information
@@ -349,23 +349,14 @@ impl Capability {
     const GR_AFI_SAFI_TUPLE_LEN: usize = 4; // AFI(2) + SAFI(1) + Flags(1)
     const GR_RESTART_FLAG_MASK: u8 = 0x80; // R bit (MSB)
     const GR_FORWARDING_FLAG_MASK: u8 = 0x80; // F bit (MSB)
-    const GR_RESTART_TIME_MASK: u16 = 0x0FFF; // 12 bits
-    const GR_RESTART_TIME_LOW_MASK: u8 = 0x0F; // Lower 4 bits of first byte
 
     /// Create a Graceful Restart capability (RFC 4724)
-    /// restart_time: seconds (12 bits, max 4095)
     /// restart_state: R bit - if true, indicates router is restarting
     pub(crate) fn new_graceful_restart(
-        restart_time: u16,
+        restart_time: RestartTime,
         restart_state: bool,
         families: &[GracefulRestartFamily],
     ) -> Self {
-        debug_assert!(
-            restart_time <= Self::GR_RESTART_TIME_MASK,
-            "restart_time {} exceeds 12-bit maximum (4095)",
-            restart_time
-        );
-
         let mut val = Vec::new();
 
         // Restart Flags (4 bits) + Restart Time (12 bits)
@@ -374,11 +365,9 @@ impl Capability {
         } else {
             0x00
         };
-        let restart_time_masked = restart_time & Self::GR_RESTART_TIME_MASK;
-        let first_byte = restart_flags | ((restart_time_masked >> 8) as u8);
-        let second_byte = (restart_time_masked & 0xFF) as u8;
-        val.push(first_byte);
-        val.push(second_byte);
+        let [high, low] = restart_time.get().to_be_bytes();
+        val.push(restart_flags | high);
+        val.push(low);
 
         // AFI/SAFI tuples: AFI(2) + SAFI(1) + Flags(1)
         for family in families {
@@ -494,7 +483,7 @@ impl Capability {
 
         let restart_state = (first_byte & Self::GR_RESTART_FLAG_MASK) != 0;
         let restart_time =
-            (((first_byte & Self::GR_RESTART_TIME_LOW_MASK) as u16) << 8) | (second_byte as u16);
+            RestartTime::new(u16::from_be_bytes([first_byte, second_byte]) & RestartTime::MAX)?;
 
         // Parse AFI/SAFI tuples
         let mut families = Vec::new();
@@ -538,9 +527,8 @@ impl Capability {
             };
             val.push(flags);
             // Stale time: 3 bytes big-endian
-            val.push((entry.stale_time >> 16) as u8);
-            val.push((entry.stale_time >> 8) as u8);
-            val.push(entry.stale_time as u8);
+            let [_, stale_time @ ..] = entry.stale_time.get().to_be_bytes();
+            val.extend_from_slice(&stale_time);
         }
         Capability {
             code: BgpCapabiltyCode::Llgr,
@@ -561,9 +549,12 @@ impl Capability {
             let afi_val = u16::from_be_bytes([self.val[offset], self.val[offset + 1]]);
             let safi_val = self.val[offset + 2];
             let flags = self.val[offset + 3];
-            let stale_time = ((self.val[offset + 4] as u32) << 16)
-                | ((self.val[offset + 5] as u32) << 8)
-                | (self.val[offset + 6] as u32);
+            let stale_time = StaleTime::new(u32::from_be_bytes([
+                0,
+                self.val[offset + 4],
+                self.val[offset + 5],
+                self.val[offset + 6],
+            ]))?;
 
             if let (Ok(afi), Ok(safi)) = (Afi::try_from(afi_val), Safi::try_from(safi_val)) {
                 entries.push(LlgrEntry {
@@ -728,6 +719,7 @@ mod tests {
         ];
 
         for (restart_time, restart_state, families) in cases {
+            let restart_time = RestartTime::new(restart_time).unwrap();
             let cap = Capability::new_graceful_restart(restart_time, restart_state, &families);
 
             let parsed = cap
@@ -853,7 +845,7 @@ mod tests {
         let entry = |afi_safi, forwarding_preserved, stale_time| LlgrEntry {
             afi_safi,
             forwarding_preserved,
-            stale_time,
+            stale_time: StaleTime::new(stale_time).unwrap(),
         };
 
         let cases = vec![
@@ -880,7 +872,7 @@ mod tests {
         let cap = Capability::new_llgr(&[LlgrEntry {
             afi_safi: ipv4_unicast,
             forwarding_preserved: true,
-            stale_time: 100,
+            stale_time: StaleTime::new(100).unwrap(),
         }]);
         let parsed = cap.as_llgr().unwrap();
         assert!(parsed.entries[0].forwarding_preserved);
@@ -888,7 +880,7 @@ mod tests {
         let cap = Capability::new_llgr(&[LlgrEntry {
             afi_safi: ipv4_unicast,
             forwarding_preserved: false,
-            stale_time: 100,
+            stale_time: StaleTime::new(100).unwrap(),
         }]);
         let parsed = cap.as_llgr().unwrap();
         assert!(!parsed.entries[0].forwarding_preserved);
@@ -905,12 +897,12 @@ mod tests {
                 LlgrEntry {
                     afi_safi: ipv4_unicast,
                     forwarding_preserved: true,
-                    stale_time: 3600,
+                    stale_time: StaleTime::new(3600).unwrap(),
                 },
                 LlgrEntry {
                     afi_safi: ipv6_unicast,
                     forwarding_preserved: false,
-                    stale_time: 3600,
+                    stale_time: StaleTime::new(3600).unwrap(),
                 },
             ],
         };

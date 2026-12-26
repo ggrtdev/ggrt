@@ -27,6 +27,7 @@ use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
+use ggrt::conf::bgp::RestartTime;
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -2106,7 +2107,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: true,
-                restart_time: 120,
+                restart_time: RestartTime::default(),
             },
             ..Default::default()
         })
@@ -2202,7 +2203,7 @@ async fn test_reject_incoming_when_established_no_gr() {
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: false,
-                restart_time: 0,
+                restart_time: RestartTime::new(0).unwrap(),
             },
             ..Default::default()
         })

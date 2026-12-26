@@ -14,8 +14,8 @@
 
 //! Peer config.
 
-use crate::conf::bgp::{MAX_GR_RESTART_TIME, MAX_LLGR_STALE_TIME};
 use crate::conf::bgp_afi::{default_afi_safis, is_supported_family, Afi, AfiSafi, Safi};
+use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang;
 use crate::conf::lang::lines;
 use crate::conf::lang_bgp::{
@@ -59,35 +59,20 @@ pub struct GracefulRestartConfig {
     #[serde(default = "default_gr_enabled")]
     pub enabled: bool,
     /// Restart time in seconds (default: 120, max: 4095)
-    #[serde(default = "default_gr_restart_time")]
-    pub restart_time: u16,
+    #[serde(default)]
+    pub restart_time: RestartTime,
 }
 
 fn default_gr_enabled() -> bool {
     true
 }
 
-fn default_gr_restart_time() -> u16 {
-    120
-}
-
 impl Default for GracefulRestartConfig {
     fn default() -> Self {
         Self {
             enabled: default_gr_enabled(),
-            restart_time: default_gr_restart_time(),
+            restart_time: RestartTime::default(),
         }
-    }
-}
-
-/// Fail when an LLGR stale time doesn't fit in 24 bits.
-pub(super) fn validate_llgr_stale_time(llgr: &LlgrConfig) -> Result<(), String> {
-    match llgr.stale_time {
-        Some(stale_time) if stale_time > MAX_LLGR_STALE_TIME => Err(format!(
-            "LLGR stale_time {} exceeds 24-bit maximum ({})",
-            stale_time, MAX_LLGR_STALE_TIME
-        )),
-        _ => Ok(()),
     }
 }
 
@@ -104,7 +89,7 @@ pub struct LlgrConfig {
     #[serde(default = "default_llgr_enabled")]
     pub enabled: bool,
     /// Long-Lived Stale Time in seconds (24-bit max: 16777215)
-    pub stale_time: Option<u32>,
+    pub stale_time: Option<StaleTime>,
     /// AFI/SAFIs to enable LLGR for. None = use default_afi_safis().
     #[serde(default)]
     pub afi_safis: Option<Vec<AfiSafi>>,
@@ -496,14 +481,7 @@ impl PeerConfig {
                 "rs-client peers must not use add-path-receive (route server uses send-only ADD-PATH mode per RFC 7947)".to_string(),
             );
         }
-        if self.graceful_restart.restart_time > MAX_GR_RESTART_TIME {
-            return Err(format!(
-                "graceful-restart restart_time {} exceeds 12-bit maximum ({})",
-                self.graceful_restart.restart_time, MAX_GR_RESTART_TIME
-            ));
-        }
         if let Some(llgr) = &self.llgr {
-            validate_llgr_stale_time(llgr)?;
             if llgr.enabled && !self.graceful_restart.enabled {
                 return Err(
                     "LLGR requires graceful-restart to be enabled (RFC 9494 Section 4.5)"
@@ -1161,37 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn test_llgr_stale_time_validation() {
-        let cases = [
-            (0, true),
-            (3600, true),
-            (0xFFFFFF, true),
-            (0xFFFFFF + 1, false),
-            (u32::MAX, false),
-        ];
-        for (stale_time, should_ok) in cases {
-            let peer = PeerConfig {
-                llgr: Some(LlgrConfig {
-                    enabled: true,
-                    stale_time: Some(stale_time),
-                    afi_safis: None,
-                }),
-                ..Default::default()
-            };
-            assert_eq!(
-                peer.validate().is_ok(),
-                should_ok,
-                "stale_time={stale_time} expected ok={should_ok}"
-            );
-        }
-    }
-
-    #[test]
     fn test_llgr_requires_graceful_restart() {
         let peer = PeerConfig {
             llgr: Some(LlgrConfig {
                 enabled: true,
-                stale_time: Some(3600),
+                stale_time: StaleTime::new(3600),
                 afi_safis: None,
             }),
             ..Default::default()
@@ -1205,7 +1157,7 @@ mod tests {
             },
             llgr: Some(LlgrConfig {
                 enabled: true,
-                stale_time: Some(3600),
+                stale_time: StaleTime::new(3600),
                 afi_safis: None,
             }),
             ..Default::default()
@@ -1226,7 +1178,7 @@ mod tests {
             },
             llgr: Some(LlgrConfig {
                 enabled: false,
-                stale_time: Some(3600),
+                stale_time: StaleTime::new(3600),
                 afi_safis: None,
             }),
             ..Default::default()
@@ -1242,20 +1194,20 @@ mod tests {
 
         let server = Some(LlgrConfig {
             enabled: true,
-            stale_time: Some(3600),
+            stale_time: StaleTime::new(3600),
             afi_safis: Some(vec![ipv4_unicast]),
         });
         let merged = get_peer_llgr(&server, &None).expect("should be enabled");
-        assert_eq!(merged.stale_time, Some(3600));
+        assert_eq!(merged.stale_time, StaleTime::new(3600));
         assert_eq!(merged.afi_safis, Some(vec![ipv4_unicast]));
 
         let peer = Some(LlgrConfig {
             enabled: true,
-            stale_time: Some(7200),
+            stale_time: StaleTime::new(7200),
             afi_safis: Some(vec![ipv4_unicast]),
         });
         let merged = get_peer_llgr(&server, &peer).expect("should be enabled");
-        assert_eq!(merged.stale_time, Some(7200));
+        assert_eq!(merged.stale_time, StaleTime::new(7200));
         assert_eq!(merged.afi_safis, Some(vec![ipv4_unicast]));
 
         let peer_disabled = Some(LlgrConfig {

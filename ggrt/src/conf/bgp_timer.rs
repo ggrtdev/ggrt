@@ -45,55 +45,122 @@ impl Default for HoldTime {
     }
 }
 
-impl fmt::Display for HoldTime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+/// Restart Time in seconds, 12 bits (RFC 4724 Section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct RestartTime(u16);
+
+impl RestartTime {
+    pub const MAX: u16 = 0x0FFF;
+
+    /// None if `secs` is over `MAX`.
+    pub fn new(secs: u16) -> Option<Self> {
+        (secs <= Self::MAX).then_some(RestartTime(secs))
+    }
+
+    pub fn get(self) -> u16 {
+        self.0
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == 0
     }
 }
 
-impl TryFrom<u16> for HoldTime {
-    type Error = String;
-
-    fn try_from(secs: u16) -> Result<Self, String> {
-        HoldTime::new(secs).ok_or_else(|| "must be 0 or at least 3".to_string())
+impl Default for RestartTime {
+    fn default() -> Self {
+        RestartTime(120)
     }
 }
 
-impl From<HoldTime> for u16 {
-    fn from(hold_time: HoldTime) -> u16 {
-        hold_time.0
+/// Long-lived Stale Time in seconds, 24 bits (RFC 9494 Section 3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct StaleTime(u32);
+
+impl StaleTime {
+    pub const MAX: u32 = 0xFF_FFFF;
+
+    /// None if `secs` is over `MAX`.
+    pub fn new(secs: u32) -> Option<Self> {
+        (secs <= Self::MAX).then_some(StaleTime(secs))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == 0
     }
 }
 
-impl FromStr for HoldTime {
-    type Err = String;
+/// Converts a type to and from its integer and text. `$range` completes the
+/// error message.
+macro_rules! impl_secs {
+    ($name:ident, $int:ty, $range:expr) => {
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
 
-    fn from_str(text: &str) -> Result<Self, String> {
-        let secs: u16 = text.parse().map_err(|err| format!("{err}"))?;
-        secs.try_into()
-    }
+        impl TryFrom<$int> for $name {
+            type Error = String;
+
+            fn try_from(secs: $int) -> Result<Self, String> {
+                $name::new(secs).ok_or_else(|| format!("must be {}", $range))
+            }
+        }
+
+        impl From<$name> for $int {
+            fn from(secs: $name) -> $int {
+                secs.0
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = String;
+
+            fn from_str(text: &str) -> Result<Self, String> {
+                let secs: $int = text.parse().map_err(|err| format!("{err}"))?;
+                secs.try_into()
+            }
+        }
+    };
 }
+
+impl_secs!(HoldTime, u16, "0 or at least 3");
+impl_secs!(RestartTime, u16, format!("at most {}", RestartTime::MAX));
+impl_secs!(StaleTime, u32, format!("at most {}", StaleTime::MAX));
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_hold_time_range() {
-        // (text, parsed seconds or None if rejected)
+    fn test_ranges() {
+        let hold = |text: &str| text.parse::<HoldTime>().map(|secs| secs.to_string());
+        let restart = |text: &str| text.parse::<RestartTime>().map(|secs| secs.to_string());
+        let stale = |text: &str| text.parse::<StaleTime>().map(|secs| secs.to_string());
+        // (name, text, parsed, whether it is accepted)
         let cases = [
-            ("0", Some(0)),
-            ("1", None),
-            ("2", None),
-            ("3", Some(3)),
-            ("65535", Some(65535)),
-            ("65536", None),
-            ("abc", None),
+            ("hold", "0", hold("0"), true),
+            ("hold", "1", hold("1"), false),
+            ("hold", "2", hold("2"), false),
+            ("hold", "3", hold("3"), true),
+            ("hold", "65535", hold("65535"), true),
+            ("hold", "65536", hold("65536"), false),
+            ("hold", "abc", hold("abc"), false),
+            ("restart", "0", restart("0"), true),
+            ("restart", "4095", restart("4095"), true),
+            ("restart", "4096", restart("4096"), false),
+            ("stale", "0", stale("0"), true),
+            ("stale", "16777215", stale("16777215"), true),
+            ("stale", "16777216", stale("16777216"), false),
         ];
-        for (text, want) in cases {
-            let parsed = text.parse::<HoldTime>().ok();
-            assert_eq!(parsed.map(HoldTime::get), want, "{text}");
-            assert_eq!(parsed.map(|val| val.to_string()), want.map(|_| text.into()));
+        for (name, text, parsed, ok) in cases {
+            assert_eq!(parsed.ok().as_deref(), ok.then_some(text), "{name} {text}");
         }
     }
 }

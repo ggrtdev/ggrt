@@ -36,7 +36,7 @@ use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, Updat
 use ggrt::bgp::{Error as ApiError, Table};
 use ggrt::conf::bgp::{
     AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
-    MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
+    MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi, StaleTime,
 };
 use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
@@ -1381,12 +1381,12 @@ async fn test_add_peer_saves_session_settings() {
 
     let saved = server.read_conf();
     let saved_peer = saved.find_peer("127.0.0.2".parse().unwrap()).unwrap();
-    assert_eq!(saved_peer.graceful_restart.restart_time, 90);
+    assert_eq!(saved_peer.graceful_restart.restart_time.get(), 90);
     assert_eq!(
         saved_peer.llgr,
         Some(LlgrConfig {
             enabled: true,
-            stale_time: Some(3600),
+            stale_time: StaleTime::new(3600),
             afi_safis: Some(vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]),
         })
     );

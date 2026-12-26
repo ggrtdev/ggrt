@@ -19,6 +19,7 @@ use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, Sessi
 use crate::bgp::rpki::vrp::Vrp;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::conf::bgp::StaleTime;
 use crate::telemetry::MetricRecord;
 use std::net::IpAddr;
 use std::time::Instant;
@@ -82,7 +83,7 @@ pub enum ServerOp {
     GracefulRestartTimerExpired {
         peer_ip: IpAddr,
         /// RFC 9494: LLGR-capable AFI/SAFIs and their stale times from peer capability
-        llgr_afi_safis: Vec<(AfiSafi, u32)>,
+        llgr_afi_safis: Vec<(AfiSafi, StaleTime)>,
     },
     /// RFC 9494: Long-Lived Graceful Restart stale timer expired for a peer's AFI/SAFI
     LlgrTimerExpired {

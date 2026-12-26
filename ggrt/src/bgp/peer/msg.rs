@@ -41,7 +41,7 @@ use super::{Peer, RouteChanges, SessionType};
 
 /// Convert LLGR config to capability entries for OPEN message building.
 fn llgr_to_entries(config: &LlgrConfig, restart_flags: RestartFlags) -> Vec<LlgrEntry> {
-    let stale_time = config.stale_time.unwrap_or(0);
+    let stale_time = config.stale_time.unwrap_or_default();
     let afi_safis = config.afi_safis.as_deref().unwrap_or(&[]);
     afi_safis
         .iter()
@@ -778,7 +778,7 @@ mod tests {
         AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, UpdateMessage,
     };
     use crate::bgp::wire::DEFAULT_FORMAT;
-    use crate::conf::bgp::{AfiSafiConfig, LlgrConfig};
+    use crate::conf::bgp::{AfiSafiConfig, LlgrConfig, StaleTime};
     use std::net::Ipv4Addr;
     use thin_vec::{thin_vec, ThinVec};
 
@@ -873,7 +873,7 @@ mod tests {
             ..PeerConfig::default()
         };
         let llgr = Some(LlgrConfig {
-            stale_time: Some(3600),
+            stale_time: StaleTime::new(3600),
             afi_safis: Some(families.to_vec()),
             enabled: true,
         });
@@ -1084,7 +1084,7 @@ mod tests {
 
         let llgr = Some(LlgrConfig {
             enabled: true,
-            stale_time: Some(3600),
+            stale_time: StaleTime::new(3600),
             afi_safis: Some(vec![ipv4_unicast]),
         });
 
@@ -1108,7 +1108,7 @@ mod tests {
         assert_eq!(llgr.entries.len(), 1);
         assert_eq!(llgr.entries[0].afi_safi, ipv4_unicast);
         assert!(!llgr.entries[0].forwarding_preserved);
-        assert_eq!(llgr.entries[0].stale_time, 3600);
+        assert_eq!(llgr.entries[0].stale_time.get(), 3600);
     }
 
     /// OPEN message roundtrip: encode -> decode -> extract_capabilities.
@@ -1196,7 +1196,7 @@ mod tests {
         let llgr_cap = Capability::new_llgr(&[LlgrEntry {
             afi_safi: ipv4_unicast,
             forwarding_preserved: false,
-            stale_time: 3600,
+            stale_time: StaleTime::new(3600).unwrap(),
         }]);
         let open_msg = OpenMessage {
             version: 4,

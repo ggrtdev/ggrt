@@ -19,7 +19,7 @@ pub use crate::conf::bgp_timer::*;
 
 use crate::conf::bgp_peer::{
     default_enhanced_rr_stale_ttl, default_selection_deferral_time, llgr_block, llgr_config,
-    peer_config_from_block, validate_llgr_stale_time,
+    peer_config_from_block,
 };
 use crate::conf::bgp_policy::{
     as_path_set_block_to_config, community_set_block_to_config, ext_community_set_block_to_config,
@@ -46,12 +46,6 @@ impl From<Safi> for u8 {
         safi as u8
     }
 }
-
-/// Largest Restart Time, 12 bits (RFC 4724).
-pub(super) const MAX_GR_RESTART_TIME: u16 = 4095;
-
-/// Largest Long-lived Stale Time, 24 bits (RFC 9494).
-pub(super) const MAX_LLGR_STALE_TIME: u32 = 0xFFFFFF;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct BmpConfig {
@@ -359,9 +353,6 @@ impl BgpConfig {
 
     /// Validate peers and the BMP, RPKI and Prometheus addresses.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(llgr) = &self.llgr {
-            validate_llgr_stale_time(llgr)?;
-        }
         if let Some(word) = self.words().find(|word| !is_printable_word(word)) {
             return Err(format!(
                 "{:?} can't contain '\"' or control characters",
@@ -1307,33 +1298,6 @@ service bgp {
                     ..base()
                 },
                 Some("prometheus idle-timeout must be at least 1"),
-            ),
-            (
-                "restart time over 12 bits",
-                BgpConfig {
-                    peers: vec![PeerConfig {
-                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
-                        graceful_restart: GracefulRestartConfig {
-                            enabled: true,
-                            restart_time: 4096,
-                        },
-                        ..Default::default()
-                    }],
-                    ..base()
-                },
-                Some("restart_time 4096 exceeds 12-bit maximum"),
-            ),
-            (
-                "stale time over 24 bits",
-                BgpConfig {
-                    llgr: Some(LlgrConfig {
-                        enabled: true,
-                        stale_time: Some(0x100_0000),
-                        afi_safis: None,
-                    }),
-                    ..base()
-                },
-                Some("stale_time 16777216 exceeds 24-bit maximum"),
             ),
         ];
         for (name, config, want_err) in cases {
