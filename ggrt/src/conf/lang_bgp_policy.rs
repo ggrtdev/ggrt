@@ -21,6 +21,7 @@ use crate::conf::lang::{
 };
 use crate::conf::lang_bgp::{check_once, expect_arg, open_block, quote_word, quoted};
 use std::fmt;
+use std::str::FromStr;
 
 /// `policy <name> { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,52 +39,63 @@ impl PolicyBlock {
 
 /// Rule inside a policy block. Two surfaces coexist: shorthand `match SET
 /// ACTION` / `default ACTION` for the common case, and full `statement
-/// { ... }` blocks for the rest of `StatementConfig`.
+/// { ... }` / `default { ... }` blocks for the rest of `StatementConfig`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PolicyRule {
     /// `match <prefix-set> <accept|reject>` shorthand.
     Match { set_name: String, action: String },
-    /// `default <accept|reject>` shorthand.
-    Default { action: String },
+    /// `default <accept|reject>` or `default { ... }`. It has no name and
+    /// no match clauses.
+    Default(StatementBlock),
     /// Full statement block.
     Statement(StatementBlock),
 }
 
 /// Full statement block with arbitrary match clauses, set clauses, and a
-/// final disposition. Mirrors `conf::bgp::StatementConfig`.
+/// final filter action. Mirrors `conf::bgp::StatementConfig`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatementBlock {
     pub name: Option<String>,
-    pub items: Vec<Item<StatementStmt>>,
+    pub items: Vec<Item<PolicyStatementStmt>>,
 }
 
 /// A statement of a policy `statement { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
-pub enum StatementStmt {
+pub enum PolicyStatementStmt {
     Match(MatchClause),
     Set(SetClause),
-    Disposition(Disposition),
+    FilterAction(FilterAction),
+}
+
+/// A block on one line with only `accept` or `reject`.
+impl From<FilterAction> for StatementBlock {
+    fn from(filter_action: FilterAction) -> Self {
+        Self {
+            name: None,
+            items: vec![Item::Stmt(PolicyStatementStmt::FilterAction(filter_action))],
+        }
+    }
 }
 
 impl StatementBlock {
     pub fn matches(&self) -> impl Iterator<Item = &MatchClause> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            StatementStmt::Match(value) => Some(value),
+            PolicyStatementStmt::Match(value) => Some(value),
             _ => None,
         })
     }
 
     pub fn sets(&self) -> impl Iterator<Item = &SetClause> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            StatementStmt::Set(value) => Some(value),
+            PolicyStatementStmt::Set(value) => Some(value),
             _ => None,
         })
     }
 
     /// The `accept` or `reject` of the statement.
-    pub fn disposition(&self) -> Option<Disposition> {
+    pub fn filter_action(&self) -> Option<FilterAction> {
         stmts(&self.items).find_map(|stmt| match stmt {
-            StatementStmt::Disposition(disposition) => Some(*disposition),
+            PolicyStatementStmt::FilterAction(filter_action) => Some(*filter_action),
             _ => None,
         })
     }
@@ -183,9 +195,9 @@ pub enum CommunityOpKind {
     Replace,
 }
 
-/// Final disposition of a statement: `accept` or `reject`.
+/// What a statement or policy decides for a route: `accept` or `reject`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Disposition {
+pub enum FilterAction {
     Accept,
     Reject,
 }
@@ -267,7 +279,12 @@ impl fmt::Display for PolicyRule {
             PolicyRule::Match { set_name, action } => {
                 write!(f, "match {} {}", quote_word(set_name), quote_word(action))
             }
-            PolicyRule::Default { action } => write!(f, "default {}", quote_word(action)),
+            PolicyRule::Default(blk) => match blk.items.as_slice() {
+                [Item::Stmt(PolicyStatementStmt::FilterAction(filter_action))] => {
+                    write!(f, "default {}", filter_action)
+                }
+                items => write_block(f, "default", items),
+            },
             PolicyRule::Statement(block) => write!(f, "{}", block),
         }
     }
@@ -292,13 +309,36 @@ impl fmt::Display for StatementBlock {
     }
 }
 
-impl fmt::Display for StatementStmt {
+impl FromStr for FilterAction {
+    type Err = String;
+
+    fn from_str(action: &str) -> Result<Self, Self::Err> {
+        match action {
+            "accept" => Ok(FilterAction::Accept),
+            "reject" => Ok(FilterAction::Reject),
+            other => Err(format!(
+                "policy rule action must be 'accept' or 'reject', got '{}'",
+                other
+            )),
+        }
+    }
+}
+
+impl fmt::Display for FilterAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StatementStmt::Match(clause) => write!(f, "{}", clause),
-            StatementStmt::Set(clause) => write!(f, "{}", clause),
-            StatementStmt::Disposition(Disposition::Accept) => write!(f, "accept"),
-            StatementStmt::Disposition(Disposition::Reject) => write!(f, "reject"),
+            FilterAction::Accept => write!(f, "accept"),
+            FilterAction::Reject => write!(f, "reject"),
+        }
+    }
+}
+
+impl fmt::Display for PolicyStatementStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PolicyStatementStmt::Match(clause) => write!(f, "{}", clause),
+            PolicyStatementStmt::Set(clause) => write!(f, "{}", clause),
+            PolicyStatementStmt::FilterAction(filter_action) => write!(f, "{}", filter_action),
         }
     }
 }
@@ -482,6 +522,7 @@ pub(super) fn parse_policy_block(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<PolicyBlock, ParseError> {
+    let mut seen = Vec::new();
     let items = parse_items(tokens, pos, "policy", |key, line, tokens, pos| {
         let rule = match key {
             "match" => {
@@ -489,9 +530,18 @@ pub(super) fn parse_policy_block(
                 let action = expect_arg(key, "an action", line, tokens, pos)?;
                 PolicyRule::Match { set_name, action }
             }
-            "default" => PolicyRule::Default {
-                action: expect_arg(key, "an action", line, tokens, pos)?,
-            },
+            "default" => {
+                check_once(&mut seen, key, line)?;
+                if matches!(peek_kind(tokens, *pos), Some(TokenKind::OpenBrace)) {
+                    open_block(tokens, pos)?;
+                    let blk = parse_statement_block(key, None, tokens, pos)?;
+                    return Ok(PolicyRule::Default(blk));
+                }
+                let action = expect_arg(key, "an action", line, tokens, pos)?;
+                let filter_action: FilterAction =
+                    action.parse().map_err(|err: String| parse_err(line, err))?;
+                PolicyRule::Default(StatementBlock::from(filter_action))
+            }
             "statement" => {
                 // `statement [NAME] { ... }`: the optional name precedes the open brace.
                 let stmt_name = match peek_kind(tokens, *pos) {
@@ -500,7 +550,7 @@ pub(super) fn parse_policy_block(
                 };
                 open_block(tokens, pos)?;
                 return Ok(PolicyRule::Statement(parse_statement_block(
-                    stmt_name, tokens, pos,
+                    key, stmt_name, tokens, pos,
                 )?));
             }
             other => {
@@ -513,14 +563,16 @@ pub(super) fn parse_policy_block(
     Ok(PolicyBlock { name, items })
 }
 
+/// Parse the body of a `statement` or `default` block, named by `keyword`.
 fn parse_statement_block(
+    keyword: &str,
     name: Option<String>,
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<StatementBlock, ParseError> {
-    let mut has_disposition = false;
+    let mut has_filter_action = false;
     let mut seen = Vec::new();
-    let items = parse_items(tokens, pos, "statement", |key, line, tokens, pos| {
+    let items = parse_items(tokens, pos, keyword, |key, line, tokens, pos| {
         // Community set lines apply in order. Other clauses appear once.
         match (key, peek_kind(tokens, *pos)) {
             ("set", Some(TokenKind::Word(kind)))
@@ -534,24 +586,27 @@ fn parse_statement_block(
             _ => {}
         }
         let stmt = match key {
-            "match" => StatementStmt::Match(parse_match_clause(line, tokens, pos)?),
-            "set" => StatementStmt::Set(parse_set_clause(line, tokens, pos)?),
+            "match" if keyword == "default" => {
+                return Err(parse_err(line, "'default' can't have 'match'"));
+            }
+            "match" => PolicyStatementStmt::Match(parse_match_clause(line, tokens, pos)?),
+            "set" => PolicyStatementStmt::Set(parse_set_clause(line, tokens, pos)?),
             "accept" | "reject" => {
-                if has_disposition {
-                    return Err(parse_err(line, "duplicate disposition"));
+                if has_filter_action {
+                    return Err(parse_err(line, "duplicate 'accept' or 'reject'"));
                 }
-                has_disposition = true;
+                has_filter_action = true;
                 finish_statement(tokens, pos)?;
-                StatementStmt::Disposition(if key == "accept" {
-                    Disposition::Accept
+                PolicyStatementStmt::FilterAction(if key == "accept" {
+                    FilterAction::Accept
                 } else {
-                    Disposition::Reject
+                    FilterAction::Reject
                 })
             }
             other => {
                 return Err(parse_err(
                     line,
-                    format!("unknown statement directive '{}'", other),
+                    format!("unknown {} directive '{}'", keyword, other),
                 ));
             }
         };
@@ -909,7 +964,7 @@ service bgp {
         ));
         assert!(matches!(
             policy.rules().nth(1).unwrap(),
-            PolicyRule::Default { action } if action == "reject"
+            PolicyRule::Default(blk) if blk.filter_action() == Some(FilterAction::Reject)
         ));
 
         let prefix_list = body.prefix_lists().next().unwrap();
@@ -965,6 +1020,60 @@ service bgp {
     }
 
     #[test]
+    fn test_parse_default_errors() {
+        // (policy rules, error, line)
+        let cases = [
+            ("default accept\n default reject", "duplicate 'default'", 4),
+            (
+                "default accept\n default {\n reject\n }",
+                "duplicate 'default'",
+                4,
+            ),
+            (
+                "default {\n match prefix 10.0.0.0/8\n accept\n }",
+                "'default' can't have 'match'",
+                4,
+            ),
+            (
+                "default {\n accept\n reject\n }",
+                "duplicate 'accept' or 'reject'",
+                5,
+            ),
+            (
+                "default permit",
+                "policy rule action must be 'accept' or 'reject', got 'permit'",
+                3,
+            ),
+            (
+                "default {\n permit\n }",
+                "unknown default directive 'permit'",
+                4,
+            ),
+        ];
+        for (rules, want, line) in cases {
+            let input = format!("service bgp {{\n policy filter {{\n {rules}\n }}\n}}");
+            let err = parse(&input).unwrap_err();
+            assert_eq!(err.message, want, "{rules}");
+            assert_eq!(err.line, line, "{rules}");
+        }
+    }
+
+    #[test]
+    fn test_default_keeps_form() {
+        let cases = [
+            "default reject",
+            "default {\n    reject\n  }",
+            "default {\n    # everyone else\n    set local-pref 50\n    accept\n  }",
+        ];
+        for rule in cases {
+            let policy = format!("policy filter {{\n  {rule}\n}}");
+            let root = parse(&format!("service bgp {{\n{policy}\n}}")).unwrap();
+            let body = root.bgp().unwrap();
+            assert_eq!(body.policies().next().unwrap().to_string(), policy);
+        }
+    }
+
+    #[test]
     fn test_policy_rule_key_round_trip() {
         let input = "service bgp {\n  asn 1\n  router-id 0.0.0.0\n  policy mine-only {\n    match my-prefixes accept\n    default reject\n  }\n}";
         let root = parse(input).unwrap();
@@ -976,7 +1085,7 @@ service bgp {
         ));
         assert!(matches!(
             body.policies().next().unwrap().rules().nth(1).unwrap(),
-            PolicyRule::Default { .. }
+            PolicyRule::Default(_)
         ));
     }
 }

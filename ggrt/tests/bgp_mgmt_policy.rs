@@ -412,6 +412,7 @@ async fn test_add_policy() {
         policies,
         vec![
             PolicyInfo {
+                default_action: None,
                 name: "customer-import".to_string(),
                 statements: vec![expected_statement_with_prefix_set(
                     "customer-prefixes",
@@ -421,10 +422,12 @@ async fn test_add_policy() {
                 )],
             },
             PolicyInfo {
+                default_action: None,
                 name: "default-deny-all".to_string(),
                 statements: vec![expected_simple_statement_info(None, false, None)],
             },
             PolicyInfo {
+                default_action: None,
                 name: "default-permit-all".to_string(),
                 statements: vec![expected_simple_statement_info(None, true, None)],
             },
@@ -511,14 +514,17 @@ async fn test_list_policies() {
         policies,
         vec![
             PolicyInfo {
+                default_action: None,
                 name: "default-deny-all".to_string(),
                 statements: vec![expected_simple_statement_info(None, false, None)],
             },
             PolicyInfo {
+                default_action: None,
                 name: "default-permit-all".to_string(),
                 statements: vec![expected_simple_statement_info(None, true, None)],
             },
             PolicyInfo {
+                default_action: None,
                 name: "policy1".to_string(),
                 statements: vec![expected_statement_with_prefix_set(
                     "test-prefixes",
@@ -528,6 +534,7 @@ async fn test_list_policies() {
                 )],
             },
             PolicyInfo {
+                default_action: None,
                 name: "policy2".to_string(),
                 statements: vec![expected_simple_statement_info(
                     Some("192.168.0.0/16"),
@@ -570,14 +577,17 @@ async fn test_remove_policy() {
 
     let expected_after_removal = vec![
         PolicyInfo {
+            default_action: None,
             name: "default-deny-all".to_string(),
             statements: vec![expected_simple_statement_info(None, false, None)],
         },
         PolicyInfo {
+            default_action: None,
             name: "default-permit-all".to_string(),
             statements: vec![expected_simple_statement_info(None, true, None)],
         },
         PolicyInfo {
+            default_action: None,
             name: "policy2".to_string(),
             statements: vec![expected_simple_statement_info(
                 Some("192.168.0.0/16"),

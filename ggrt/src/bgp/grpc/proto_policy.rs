@@ -248,6 +248,37 @@ pub(super) fn defined_set_config_to_proto(config: DefinedSetConfig) -> DefinedSe
     }
 }
 
+fn actions_config_to_proto(actions: ActionsConfig) -> ProtoActionsConfig {
+    let mut add_comms = Vec::new();
+    let mut remove_comms = Vec::new();
+    for comm in actions.community {
+        match comm.operation.as_str() {
+            "add" => add_comms.extend(comm.communities),
+            _ => remove_comms.extend(comm.communities),
+        }
+    }
+
+    ProtoActionsConfig {
+        accept: actions.accept,
+        reject: actions.reject,
+        local_pref: actions.local_pref,
+        med: actions.med.and_then(|m| match m {
+            MedActionConfig::Set(v) => Some(v),
+            MedActionConfig::Remove { .. } => None,
+        }),
+        add_communities: add_comms,
+        remove_communities: remove_comms,
+        set_rpki_state: actions.set_rpki_state.map(|r| {
+            match r {
+                RpkiValidationConfig::Valid => ProtoRpkiValidation::RpkiValid,
+                RpkiValidationConfig::Invalid => ProtoRpkiValidation::RpkiInvalid,
+                RpkiValidationConfig::NotFound => ProtoRpkiValidation::RpkiNotFound,
+            }
+            .into()
+        }),
+    }
+}
+
 pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
     let statements = info
         .statements
@@ -324,38 +355,9 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
                 ls_node_router_id: s.conditions.ls_node_router_id,
             });
 
-            let mut add_comms = Vec::new();
-            let mut remove_comms = Vec::new();
-            for comm in s.actions.community {
-                match comm.operation.as_str() {
-                    "add" => add_comms.extend(comm.communities),
-                    _ => remove_comms.extend(comm.communities),
-                }
-            }
-
-            let actions = Some(ProtoActionsConfig {
-                accept: s.actions.accept,
-                reject: s.actions.reject,
-                local_pref: s.actions.local_pref,
-                med: s.actions.med.and_then(|m| match m {
-                    MedActionConfig::Set(v) => Some(v),
-                    MedActionConfig::Remove { .. } => None,
-                }),
-                add_communities: add_comms,
-                remove_communities: remove_comms,
-                set_rpki_state: s.actions.set_rpki_state.map(|r| {
-                    match r {
-                        RpkiValidationConfig::Valid => ProtoRpkiValidation::RpkiValid,
-                        RpkiValidationConfig::Invalid => ProtoRpkiValidation::RpkiInvalid,
-                        RpkiValidationConfig::NotFound => ProtoRpkiValidation::RpkiNotFound,
-                    }
-                    .into()
-                }),
-            });
-
             StatementInfo {
                 conditions,
-                actions,
+                actions: Some(actions_config_to_proto(s.actions)),
             }
         })
         .collect();
@@ -363,5 +365,6 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
     PolicyInfo {
         name: info.name,
         statements,
+        default_action: info.default_action.map(actions_config_to_proto),
     }
 }

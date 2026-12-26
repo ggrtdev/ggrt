@@ -106,7 +106,7 @@ policy import-from-customer {
 }
 ```
 
-A policy is evaluated top to bottom; the first matching statement with `accept` or `reject` decides the route. A statement matches when all its match clauses hold. If no statement decides, the policy's `default` action applies.
+A policy is evaluated top to bottom; the first matching statement with `accept` or `reject` decides the route. A statement matches when all its match clauses hold. If no statement decides, the policy's `default` applies, wherever it is in the policy. A policy can have only one `default`.
 
 Each kind of `match` clause can appear once per statement. To require several communities, use a `community-set` with `all`. `set community`, `set ext-community` and `set large-community` can repeat and apply in order, e.g. remove one extended community and then add another. Other `set` clauses appear once.
 
@@ -158,9 +158,20 @@ The `any` / `all` / `invert` modifier on set matches:
 | `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
 | `set tunnel-encap remove-type <type>` | Remove tunnels of this type (names as for `match tunnel-type`). |
 
-### Disposition
+### Accept and Reject
 
-A statement usually ends with `accept` or `reject`. Without either, its `set` clauses apply and the route goes on to the next statement. The policy's `default <accept|reject>` line decides routes that no statement accepted or rejected.
+A statement usually ends with `accept` or `reject`. Without either, its `set` clauses apply and the route goes on to the next statement.
+
+The policy's `default` applies to routes that no statement accepted or rejected. It is `default <accept|reject>`, or a block to also change those routes:
+
+```
+default {
+  set local-pref 50
+  accept
+}
+```
+
+The block takes the same lines as a `statement`, except `match`. Without `accept` or `reject`, its `set` clauses apply and the route is handled as [without a policy](#without-a-policy).
 
 ## Attaching Policies
 

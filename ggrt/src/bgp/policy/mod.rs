@@ -21,7 +21,7 @@ pub use stmt::{CommunityOp, RouteType, Statement};
 
 use crate::bgp::table::{Path, RouteKey};
 use crate::bgp::wire::mp::AfiSafi;
-use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig};
+use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig, StatementConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -50,6 +50,8 @@ pub enum PolicyResult {
 pub struct Policy {
     pub name: String,
     statements: Vec<Statement>,
+    /// Applies to the routes that no statement accepted or rejected.
+    default_statement: Option<Statement>,
 }
 
 impl Policy {
@@ -57,12 +59,18 @@ impl Policy {
         Self {
             name,
             statements: Vec::new(),
+            default_statement: None,
         }
     }
 
     /// Get the statements (for API responses)
     pub fn statements(&self) -> &[Statement] {
         &self.statements
+    }
+
+    /// Get the default (for API responses)
+    pub fn default_statement(&self) -> Option<&Statement> {
+        self.default_statement.as_ref()
     }
 
     /// Permit all routes. Fallback for iBGP import and export when no user policy is configured.
@@ -88,14 +96,21 @@ impl Policy {
         if Self::is_reserved_name(&def.name) {
             return Err(format!("policy name '{}' is reserved", def.name));
         }
-        let mut policy = Policy::new(def.name.clone());
-
-        for stmt_def in &def.statements {
-            let stmt = stmt::build_statement(stmt_def, defined_sets)?;
-            policy = policy.with(stmt);
-        }
-
-        Ok(policy)
+        let statements = def
+            .statements
+            .iter()
+            .map(|stmt_def| stmt::build_statement(stmt_def, defined_sets))
+            .collect::<Result<_, _>>()?;
+        let default_statement = def
+            .default_action
+            .clone()
+            .map(|actions| stmt::build_statement(&StatementConfig::from(actions), defined_sets))
+            .transpose()?;
+        Ok(Self {
+            name: def.name.clone(),
+            statements,
+            default_statement,
+        })
     }
 
     /// Add a statement to the policy
@@ -107,7 +122,7 @@ impl Policy {
     /// Evaluate the policy against a route
     /// Returns PolicyResult indicating whether to Accept, Reject, or Continue
     pub fn evaluate(&self, route_key: &RouteKey, path: &mut Path) -> PolicyResult {
-        for statement in &self.statements {
+        for statement in self.statements.iter().chain(&self.default_statement) {
             match statement.apply(route_key, path) {
                 PolicyResult::Continue => continue,
                 result => return result,

@@ -215,6 +215,7 @@ impl BgpServer {
         let policy_def = PolicyDefinitionConfig {
             name: name.clone(),
             statements,
+            default_action: None,
         };
         let block = match policy_definition_to_block(&policy_def) {
             Ok(block) => block,
@@ -284,6 +285,9 @@ impl BgpServer {
             results.push(PolicyInfoResponse {
                 name: policy_name.clone(),
                 statements,
+                default_action: policy
+                    .default_statement()
+                    .map(|stmt| stmt.to_config().actions),
             });
         }
 

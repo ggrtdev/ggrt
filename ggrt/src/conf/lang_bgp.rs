@@ -23,6 +23,8 @@
 //! family_dir   = ("export" | "import") "policy" NAME
 //! policy       = "policy" NAME '{' policy_rule* '}'
 //! policy_rule  = "match" NAME ACTION | "default" ACTION
+//!              | "default" '{' (set_clause | ACTION)* '}'
+//!              | "statement" NAME? '{' (match_clause | set_clause | ACTION)* '}'
 //! prefix_list  = "prefix-list" NAME '{' PREFIX* '}'
 //! bmp_server   = "bmp-server" ADDR '{' bmp_directive* '}'
 //! bmp_directive = "statistics-timeout" N
@@ -1839,7 +1841,8 @@ service bgp {
             ("service bgp { sys-descr \"\" }", true),
             ("service bgp { peer p { addr \"\" } }", true),
             ("service bgp { policy \"\" { match \"\" \"\" } }", true),
-            ("service bgp { policy p { default \"a{b}\" } }", true),
+            ("service bgp { policy p { default \"a{b}\" } }", false),
+            ("service bgp { policy p { default { reject } } }", true),
             ("service bgp { prefix-list m {\n\"\"\n} }", true),
             ("service bgp { neighbor-set \"a b\" {\n\"\"\n} }", true),
             ("service bgp { community-set \"x y\" {\n\"1 2\"\n} }", true),
