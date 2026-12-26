@@ -22,8 +22,9 @@ use crate::bgp::peer::BgpState;
 use crate::bgp::server::{AdminState, GetPeersResponse};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerConfig,
+    AddPathSend, AfiSafiConfig, Asn, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerConfig,
 };
+use crate::conf::bgp::{RestartTime, StaleTime};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Convert internal BgpState to proto BgpState
@@ -69,7 +70,9 @@ pub(super) fn proto_to_peer_config(
             enabled: gr.enabled.unwrap_or(defaults.graceful_restart.enabled),
             restart_time: match gr.restart_time_secs {
                 Some(secs) => u16::try_from(secs)
-                    .map_err(|_| format!("graceful restart time {} is too large", secs))?,
+                    .ok()
+                    .and_then(RestartTime::new)
+                    .ok_or_else(|| format!("graceful restart time {} is too large", secs))?,
                 None => defaults.graceful_restart.restart_time,
             },
         }
@@ -105,7 +108,7 @@ pub(super) fn proto_to_peer_config(
             None => defaults.add_path_send,
         },
         add_path_receive: cfg.add_path_receive.unwrap_or(defaults.add_path_receive),
-        asn: cfg.asn,
+        asn: cfg.asn.map(Asn::try_from).transpose()?,
         md5_key_file: cfg.md5_key_file.or(defaults.md5_key_file),
         next_hop_self: cfg.next_hop_self.unwrap_or(defaults.next_hop_self),
         graceful_shutdown: cfg.graceful_shutdown.unwrap_or(defaults.graceful_shutdown),
@@ -153,7 +156,12 @@ fn proto_to_llgr_config(proto: Option<proto::LlgrConfig>) -> Result<Option<LlgrC
 
     Ok(Some(LlgrConfig {
         enabled: llgr.enabled.unwrap_or(true),
-        stale_time: llgr.stale_time_secs,
+        stale_time: llgr
+            .stale_time_secs
+            .map(|secs| {
+                StaleTime::new(secs).ok_or_else(|| format!("LLGR stale time {} is too large", secs))
+            })
+            .transpose()?,
         afi_safis,
     }))
 }
@@ -207,12 +215,12 @@ pub(super) fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
 
     let graceful_restart = Some(proto::GracefulRestartConfig {
         enabled: Some(config.graceful_restart.enabled),
-        restart_time_secs: Some(config.graceful_restart.restart_time as u32),
+        restart_time_secs: Some(config.graceful_restart.restart_time.get().into()),
     });
 
     let llgr = config.llgr.as_ref().map(|llgr| proto::LlgrConfig {
         enabled: Some(llgr.enabled),
-        stale_time_secs: llgr.stale_time,
+        stale_time_secs: llgr.stale_time.map(StaleTime::get),
         afi_safis: llgr
             .afi_safis
             .as_ref()
@@ -247,7 +255,7 @@ pub(super) fn peer_config_to_proto(config: &PeerConfig) -> ProtoSessionConfig {
         rs_client: Some(config.rs_client),
         add_path_send,
         add_path_receive: Some(config.add_path_receive),
-        asn: config.asn,
+        asn: config.asn.map(Asn::get),
         enforce_first_as: Some(config.enforce_first_as),
         md5_key_file: config.md5_key_file.clone(),
         next_hop_self: Some(config.next_hop_self),
@@ -299,7 +307,7 @@ pub(super) fn peer_to_proto(peer: GetPeersResponse) -> ProtoPeer {
     ProtoPeer {
         name: peer.name,
         addr: peer.addr,
-        asn: peer.asn.unwrap_or(0), // 0 for peers still in handshake
+        asn: peer.asn.map_or(0, Asn::get), // 0 for peers still in handshake
         state: to_proto_state(peer.state),
         admin_state: to_proto_admin_state(peer.admin_state),
         import_policies: peer.import_policies,
@@ -347,6 +355,40 @@ mod tests {
     }
 
     #[test]
+    fn test_proto_to_peer_config_ranges() {
+        let restart_time = |secs| SessionConfig {
+            graceful_restart: Some(proto::GracefulRestartConfig {
+                restart_time_secs: Some(secs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stale_time = |secs| SessionConfig {
+            llgr: Some(proto::LlgrConfig {
+                stale_time_secs: Some(secs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let asn = |asn| SessionConfig {
+            asn: Some(asn),
+            ..Default::default()
+        };
+        let cases = [
+            ("AS 0", asn(0), false),
+            ("AS 1", asn(1), true),
+            ("restart time 4095", restart_time(4095), true),
+            ("restart time 4096", restart_time(4096), false),
+            ("restart time 65536", restart_time(65536), false),
+            ("stale time 0xFFFFFF", stale_time(0xFF_FFFF), true),
+            ("stale time 0x1000000", stale_time(0x100_0000), false),
+        ];
+        for (name, config, ok) in cases {
+            assert_eq!(proto_to_peer_config(Some(config)).is_ok(), ok, "{name}");
+        }
+    }
+
+    #[test]
     fn test_proto_to_peer_config_local_addr() {
         // (input, expected local address, or None for an error)
         let cases = [
@@ -377,7 +419,7 @@ mod tests {
         .unwrap();
         let llgr = config.llgr.unwrap();
         assert!(llgr.enabled);
-        assert_eq!(llgr.stale_time, Some(3600));
+        assert_eq!(llgr.stale_time, StaleTime::new(3600));
         let afi_safis = llgr.afi_safis.unwrap();
         assert_eq!(afi_safis.len(), 1);
         assert_eq!(afi_safis[0], AfiSafi::new(Afi::Ipv4, Safi::Unicast));

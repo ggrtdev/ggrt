@@ -112,16 +112,17 @@ impl<'a> LocRib<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::peer::PendingRoute;
     use crate::bgp::table::path_id::PathIdAllocator;
-    use crate::bgp::table::ImportDecision;
-    use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RoutePath, RouteSource};
+    use crate::bgp::table::{
+        ImportDecision, PathAttrs, PendingRoute, Rib, RouteDelta, RoutePath, RouteSource,
+    };
     use crate::bgp::test_helpers::*;
     use crate::bgp::wire::ls_nlri::LsNlri;
     use crate::bgp::wire::mp::Afi;
     use crate::bgp::wire::mp::Safi;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
+    use crate::conf::bgp::Asn;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -284,7 +285,7 @@ mod tests {
             p.update_attrs(|attrs| {
                 attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![300, 400],
+                    asn_list: vec![Asn::new(300).unwrap(), Asn::new(400).unwrap()],
                 }]
             });
         });
@@ -824,7 +825,11 @@ mod tests {
             p.update_attrs(|attrs| {
                 attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![100, 200, 300],
+                    asn_list: vec![
+                        Asn::new(100).unwrap(),
+                        Asn::new(200).unwrap(),
+                        Asn::new(300).unwrap()
+                    ],
                 }]
             });
         });
@@ -1237,7 +1242,7 @@ mod tests {
         );
     }
 
-    fn med_path(peer: u8, bgp_id: u8, asn: u32, med: u32) -> Arc<Path> {
+    fn med_path(peer: u8, bgp_id: u8, asn: Asn, med: u32) -> Arc<Path> {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, peer));
         create_test_path_with(peer_ip, Ipv4Addr::new(9, 9, 9, bgp_id), |path| {
             path.update_attrs(|attrs| {
@@ -1253,9 +1258,9 @@ mod tests {
     #[test]
     fn test_med_best_path_order_independent() {
         // A and B share neighbor AS 100, so B loses on MED. C beats A on BGP ID.
-        let path_a = med_path(1, 3, 100, 10);
-        let path_b = med_path(2, 1, 100, 20);
-        let path_c = med_path(3, 2, 200, 0);
+        let path_a = med_path(1, 3, Asn::new(100).unwrap(), 10);
+        let path_b = med_path(2, 1, Asn::new(100).unwrap(), 20);
+        let path_c = med_path(3, 2, Asn::new(200).unwrap(), 0);
         let orders = [
             [&path_a, &path_b, &path_c],
             [&path_a, &path_c, &path_b],
@@ -1282,9 +1287,9 @@ mod tests {
     #[test]
     fn test_med_best_path_after_removal() {
         // Ranked C, A, B. Without A, B no longer loses on MED and beats C on BGP ID.
-        let path_a = med_path(1, 3, 100, 10);
-        let path_b = med_path(2, 1, 100, 20);
-        let path_c = med_path(3, 2, 200, 0);
+        let path_a = med_path(1, 3, Asn::new(100).unwrap(), 10);
+        let path_b = med_path(2, 1, Asn::new(100).unwrap(), 20);
+        let path_c = med_path(3, 2, Asn::new(200).unwrap(), 0);
         let key = RouteKey::Prefix(create_test_prefix());
         let mut loc_rib = Rib::with(FakeAllocator::new(), LocRibConfig::default());
         for path in [&path_a, &path_b, &path_c] {
@@ -1305,7 +1310,12 @@ mod tests {
         let key = RouteKey::Prefix(create_test_prefix());
         let make = |peer: u8, med_step: u32| {
             let med = u32::from(peer) * med_step % 50;
-            med_path(peer, 25 - peer, 300 + u32::from(peer % 3), med)
+            med_path(
+                peer,
+                25 - peer,
+                Asn::new(300 + u32::from(peer % 3)).unwrap(),
+                med,
+            )
         };
         let peer_ips = |loc_rib: &Rib<FakeAllocator>| {
             loc_rib

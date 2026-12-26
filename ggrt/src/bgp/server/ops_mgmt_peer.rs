@@ -360,13 +360,14 @@ impl BgpServer {
 mod tests {
     use super::*;
     use crate::bgp::server::test_helpers::{make_server, peer_ip};
+    use crate::conf::bgp::Asn;
 
     #[tokio::test]
     async fn test_add_remove_peer() {
         let (mut server, _dir) = make_server();
         let config = PeerConfig {
             addr: Some("10.0.0.1".parse().unwrap()),
-            asn: Some(65001),
+            asn: Asn::new(65001),
             passive_mode: true,
             ..Default::default()
         };

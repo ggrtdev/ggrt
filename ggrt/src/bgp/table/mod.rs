@@ -40,7 +40,10 @@ pub use path::{rank_paths, AcceptedPath, Path, PathAttrs, DEFAULT_LOCAL_PREF};
 pub use rib::{Destination, ImportDecision, Rib, RouteDelta};
 pub use rib_out::AdjRibOut;
 pub(crate) use stale::filter_and_mark_llgr_stale;
-pub use types::{split_withdrawals, Route, RouteKey, RoutePath, RouteSource, Withdrawal};
+pub use types::{
+    split_withdrawals, PendingRoute, Route, RouteKey, RoutePath, RouteSource, SessionType,
+    Withdrawal,
+};
 
 /// Destinations by route key, one map per family. IPv4 and IPv6 keep a
 /// prefix trie for subtree lookups.

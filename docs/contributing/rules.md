@@ -49,8 +49,10 @@ For gRPC calls and the internal requests behind them:
 
 ## Code
 
-- Never use `expect` or `unwrap` in production code. The daemon must not
-  crash. (Tests are fine.)
+- Never use `expect` or `unwrap` in production code, even when the value is
+  always there today. The daemon must not crash. Return an error with `?`,
+  handle the missing case with `let ... else`, or use a default with
+  `unwrap_or`. (Tests are fine.)
 - Put imports at the top of the file, not inline, and don't use fully
   qualified paths instead of imports. Imports used only by tests go at the
   top of the test module.

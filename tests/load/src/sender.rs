@@ -15,6 +15,7 @@
 use crate::route_generator::PeerRoute;
 use crate::{bgp_handshake, create_update_message};
 use ggrt::bgp::wire::msg_update::Origin;
+use ggrt::conf::bgp::HoldTime;
 use ggrt::net::IpNetwork;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -61,7 +62,14 @@ pub async fn establish_connection(
     };
 
     // Use very long hold time (3600s = 1 hour) so we don't need to send KEEPALIVEs during test
-    bgp_handshake(&mut stream, local_asn, local_router_id, peer_asn, 3600).await?;
+    bgp_handshake(
+        &mut stream,
+        local_asn,
+        local_router_id,
+        peer_asn,
+        HoldTime::new(3600).unwrap(),
+    )
+    .await?;
 
     Ok(SenderConnection {
         stream,

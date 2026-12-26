@@ -66,7 +66,7 @@ impl Peer {
             (BgpState::Established, FsmEvent::BgpKeepaliveReceived) => {
                 self.fsm.timers.reset_hold_timer();
                 self.established_at = Some(Instant::now());
-                self.session_num = self.session_num.wrapping_add(1);
+                self.session_num = self.session_num.next();
                 self.eor_received.clear();
                 self.eor_sent.clear();
                 self.cancel_gr_restart_timer();
@@ -121,12 +121,13 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
-    use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::GracefulRestartState;
     use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
+    use crate::conf::bgp::{Asn, HoldTime};
     use std::collections::{HashMap, HashSet};
     use std::future::pending;
     use tokio::sync::mpsc;
@@ -261,7 +262,9 @@ mod tests {
 
         for (hold_time, should_restart) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::OpenConfirm).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -521,11 +524,11 @@ mod tests {
             FsmEvent::DelayOpenTimerExpires,
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                peer_asn: 65001,
-                peer_hold_time: 180,
+                peer_asn: Asn::new(65001).unwrap(),
+                peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
-                local_asn: 65000,
-                local_hold_time: 180,
+                local_asn: Asn::new(65000).unwrap(),
+                local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),
             FsmEvent::BgpUpdateReceived,
@@ -578,7 +581,7 @@ mod tests {
         });
         let (server_tx, mut server_rx) = mpsc::unbounded_channel();
         peer.server_tx = server_tx;
-        peer.session_num = 1;
+        peer.session_num = SessionNum(1);
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)
             .await
@@ -586,7 +589,7 @@ mod tests {
 
         assert_eq!(peer.state(), BgpState::Established);
         assert!(peer.established_at.is_some());
-        assert_eq!(peer.session_num, 2);
+        assert_eq!(peer.session_num, SessionNum(2));
         let mut reported = None;
         while let Ok(op) = server_rx.try_recv() {
             if let ServerOp::PeerStateChanged {
@@ -596,7 +599,7 @@ mod tests {
                 reported = Some((state, session_num));
             }
         }
-        assert_eq!(reported, Some((BgpState::Established, 2)));
+        assert_eq!(reported, Some((BgpState::Established, SessionNum(2))));
         // RFC 4724 Section 4.2
         assert!(peer.gr_state.unwrap().restart_timer.is_none());
         yield_now().await;

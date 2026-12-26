@@ -14,7 +14,13 @@
 
 pub mod bmp;
 pub mod common;
+pub mod fake_peer;
+pub mod raw_msg;
 pub mod rtr;
 pub mod sh;
+pub mod topo;
 
 pub use common::*;
+pub use fake_peer::*;
+pub use raw_msg::*;
+pub use topo::*;

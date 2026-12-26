@@ -139,7 +139,7 @@ async fn serve(
         Some(mut server) => {
             info!(
                 bgp_addr = %server.config.listen_addr,
-                asn = server.config.asn,
+                asn = %server.config.asn,
                 router_id = %server.config.router_id,
                 "BGP starting"
             );

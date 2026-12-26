@@ -23,7 +23,7 @@ use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg::{MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::UpdateMessage;
-use crate::conf::bgp::{BgpConfig, BmpConfig};
+use crate::conf::bgp::{Asn, BgpConfig, BmpConfig};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone)]
 pub struct BmpPeerStats {
     pub peer_ip: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub adj_rib_in_count: u64,
 }
@@ -41,7 +41,7 @@ pub struct BmpPeerStats {
 pub enum BmpOp {
     PeerUp {
         peer_ip: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         local_addr: IpAddr,
         local_port: u16,
@@ -52,14 +52,14 @@ pub enum BmpOp {
     },
     PeerDown {
         peer_ip: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         reason: PeerDownReason,
         use_4byte_asn: bool,
     },
     RouteMonitoring {
         peer_ip: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         update: UpdateMessage,
     },
@@ -90,7 +90,7 @@ impl BmpTaskInfo {
 /// PeerDown so the two agree even after the connection has been reset.
 #[derive(Clone, Copy)]
 pub struct BmpPeerIdentity {
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub use_4byte_asn: bool,
 }
@@ -244,7 +244,7 @@ mod tests {
             ),
             (
                 "4-byte session",
-                Some(peer(BgpState::Established, Some(65001))),
+                Some(peer(BgpState::Established, Asn::new(65001))),
                 true,
             ),
         ];

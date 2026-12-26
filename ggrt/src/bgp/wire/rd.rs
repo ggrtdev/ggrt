@@ -15,9 +15,12 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+/// Length of a Route Distinguisher in bytes.
+pub const RD_LEN: usize = 8;
+
 /// Route Distinguisher (RFC 4364 Section 4.2), as on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct RouteDistinguisher(pub [u8; 8]);
+pub struct RouteDistinguisher(pub [u8; RD_LEN]);
 
 impl fmt::Display for RouteDistinguisher {
     /// Types 0-2 as `admin:assigned`, others as hex.

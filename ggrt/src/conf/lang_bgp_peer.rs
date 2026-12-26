@@ -15,6 +15,7 @@
 //! The `peer` block and its keywords.
 
 use crate::conf::bgp::{Afi, Safi};
+use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, peek_kind, push_block, remove_stmts,
     set_stmt, stmts, stmts_mut, take_word, write_block, Item, ParseError, Token, TokenKind,
@@ -186,8 +187,7 @@ pub struct GracefulRestartBlock {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GracefulRestartStmt {
     Enabled(bool),
-    /// Seconds.
-    RestartTime(u16),
+    RestartTime(RestartTime),
 }
 
 impl GracefulRestartBlock {
@@ -198,7 +198,7 @@ impl GracefulRestartBlock {
         })
     }
 
-    pub fn restart_time(&self) -> Option<u16> {
+    pub fn restart_time(&self) -> Option<RestartTime> {
         stmts(&self.items).find_map(|stmt| match stmt {
             GracefulRestartStmt::RestartTime(value) => Some(*value),
             _ => None,
@@ -216,8 +216,7 @@ pub struct LlgrBlock {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlgrStmt {
     Enabled(bool),
-    /// Seconds.
-    StaleTime(u32),
+    StaleTime(StaleTime),
     Family(Afi, Safi),
 }
 
@@ -229,7 +228,7 @@ impl LlgrBlock {
         })
     }
 
-    pub fn stale_time(&self) -> Option<u32> {
+    pub fn stale_time(&self) -> Option<StaleTime> {
         stmts(&self.items).find_map(|stmt| match stmt {
             LlgrStmt::StaleTime(value) => Some(*value),
             _ => None,
@@ -788,6 +787,7 @@ impl FamilyDirectiveKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::bgp::Asn;
     use crate::conf::lang::parse;
     use crate::conf::lang_bgp::tests::sample_for;
 
@@ -825,7 +825,7 @@ service bgp {
             .any(|setting| setting == &Setting::Address("fe80::ade0%peer1-us3".into())));
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(4242423914)));
+            .any(|setting| setting == &Setting::RemoteAs(Asn::new(4242423914).unwrap())));
         assert!(peer1
             .settings()
             .any(|setting| setting == &Setting::NextHopSelf(true)));

@@ -16,9 +16,10 @@
 
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{Aggregator, AsPath, AsPathSegment, AsPathSegmentType};
-use super::reader::{exact, ByteReader, WrongLength};
+use super::reader::{exact, ByteReader};
 use super::utils::ParserError;
 use crate::bgp::log::warn;
+use crate::conf::bgp::Asn;
 use std::net::Ipv4Addr;
 
 pub(super) fn read_attr_as_path(bytes: &[u8], use_4byte_asn: bool) -> Result<AsPath, ParserError> {
@@ -40,11 +41,8 @@ fn malformed_as_path() -> ParserError {
 }
 
 /// AS 0 is malformed in AS_PATH and AS4_PATH (RFC 7607 Section 2).
-fn validate_asn(asn: u32) -> Result<(), ParserError> {
-    if asn == 0 {
-        return Err(malformed_as_path());
-    }
-    Ok(())
+fn read_asn(asn: u32) -> Result<Asn, ParserError> {
+    Asn::new(asn).ok_or_else(malformed_as_path)
 }
 
 fn try_read_as_path(bytes: &[u8], asn_size: usize) -> Result<AsPath, ParserError> {
@@ -72,8 +70,7 @@ fn try_read_as_path(bytes: &[u8], asn_size: usize) -> Result<AsPath, ParserError
                 _ => segment.u16().map(u32::from),
             };
             let asn = asn.map_err(|_| malformed_as_path())?;
-            validate_asn(asn)?;
-            asn_list.push(asn);
+            asn_list.push(read_asn(asn)?);
         }
 
         segments.push(AsPathSegment {
@@ -117,20 +114,21 @@ pub(super) fn read_attr_as4_path(bytes: &[u8]) -> Result<AsPath, ParserError> {
     Ok(path)
 }
 
-/// AGGREGATOR is exactly 8 bytes with 4-byte ASNs, 6 without (RFC 6793).
-pub(super) fn read_attr_aggregator(bytes: &[u8]) -> Result<Aggregator, WrongLength> {
+/// AGGREGATOR is exactly 8 bytes with 4-byte ASNs, 6 without (RFC 6793). None
+/// for a wrong length or AS 0 (RFC 7607 Section 2).
+pub(super) fn read_attr_aggregator(bytes: &[u8]) -> Option<Aggregator> {
     let (asn, ip_addr) = match bytes.len() {
         8 => {
-            let [a0, a1, a2, a3, ip @ ..] = exact::<8>(bytes)?;
+            let [a0, a1, a2, a3, ip @ ..] = exact::<8>(bytes).ok()?;
             (u32::from_be_bytes([a0, a1, a2, a3]), ip)
         }
         _ => {
-            let [a0, a1, ip @ ..] = exact::<6>(bytes)?;
+            let [a0, a1, ip @ ..] = exact::<6>(bytes).ok()?;
             (u16::from_be_bytes([a0, a1]).into(), ip)
         }
     };
-    Ok(Aggregator {
-        asn,
+    Some(Aggregator {
+        asn: Asn::new(asn)?,
         ip_addr: Ipv4Addr::from(ip_addr),
     })
 }
@@ -144,12 +142,7 @@ pub(super) fn read_attr_as4_aggregator(bytes: &[u8]) -> Result<Aggregator, Parse
         return Err(optional_attribute_error());
     }
 
-    let aggregator = read_attr_aggregator(bytes).map_err(|_| optional_attribute_error())?;
-    // RFC 7607 Section 2
-    if aggregator.asn == 0 {
-        return Err(optional_attribute_error());
-    }
-    Ok(aggregator)
+    read_attr_aggregator(bytes).ok_or_else(optional_attribute_error)
 }
 
 /// Check if a segment type is a confederation segment
@@ -233,14 +226,6 @@ mod tests {
         AttrType, PathAttrError, PathAttrFlag, PathAttrValue,
     };
     use crate::bgp::wire::DEFAULT_FORMAT;
-
-    #[test]
-    fn test_validate_asn() {
-        let cases = [(0, false), (1, true), (65535, true), (u32::MAX, true)];
-        for (asn, valid) in cases {
-            assert_eq!(validate_asn(asn).is_ok(), valid, "asn {asn}");
-        }
-    }
 
     #[test]
     fn test_malformed_as_path() {
@@ -348,11 +333,12 @@ mod tests {
                         "{}: segment type mismatch",
                         test.name
                     );
-                    assert_eq!(
-                        as_path.segments[0].asn_list, test.expected_asns,
-                        "{}: ASN list mismatch",
-                        test.name
-                    );
+                    let asns: Vec<u32> = as_path.segments[0]
+                        .asn_list
+                        .iter()
+                        .map(|asn| asn.get())
+                        .collect();
+                    assert_eq!(asns, test.expected_asns, "{}: ASN list mismatch", test.name);
                 }
             } else {
                 panic!("{}: Expected As4Path attribute", test.name);
@@ -367,7 +353,10 @@ mod tests {
                 .into_iter()
                 .map(|(segment_type, asn_list)| AsPathSegment {
                     segment_type,
-                    asn_list,
+                    asn_list: asn_list
+                        .into_iter()
+                        .map(|asn| Asn::new(asn).unwrap())
+                        .collect(),
                 })
                 .collect(),
         }
@@ -510,14 +499,14 @@ mod tests {
             (
                 &[0xfd, 0xe9, 10, 0, 0, 1],
                 Some(Aggregator {
-                    asn: 65001,
+                    asn: Asn::new(65001).unwrap(),
                     ip_addr,
                 }),
             ),
             (
                 &[0x00, 0x01, 0x00, 0x00, 10, 0, 0, 1],
                 Some(Aggregator {
-                    asn: 65536,
+                    asn: Asn::new(65536).unwrap(),
                     ip_addr,
                 }),
             ),
@@ -526,7 +515,7 @@ mod tests {
             (&[0x00, 0x01, 0x00, 0x00, 10, 0, 0, 1, 0], None),
         ];
         for (bytes, expected) in cases {
-            assert_eq!(read_attr_aggregator(bytes).ok(), expected, "{bytes:?}");
+            assert_eq!(read_attr_aggregator(bytes), expected, "{bytes:?}");
         }
     }
 }

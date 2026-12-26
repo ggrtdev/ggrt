@@ -22,15 +22,17 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use ggrt::bgp::peer::PendingRoute;
 use ggrt::bgp::table::rib_loc::LocRib;
 use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
-    ImportDecision, Path, PathAttrs, Rib, RouteKey, RoutePath, RouteSource, DEFAULT_LOCAL_PREF,
+    ImportDecision, Path, PathAttrs, PendingRoute, Rib, RouteKey, RoutePath, RouteSource,
+    DEFAULT_LOCAL_PREF,
 };
+use ggrt::bgp::wire::comm::{Community, LLGR_STALE};
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
 };
+use ggrt::conf::bgp::Asn;
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use ggrt_fuzz::check;
 use libfuzzer_sys::fuzz_target;
@@ -41,8 +43,7 @@ use std::sync::Arc;
 use thin_vec::ThinVec;
 
 const PEERS: u8 = 6;
-const LLGR_STALE: u32 = 0xffff_0006;
-const REJECT: u32 = 0xfffe_0001;
+const REJECT: Community = Community(0xfffe_0001);
 
 #[derive(Arbitrary, Debug)]
 enum Op {
@@ -126,11 +127,11 @@ fn source(peer: u8) -> RouteSource {
 
 fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
     // Few distinct ASNs, so paths share neighbor ASes and MED is compared.
-    let asns: Vec<u32> = attrs
+    let asns: Vec<Asn> = attrs
         .as_path
         .iter()
         .take(4)
-        .map(|asn| 65001 + u32::from(asn % 3))
+        .filter_map(|asn| Asn::new(65001 + u32::from(asn % 3)))
         .collect();
     let mut as_path = ThinVec::new();
     if !asns.is_empty() {
@@ -211,7 +212,7 @@ fn as_path_len(path: &Path) -> usize {
 }
 
 /// First ASN of the first AS_SEQUENCE.
-fn neighbor_as(path: &Path) -> Option<u32> {
+fn neighbor_as(path: &Path) -> Option<Asn> {
     path.as_path()
         .iter()
         .find(|segment| {

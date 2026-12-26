@@ -21,13 +21,15 @@ use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
+use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::is_encapsulation;
+use crate::bgp::wire::comm_large::parse_large_comm;
 use crate::bgp::wire::ls_nlri::LsProtocolId;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
 use crate::conf::bgp::{
-    ActionsConfig, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
+    ActionsConfig, Asn, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
     StatementConfig, TunnelEncapActionConfig,
 };
@@ -52,9 +54,9 @@ pub enum RouteType {
 /// Community modification operation
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommunityOp {
-    Add(Vec<u32>),
-    Remove(Vec<u32>),
-    Replace(Vec<u32>),
+    Add(Vec<Community>),
+    Remove(Vec<Community>),
+    Replace(Vec<Community>),
 }
 
 /// Extended Community modification operation
@@ -200,9 +202,7 @@ impl Statement {
                     });
                 }
                 Condition::Community(comm) => {
-                    let high = (*comm >> 16) as u16;
-                    let low = (*comm & 0xFFFF) as u16;
-                    conditions.community = Some(format!("{}:{}", high, low));
+                    conditions.community = Some(comm.to_string());
                 }
                 Condition::RouteType(rt) => {
                     conditions.route_type = Some(match rt {
@@ -291,40 +291,19 @@ impl Statement {
                     CommunityOp::Add(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "add".to_string(),
-                            communities: comms
-                                .iter()
-                                .map(|c| {
-                                    let high = (*c >> 16) as u16;
-                                    let low = (*c & 0xFFFF) as u16;
-                                    format!("{}:{}", high, low)
-                                })
-                                .collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                     CommunityOp::Remove(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "remove".to_string(),
-                            communities: comms
-                                .iter()
-                                .map(|c| {
-                                    let high = (*c >> 16) as u16;
-                                    let low = (*c & 0xFFFF) as u16;
-                                    format!("{}:{}", high, low)
-                                })
-                                .collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                     CommunityOp::Replace(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "replace".to_string(),
-                            communities: comms
-                                .iter()
-                                .map(|c| {
-                                    let high = (*c >> 16) as u16;
-                                    let low = (*c & 0xFFFF) as u16;
-                                    format!("{}:{}", high, low)
-                                })
-                                .collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                 },
@@ -590,9 +569,9 @@ pub enum Condition {
     PrefixSet(Arc<PrefixSet>, MatchOptionConfig),
     Neighbor(IpAddr),
     NeighborSet(Arc<NeighborSet>, MatchOptionConfig),
-    AsPath(u32),
+    AsPath(Asn),
     AsPathSet(Arc<AsPathSet>, MatchOptionConfig),
-    Community(u32),
+    Community(Community),
     CommunitySet(Arc<CommunitySet>, MatchOptionConfig),
     ExtCommunitySet(Arc<ExtCommunitySet>, MatchOptionConfig),
     LargeCommunitySet(Arc<LargeCommunitySet>, MatchOptionConfig),
@@ -919,7 +898,7 @@ fn add_conditions(
     }
 
     if let Some(ref comm_str) = cond.community {
-        let comm = parse_comm_value(comm_str)?;
+        let comm = comm_str.parse()?;
         stmt = stmt.when(Condition::Community(comm));
     }
 
@@ -1033,7 +1012,7 @@ fn add_actions(
         let comms = comm_action
             .communities
             .iter()
-            .map(|s| parse_comm_value(s))
+            .map(|text| text.parse())
             .collect::<Result<Vec<_>, _>>()?;
 
         let action = match comm_action.operation.as_str() {
@@ -1077,8 +1056,6 @@ fn add_actions(
 
     // Large Community
     for lc_action in &actions.large_community {
-        use crate::bgp::wire::comm_large::parse_large_comm;
-
         let large_comms = lc_action
             .large_communities
             .iter()
@@ -1126,30 +1103,6 @@ fn add_actions(
     }
 
     Ok(stmt)
-}
-
-/// Parse community string in format "65000:100" or decimal
-fn parse_comm_value(s: &str) -> Result<u32, String> {
-    // Try decimal format first
-    if let Ok(val) = s.parse::<u32>() {
-        return Ok(val);
-    }
-
-    // Try "65000:100" format
-    if let Some((high, low)) = s.split_once(':') {
-        let high_val = high
-            .parse::<u16>()
-            .map_err(|_| format!("invalid high part '{}' in community", high))?;
-        let low_val = low
-            .parse::<u16>()
-            .map_err(|_| format!("invalid low part '{}' in community", low))?;
-        return Ok((high_val as u32) << 16 | (low_val as u32));
-    }
-
-    Err(format!(
-        "invalid community format '{}' (expected '65000:100' or decimal)",
-        s
-    ))
 }
 
 #[cfg(test)]
@@ -1355,20 +1308,6 @@ mod tests {
         let mut path2 = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
         assert!(policy.accept(&prefix_key(other_prefix), &mut path2));
         assert_eq!(path2.local_pref(), Some(100));
-    }
-
-    #[test]
-    fn test_parse_comm_value() {
-        // Decimal format
-        assert_eq!(parse_comm_value("65536").unwrap(), 65536);
-
-        // AS:NN format
-        assert_eq!(parse_comm_value("65000:100").unwrap(), (65000 << 16) | 100);
-
-        // Invalid formats
-        assert!(parse_comm_value("invalid").is_err());
-        assert!(parse_comm_value("65000:").is_err());
-        assert!(parse_comm_value(":100").is_err());
     }
 
     #[test]

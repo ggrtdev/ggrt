@@ -24,6 +24,7 @@ use crate::bgp::table::RouteDelta;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_open_types::StaleFilter;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
+use crate::conf::bgp::StaleTime;
 use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -48,7 +49,7 @@ impl BgpServer {
     pub(super) async fn handle_gr_timer_expired(
         &mut self,
         peer_ip: IpAddr,
-        llgr_afi_safis: Vec<(AfiSafi, u32)>,
+        llgr_afi_safis: Vec<(AfiSafi, StaleTime)>,
     ) {
         info!(%peer_ip, "Graceful Restart timer expired");
 
@@ -59,10 +60,10 @@ impl BgpServer {
         }
 
         // RFC 9494 Section 4.2: LLST=0 means no LLGR phase for that AFI/SAFI.
-        let llgr_map: HashMap<AfiSafi, u32> = llgr_afi_safis
+        let llgr_map: HashMap<AfiSafi, StaleTime> = llgr_afi_safis
             .into_iter()
             .filter(|(afi_safi, llst)| {
-                if *llst == 0 {
+                if llst.is_zero() {
                     info!(
                         "Peer {}: LLGR disabled for {:?} (LLST=0)",
                         peer_ip, afi_safi
@@ -89,7 +90,7 @@ impl BgpServer {
                 }
                 peer_info.llgr_timers.run(
                     afi_safi,
-                    llst as u64,
+                    llst.get().into(),
                     ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
                     self.op_tx.clone(),
                 );
@@ -296,7 +297,7 @@ mod tests {
                 .await;
             server.rib.mark_stale(peer_ip(), ipv4_unicast());
 
-            let llgr = stale_time.map(|secs| (ipv4_unicast(), secs));
+            let llgr = stale_time.map(|secs| (ipv4_unicast(), StaleTime::new(secs).unwrap()));
             server
                 .handle_gr_timer_expired(peer_ip(), llgr.into_iter().collect())
                 .await;

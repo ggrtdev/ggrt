@@ -14,7 +14,7 @@
 
 use crate::bgp::log::{debug, error};
 use crate::bgp::server::ops::ServerOp;
-use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
+use crate::bgp::table::{PendingRoute, RoutePath, SessionType, Withdrawal};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
@@ -22,7 +22,7 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::utils::ParserError;
-use crate::conf::bgp::{LlgrConfig, PeerConfig};
+use crate::conf::bgp::{Asn, HoldTime, LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
 use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::HashSet;
@@ -48,7 +48,7 @@ pub(crate) fn is_multihop(config: &PeerConfig, session_type: SessionType) -> boo
 /// TTL of what we send to a peer: 255 with GTSM (RFC 5082 Section 3), else
 /// 1, or 255 to a multihop peer. Without `multihop` and a configured AS, the
 /// session type isn't known yet: 255.
-pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
+pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: Asn) -> u8 {
     let multihop = match (config.multihop, config.asn) {
         (Some(multihop), _) => multihop,
         (None, Some(asn)) => is_multihop(config, SessionType::new(local_asn, asn)),
@@ -64,20 +64,20 @@ pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
 /// Parameters from received BGP OPEN message
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgpOpenParams {
-    pub peer_asn: u32,
-    pub peer_hold_time: u16,
+    pub peer_asn: Asn,
+    pub peer_hold_time: HoldTime,
     pub peer_bgp_id: u32,
-    pub local_asn: u32,
-    pub local_hold_time: u16,
+    pub local_asn: Asn,
+    pub local_hold_time: HoldTime,
     pub peer_capabilities: PeerCapabilities,
 }
 
 /// Local router configuration passed to each peer
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
-    pub asn: u32,
+    pub asn: Asn,
     pub bgp_id: std::net::Ipv4Addr,
-    pub hold_time: u16,
+    pub hold_time: HoldTime,
     pub cluster_id: std::net::Ipv4Addr,
     /// Resolved LLGR config (server + peer merged). None = disabled.
     pub llgr: Option<LlgrConfig>,
@@ -101,35 +101,6 @@ enum QueuedMessage {
     /// (RFC 4271 Section 9.2.1.1).
     EndOfRib(Vec<u8>),
     RouteRefresh(Vec<u8>),
-}
-
-/// A pending route announcement or withdrawal awaiting flush to server.
-#[derive(Debug, Clone)]
-pub enum PendingRoute {
-    Announce(RoutePath),
-    Withdraw(Withdrawal),
-}
-
-impl PendingRoute {
-    pub fn route_key(&self) -> RouteKey {
-        match self {
-            PendingRoute::Announce(route_path) => route_path.key.clone(),
-            PendingRoute::Withdraw((key, _)) => key.clone(),
-        }
-    }
-
-    /// Split a slice into separate announced and withdrawn lists.
-    pub fn split(routes: &[PendingRoute]) -> (Vec<RoutePath>, Vec<Withdrawal>) {
-        let mut announced = Vec::new();
-        let mut withdrawn = Vec::new();
-        for route in routes {
-            match route {
-                PendingRoute::Announce(route_path) => announced.push(route_path.clone()),
-                PendingRoute::Withdraw(withdrawal) => withdrawn.push(withdrawal.clone()),
-            }
-        }
-        (announced, withdrawn)
-    }
 }
 
 /// (announced routes, withdrawn routes)
@@ -226,11 +197,38 @@ impl From<PeerError> for Error {
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
+/// Counts a peer's sessions since we started, to tell messages for an earlier
+/// session apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionNum(pub(crate) u64);
+
+impl SessionNum {
+    /// Before the first session.
+    pub const NONE: SessionNum = SessionNum(0);
+
+    /// The session after this one.
+    pub fn next(self) -> Self {
+        SessionNum(self.0.wrapping_add(1))
+    }
+}
+
+impl Default for SessionNum {
+    fn default() -> Self {
+        SessionNum::NONE
+    }
+}
+
+impl fmt::Display for SessionNum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
     /// An UPDATE built for the given session.
     SendUpdate {
-        session_num: u64,
+        session_num: SessionNum,
         update: Vec<u8>,
     },
     SendRouteRefresh {
@@ -266,29 +264,9 @@ pub enum PeerOp {
     SetConfig(Box<PeerConfig>),
     /// Server notifies that loc-rib has been sent for an AFI/SAFI
     LocalRibSent {
-        session_num: u64,
+        session_num: SessionNum,
         afi_safi: crate::bgp::wire::mp::AfiSafi,
     },
-}
-
-/// Type of BGP session based on AS relationship
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionType {
-    /// External BGP session (different AS)
-    Ebgp,
-    /// Internal BGP session (same AS)
-    Ibgp,
-}
-
-impl SessionType {
-    /// The session between our AS and the peer's.
-    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
-        if local_asn == peer_asn {
-            SessionType::Ibgp
-        } else {
-            SessionType::Ebgp
-        }
-    }
 }
 
 /// Statistics for BGP messages
@@ -311,7 +289,7 @@ pub struct Peer {
     pub addr: IpAddr,
     pub port: u16,
     pub fsm: Fsm,
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     /// Peer's BGP Router ID from OPEN message
     pub bgp_id: Option<std::net::Ipv4Addr>,
     pub session_type: Option<SessionType>,
@@ -340,7 +318,7 @@ pub struct Peer {
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
-    session_num: u64,
+    session_num: SessionNum,
     /// RFC 4271 9.2.1.1: Last time we sent an UPDATE
     last_update_sent: Option<Instant>,
     /// UPDATEs and ROUTE-REFRESHes, sent in order by the MRAI timer so none
@@ -409,7 +387,7 @@ impl Peer {
             manually_stopped: config.admin_down,
             config,
             established_at: None,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             sent_open: None,
             received_open: None,
             capabilities: PeerCapabilities::default(),
@@ -760,9 +738,9 @@ pub mod test_helpers {
 
         // Create peer directly for testing
         let local_config = LocalConfig {
-            asn: 65000,
+            asn: Asn::new(65000).unwrap(),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-            hold_time: 180,
+            hold_time: HoldTime::default(),
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             llgr: None,
             connect_retry_secs: 120,
@@ -774,7 +752,7 @@ pub mod test_helpers {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
-            asn: Some(65001),
+            asn: Asn::new(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
@@ -788,7 +766,7 @@ pub mod test_helpers {
             capabilities_suppressed: false,
             manually_stopped: false,
             established_at: None,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             mrai_interval: Duration::from_secs(0),
             last_update_sent: None,
             send_queue: Vec::new(),
@@ -852,12 +830,12 @@ mod tests {
         for (multihop, asn, ttl_min, expected) in cases {
             let peer = PeerConfig {
                 multihop,
-                asn,
+                asn: asn.and_then(Asn::new),
                 ttl_min,
                 ..Default::default()
             };
             assert_eq!(
-                outgoing_ttl(&peer, 65001),
+                outgoing_ttl(&peer, Asn::new(65001).unwrap()),
                 expected,
                 "{:?} {:?} {:?}",
                 multihop,

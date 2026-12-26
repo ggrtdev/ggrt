@@ -223,7 +223,7 @@ impl Peer {
                         PeerOp::SendUpdate { session_num, update } => {
                             // The server resends its routes for this session.
                             if session_num != self.session_num {
-                                debug!(peer_ip = %peer_ip, session_num, current = self.session_num,
+                                debug!(peer_ip = %peer_ip, %session_num, current = %self.session_num,
                                        "dropping UPDATE built for an earlier session");
                                 continue;
                             }
@@ -401,7 +401,7 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
-    use crate::bgp::peer::BgpOpenParams;
+    use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
     use crate::bgp::server::ops::ServerOp;
     use crate::bgp::wire::mp::{Afi, Safi};
@@ -412,6 +412,7 @@ mod tests {
     use crate::bgp::wire::msg_update::UpdateMessage;
     use crate::bgp::wire::msg_update_types::Nlri;
     use crate::bgp::wire::DEFAULT_FORMAT;
+    use crate::conf::bgp::{Asn, HoldTime};
     use crate::net::{IpNetwork, Ipv4Net};
     use std::future;
     use std::net::Ipv4Addr;
@@ -573,7 +574,9 @@ mod tests {
 
         for (hold_time, should_restart) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -617,7 +620,9 @@ mod tests {
 
         for (hold_time, should_reset) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -667,7 +672,9 @@ mod tests {
 
         for (hold_time, should_reset) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -903,11 +910,11 @@ mod tests {
             FsmEvent::DelayOpenTimerExpires,
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                peer_asn: 65001,
-                peer_hold_time: 180,
+                peer_asn: Asn::new(65001).unwrap(),
+                peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
-                local_asn: 65000,
-                local_hold_time: 180,
+                local_asn: Asn::new(65000).unwrap(),
+                local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),
             FsmEvent::BgpHeaderErr(NotificationMessage::new(
@@ -984,7 +991,7 @@ mod tests {
 
         for (name, mrai_interval, last_update_sent, sessions, sent, queued) in tests {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.session_num = 2;
+            peer.session_num = SessionNum(2);
             peer.mrai_interval = mrai_interval;
             peer.last_update_sent = last_update_sent;
             let (peer_tx, peer_rx) = mpsc::unbounded_channel();
@@ -992,7 +999,7 @@ mod tests {
             for session_num in sessions {
                 peer_tx
                     .send(PeerOp::SendUpdate {
-                        session_num,
+                        session_num: SessionNum(session_num),
                         update: vec![0; 19],
                     })
                     .unwrap();
@@ -1092,7 +1099,9 @@ mod tests {
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
         let (tcp_rx, tcp_tx) = client.into_split();
         peer.conn = Some(PeerConn::new(tcp_tx, tcp_rx));
-        peer.fsm.timers.set_negotiated_hold_time(3);
+        peer.fsm
+            .timers
+            .set_negotiated_hold_time(HoldTime::new(3).unwrap());
         // No KEEPALIVEs from us, so the remote end reads only UPDATEs.
         peer.fsm.timers.keepalive_time = Duration::from_secs(3600);
         peer.fsm.timers.start_hold_timer();
@@ -1191,12 +1200,12 @@ mod tests {
         // No End-of-RIB before the server resends its routes for this session.
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
-        peer.session_num = 2;
+        peer.session_num = SessionNum(2);
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         peer.peer_rx = peer_rx;
         peer_tx
             .send(PeerOp::LocalRibSent {
-                session_num: 1,
+                session_num: SessionNum(1),
                 afi_safi,
             })
             .unwrap();

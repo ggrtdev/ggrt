@@ -52,7 +52,7 @@ use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_update::NextHopAddr;
-use crate::conf::bgp::{BgpConfig, PeerConfig, PrometheusConfig};
+use crate::conf::bgp::{Asn, BgpConfig, PeerConfig, PrometheusConfig};
 use crate::conf::fs::read_service_block;
 use crate::conf::lang::parse;
 use crate::conf::lang_bgp::BgpServiceBody;
@@ -120,7 +120,7 @@ pub enum Table {
 pub struct GetPeersResponse {
     pub name: String,
     pub addr: String,
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     pub state: BgpState,
     pub admin_state: AdminState,
     pub import_policies: Vec<String>,
@@ -133,7 +133,7 @@ pub struct GetPeersResponse {
 pub struct GetPeerResponse {
     pub name: String,
     pub addr: String,
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     pub state: BgpState,
     pub admin_state: AdminState,
     pub import_policies: Vec<String>,
@@ -544,8 +544,8 @@ impl Drop for ServerThread {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
-    use crate::bgp::peer::{PeerCapabilities, PendingRoute};
-    use crate::bgp::table::RoutePath;
+    use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::table::{PendingRoute, RoutePath};
     use crate::bgp::test_helpers::create_test_path;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
     use crate::conf::testutil::TempDir;
@@ -560,7 +560,7 @@ pub(crate) mod test_helpers {
     /// Returns the server plus the TempDir guard. The caller must keep the
     /// guard alive for the test's lifetime; dropping it removes ggrt.conf.
     pub(crate) fn make_server() -> (BgpServer, TempDir) {
-        let config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+        let config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("ggrt.conf");
@@ -580,14 +580,14 @@ pub(crate) mod test_helpers {
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         let mut peer = PeerInfo::new(false, peer_tx);
         peer.conn.state = BgpState::Established;
-        peer.conn.asn = Some(65000);
+        peer.conn.asn = Asn::new(65000);
         peer.conn.capabilities = Some(PeerCapabilities {
             multiprotocol: HashSet::from([ipv4_unicast()]),
             enhanced_route_refresh: true,
             ..Default::default()
         });
         peer.last_session = Some(LastSession {
-            asn: 65000,
+            asn: Asn::new(65000).unwrap(),
             local_addr: None,
         });
         server.peers.insert(peer_ip(), peer);
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn test_from_config() {
-        let valid = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+        let valid = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
 
         let mut bad_listen = valid.clone();

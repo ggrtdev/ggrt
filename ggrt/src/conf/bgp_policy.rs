@@ -14,6 +14,7 @@
 
 //! Policy and defined set config.
 
+use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{lines, stmts};
 use crate::conf::lang_bgp::{
     AsPathSetBlock, BgpStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
@@ -260,7 +261,7 @@ pub struct ConditionsConfig {
     #[serde(default)]
     pub neighbor: Option<String>,
     #[serde(default)]
-    pub has_asn: Option<u32>,
+    pub has_asn: Option<Asn>,
     #[serde(default)]
     pub route_type: Option<String>,
     #[serde(default)]
@@ -1000,7 +1001,7 @@ fn prefix_set_to_block(set: &PrefixSetConfig) -> Result<PrefixListBlock, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::bgp::BgpConfig;
+    use crate::conf::bgp::{BgpConfig, HoldTime};
     use crate::conf::bgp_afi::{Afi, Safi};
     use std::net::Ipv4Addr;
 
@@ -1125,9 +1126,9 @@ service bgp {
     fn test_defined_set_round_trip() {
         // All five non-prefix defined-set types round-trip end-to-end, names
         // with spaces included.
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.defined_sets.neighbor_sets.push(NeighborSetConfig {
             name: "my peers".to_string(),
             neighbors: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
@@ -1307,9 +1308,9 @@ service bgp {
     #[test]
     fn test_full_statement_round_trip() {
         // Every ConditionsConfig + ActionsConfig field in one statement.
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "kitchen-sink".to_string(),
             statements: vec![StatementConfig {
@@ -1341,7 +1342,7 @@ service bgp {
                     }),
                     prefix: Some("10.0.0.0/8".to_string()),
                     neighbor: Some("10.0.0.1".to_string()),
-                    has_asn: Some(65000),
+                    has_asn: Asn::new(65000),
                     route_type: Some("internal".to_string()),
                     community: Some("65000:100".to_string()),
                     rpki_validation: Some(RpkiValidationConfig::Valid),
@@ -1405,7 +1406,7 @@ service bgp {
         );
         assert_eq!(conds.prefix.as_deref(), Some("10.0.0.0/8"));
         assert_eq!(conds.neighbor.as_deref(), Some("10.0.0.1"));
-        assert_eq!(conds.has_asn, Some(65000));
+        assert_eq!(conds.has_asn, Asn::new(65000));
         assert_eq!(conds.route_type.as_deref(), Some("internal"));
         assert_eq!(conds.community.as_deref(), Some("65000:100"));
         assert_eq!(conds.rpki_validation, Some(RpkiValidationConfig::Valid));
@@ -1441,9 +1442,9 @@ service bgp {
 
     #[test]
     fn test_med_remove_round_trip() {
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "p".to_string(),
             statements: vec![StatementConfig {
@@ -1470,9 +1471,9 @@ service bgp {
         // A policy whose statement uses a community-set match -- now
         // expressible -- emits as a `statement { ... }` block and
         // round-trips with the full match preserved.
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "rich".to_string(),
             statements: vec![StatementConfig {
@@ -1518,9 +1519,9 @@ service bgp {
     fn test_prefix_masklength_range_round_trip() {
         // Each masklength_range shape (exact / "X..Y" / "X.." / "..Y")
         // round-trips through to_conf_str -> from_conf_str.
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.defined_sets.prefix_sets.push(PrefixSetConfig {
             name: "v4".to_string(),
             prefixes: vec![

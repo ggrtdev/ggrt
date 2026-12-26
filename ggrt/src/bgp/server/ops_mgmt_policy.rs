@@ -186,11 +186,7 @@ impl BgpServer {
                 let comms = community_set
                     .communities
                     .iter()
-                    .map(|c| {
-                        let high = (*c >> 16) as u16;
-                        let low = (*c & 0xFFFF) as u16;
-                        format!("{}:{}", high, low)
-                    })
+                    .map(|comm| comm.to_string())
                     .collect();
 
                 results.push(DefinedSetConfig::CommunitySet(CommunitySetConfig {

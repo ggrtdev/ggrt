@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::rd::{RouteDistinguisher, RD_LEN};
 use crate::bgp::wire::mp::Safi;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -155,12 +156,6 @@ impl LsProtocolId {
         }
     }
 }
-
-/// RFC 4364: Route Distinguisher length in bytes.
-pub const RD_LEN: usize = 8;
-
-/// RFC 4364: 8-byte Route Distinguisher used to create distinct VPN-scoped routes.
-pub type RouteDistinguisher = [u8; RD_LEN];
 
 /// A single BGP-LS NLRI. Type + raw bytes always present; body parsed for known types.
 ///
@@ -323,7 +318,7 @@ pub fn parse_ls_nlri_list(bytes: &[u8], safi: Safi) -> Result<Vec<LsNlri>, Parse
 
         // For VPN SAFI, strip the 8-byte Route Distinguisher prefix.
         let (route_distinguisher, ls_body) = if safi == Safi::LinkStateVpn {
-            if full_body.len() < RD_LEN {
+            let Some((rd, ls_body)) = full_body.split_first_chunk::<RD_LEN>() else {
                 warn!(
                     nlri_type,
                     len = full_body.len(),
@@ -331,10 +326,8 @@ pub fn parse_ls_nlri_list(bytes: &[u8], safi: Safi) -> Result<Vec<LsNlri>, Parse
                 );
                 cursor += total_len;
                 continue;
-            }
-            let mut rd = RouteDistinguisher::default();
-            rd.copy_from_slice(&full_body[..RD_LEN]);
-            (Some(rd), &full_body[RD_LEN..])
+            };
+            (Some(RouteDistinguisher(*rd)), ls_body)
         } else {
             (None, full_body)
         };
@@ -726,7 +719,7 @@ pub fn write_ls_nlri_list(entries: &[LsNlri]) -> Vec<u8> {
         bytes.extend_from_slice(&entry.nlri_type.to_be_bytes());
         bytes.extend_from_slice(&((entry.raw.len() + rd_len) as u16).to_be_bytes());
         if let Some(rd) = &entry.route_distinguisher {
-            bytes.extend_from_slice(rd);
+            bytes.extend_from_slice(&rd.0);
         }
         bytes.extend_from_slice(&entry.raw);
     }

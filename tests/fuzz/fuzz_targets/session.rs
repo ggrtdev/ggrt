@@ -34,6 +34,7 @@ use ggrt::bgp::wire::msg::AfiSafiMask;
 use ggrt::bgp::wire::msg::{BgpMessage, MessageFormat};
 use ggrt::bgp::wire::msg_update_types::{AsPathSegmentType, NextHopAddr, PathAttrValue};
 use ggrt::bgp::{BgpState, Server, Table};
+use ggrt::conf::bgp::Asn;
 use ggrt::conf::bgp::BgpConfig;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use ggrt_fuzz::{check, full, hex};
@@ -230,7 +231,7 @@ fn check_observed(kind: u8, body: Vec<u8>, whole: &[u8]) -> Option<Ipv4Addr> {
     });
     check!(
         "observer-as-path",
-        first == Some(65001),
+        first == Asn::new(65001),
         "eBGP UPDATE doesn't start AS_PATH with 65001: {:?}\n{}",
         update.as_path(),
         hex(whole)

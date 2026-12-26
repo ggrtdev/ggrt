@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::bgp::policy::set_tunnel::TunnelSet;
-use crate::bgp::wire::msg_update_types::LargeCommunity;
+use crate::bgp::wire::comm::Community;
+use crate::bgp::wire::comm_large::{parse_large_comm, LargeCommunity};
 use crate::conf::bgp::{DefinedSetsConfig, PrefixMatchConfig};
 use crate::net::IpNetwork;
 use regex::Regex;
@@ -161,7 +162,7 @@ impl PartialEq for AsPathSet {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommunitySet {
     pub name: String,
-    pub communities: Vec<u32>,
+    pub communities: Vec<Community>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,7 +243,7 @@ impl DefinedSets {
         for community_set in &config.community_sets {
             let mut comms = Vec::new();
             for comm_str in &community_set.communities {
-                let value = parse_comm(comm_str).map_err(|e| {
+                let value = comm_str.parse::<Community>().map_err(|e| {
                     format!(
                         "community-set '{}': invalid community '{}': {}",
                         community_set.name, comm_str, e
@@ -285,13 +286,12 @@ impl DefinedSets {
         for large_community_set in &config.large_community_sets {
             let mut large_comms = Vec::new();
             for large_comm_str in &large_community_set.large_communities {
-                let value = crate::bgp::wire::comm_large::parse_large_comm(large_comm_str)
-                    .map_err(|e| {
-                        format!(
-                            "large-community-set '{}': invalid large community '{}': {}",
-                            large_community_set.name, large_comm_str, e
-                        )
-                    })?;
+                let value = parse_large_comm(large_comm_str).map_err(|e| {
+                    format!(
+                        "large-community-set '{}': invalid large community '{}': {}",
+                        large_community_set.name, large_comm_str, e
+                    )
+                })?;
                 large_comms.push(value);
             }
             sets.large_community_sets.insert(
@@ -348,30 +348,6 @@ impl DefinedSets {
     }
 }
 
-/// Parse community string in format "65000:100" or decimal
-fn parse_comm(s: &str) -> Result<u32, String> {
-    // Try decimal format first
-    if let Ok(val) = s.parse::<u32>() {
-        return Ok(val);
-    }
-
-    // Try "65000:100" format
-    if let Some((high, low)) = s.split_once(':') {
-        let high_val = high
-            .parse::<u16>()
-            .map_err(|_| format!("invalid high part '{}'", high))?;
-        let low_val = low
-            .parse::<u16>()
-            .map_err(|_| format!("invalid low part '{}'", low))?;
-        return Ok((high_val as u32) << 16 | (low_val as u32));
-    }
-
-    Err(format!(
-        "invalid community format '{}' (expected '65000:100' or decimal)",
-        s
-    ))
-}
-
 /// Parse masklength range string
 /// Formats:
 /// - "exact" -> (prefix_len, prefix_len)
@@ -423,20 +399,6 @@ mod tests {
     use super::*;
     use crate::net::Ipv4Net;
     use std::net::Ipv4Addr;
-
-    #[test]
-    fn test_parse_comm() {
-        // Decimal format
-        assert_eq!(parse_comm("65536").unwrap(), 65536);
-
-        // AS:NN format
-        assert_eq!(parse_comm("65000:100").unwrap(), (65000 << 16) | 100);
-
-        // Invalid formats
-        assert!(parse_comm("invalid").is_err());
-        assert!(parse_comm("65000:").is_err());
-        assert!(parse_comm(":100").is_err());
-    }
 
     #[test]
     fn test_parse_masklength_range_exact() {

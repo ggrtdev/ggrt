@@ -14,6 +14,7 @@
 
 use super::msg::{Message, MessageType};
 use super::utils::{PeerDistinguisher, PeerHeader};
+use crate::conf::bgp::Asn;
 use std::net::IpAddr;
 use std::time::SystemTime;
 
@@ -79,7 +80,7 @@ impl StatisticsReportMessage {
     pub fn new(
         peer_distinguisher: PeerDistinguisher,
         peer_addr: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         use_4byte_asn: bool,
         timestamp: Option<SystemTime>,
@@ -140,7 +141,7 @@ mod tests {
         let msg = StatisticsReportMessage::new(
             PeerDistinguisher::Global,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
+            Asn::new(65001).unwrap(),
             0x01010101,
             true,
             Some(SystemTime::now()),

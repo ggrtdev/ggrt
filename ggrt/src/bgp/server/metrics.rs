@@ -344,7 +344,7 @@ mod tests {
     use crate::bgp::metrics;
     use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
     use crate::bgp::server::{BgpServer, PeerInfo};
-    use crate::conf::bgp::BgpConfig;
+    use crate::conf::bgp::{Asn, BgpConfig};
     use crate::conf::testutil::TempDir;
     use crate::telemetry::{CaptureSink, Telemetry, Value};
     use std::fs;
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn test_emit_periodic_metrics() {
-        let config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+        let config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("ggrt.conf");

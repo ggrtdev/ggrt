@@ -14,6 +14,7 @@
 
 //! `policy` blocks and the sets that they match on.
 
+use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, peek_kind, stmts, take_word,
     write_block, Item, ParseError, Token, TokenKind,
@@ -100,7 +101,7 @@ pub enum MatchClause {
     LargeCommunitySet(MatchSetRef),
     Prefix(String),
     Neighbor(String),
-    HasAsn(u32),
+    HasAsn(Asn),
     RouteType(String),
     Community(String),
     Rpki(RpkiValidationKind),
