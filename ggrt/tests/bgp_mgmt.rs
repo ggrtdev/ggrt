@@ -35,8 +35,9 @@ use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
 use ggrt::bgp::{Error as ApiError, Table};
 use ggrt::conf::bgp::{
-    AddPathSend, Afi, AfiSafi, AfiSafiConfig, BgpConfig, BmpConfig, LlgrConfig, MaxPrefixAction,
-    MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig, Safi,
+    AddPathSend, Afi, AfiSafi, AfiSafiConfig, Asn, BgpConfig, BmpConfig, LlgrConfig,
+    MaxPrefixAction, MaxPrefixSetting, PeerAddr, PeerConfig as ConfPeerConfig, PrefixMatchConfig,
+    Safi, StaleTime,
 };
 use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
@@ -165,7 +166,10 @@ async fn test_bgp_handle() {
     let peer_ip = server2.addr;
     let peer_config = ConfPeerConfig {
         port: server2.bgp_port,
-        ..ConfPeerConfig::new(PeerAddr::new(peer_ip, None).unwrap(), 65002)
+        ..ConfPeerConfig::new(
+            PeerAddr::new(peer_ip, None).unwrap(),
+            Asn::new(65002).unwrap(),
+        )
     };
 
     bgp.add_peer(peer_config.clone()).await.unwrap();
@@ -193,7 +197,10 @@ async fn test_bgp_handle() {
         (
             bgp.add_peer(ConfPeerConfig {
                 afi_safis: vec![AfiSafiConfig::new(Afi::Ipv4, Safi::Multicast)],
-                ..ConfPeerConfig::new(PeerAddr::new(unknown, None).unwrap(), 65003)
+                ..ConfPeerConfig::new(
+                    PeerAddr::new(unknown, None).unwrap(),
+                    Asn::new(65003).unwrap(),
+                )
             })
             .await
             .unwrap_err(),
@@ -202,7 +209,10 @@ async fn test_bgp_handle() {
         (
             bgp.add_peer(ConfPeerConfig {
                 name: peer_ip.to_string(),
-                ..ConfPeerConfig::new(PeerAddr::new(unknown, None).unwrap(), 65003)
+                ..ConfPeerConfig::new(
+                    PeerAddr::new(unknown, None).unwrap(),
+                    Asn::new(65003).unwrap(),
+                )
             })
             .await
             .unwrap_err(),
@@ -241,7 +251,10 @@ async fn test_start_and_shutdown() {
         let fake_ip: IpAddr = "127.0.0.2".parse().unwrap();
         bgp.add_peer(ConfPeerConfig {
             port: fake.port(),
-            ..ConfPeerConfig::new(PeerAddr::new(fake_ip, None).unwrap(), 65002)
+            ..ConfPeerConfig::new(
+                PeerAddr::new(fake_ip, None).unwrap(),
+                Asn::new(65002).unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -342,7 +355,7 @@ async fn test_get_peers_with_peers() {
     let peers = server1.client.get_peers().await.unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].addr, server2.addr.to_string());
-    assert_eq!(peers[0].asn, server2.asn);
+    assert_eq!(peers[0].asn, server2.asn.get());
     assert_eq!(peers[0].state, BgpState::Established as i32);
 }
 
@@ -372,7 +385,7 @@ async fn test_get_peer_success() {
 
     let peer = peer_opt.unwrap();
     assert_eq!(peer.addr, server2.addr.to_string());
-    assert_eq!(peer.asn, server2.asn);
+    assert_eq!(peer.asn, server2.asn.get());
     assert_eq!(peer.state, BgpState::Established as i32);
 
     // Verify statistics exist
@@ -1060,13 +1073,13 @@ async fn test_get_config() {
 
     // Round-trip: output must reparse into an equivalent BgpConfig.
     let reparsed = BgpConfig::from_conf_str(&text).unwrap();
-    assert_eq!(reparsed.asn, 65042);
+    assert_eq!(reparsed.asn, Asn::new(65042).unwrap());
     assert_eq!(reparsed.router_id, Ipv4Addr::new(10, 0, 0, 1));
-    assert_eq!(reparsed.hold_time_secs, 90);
+    assert_eq!(reparsed.hold_time_secs.get(), 90);
     assert_eq!(reparsed.peers.len(), 1);
     let saved = reparsed.peers.first().unwrap();
     assert_eq!(saved.addr, Some(Ipv4Addr::new(10, 0, 0, 5).into()));
-    assert_eq!(saved.asn, Some(65099));
+    assert_eq!(saved.asn, Asn::new(65099));
 }
 
 #[tokio::test]
@@ -1381,12 +1394,12 @@ async fn test_add_peer_saves_session_settings() {
 
     let saved = server.read_conf();
     let saved_peer = saved.find_peer("127.0.0.2".parse().unwrap()).unwrap();
-    assert_eq!(saved_peer.graceful_restart.restart_time, 90);
+    assert_eq!(saved_peer.graceful_restart.restart_time.get(), 90);
     assert_eq!(
         saved_peer.llgr,
         Some(LlgrConfig {
             enabled: true,
-            stale_time: Some(3600),
+            stale_time: StaleTime::new(3600),
             afi_safis: Some(vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]),
         })
     );
@@ -1812,7 +1825,7 @@ async fn test_apply_config_expected_hash() {
     let hash = server.client.apply_config(change.clone()).await.unwrap();
     assert_eq!(hash, current.hash);
     let mut asn_change = candidate.clone();
-    asn_change.asn = 65099;
+    asn_change.asn = Asn::new(65099).unwrap();
     let bad = ConfigChange {
         text: asn_change.to_conf_str().unwrap(),
         ..change.clone()
@@ -1849,7 +1862,7 @@ async fn test_commit_validation_failure_changes_nothing() {
 
     // ASN change parses fine but fails validation.
     let mut asn_change = before.clone();
-    asn_change.asn = 65099;
+    asn_change.asn = Asn::new(65099).unwrap();
     let result = server.apply_config(asn_change.to_conf_str().unwrap()).await;
     assert!(result.is_err(), "commit with changed asn must fail");
     assert_metric(&server, "ConfigReloadFailureCount", &[], &[]).await;
@@ -2573,7 +2586,7 @@ async fn test_ggsh_set_then_commit_persists() {
         name: "peer1".to_string(),
         items: lines([
             PeerStmt::Setting(Setting::Address("10.0.0.1".to_string())),
-            PeerStmt::Setting(Setting::RemoteAs(65002)),
+            PeerStmt::Setting(Setting::RemoteAs(Asn::new(65002).unwrap())),
             PeerStmt::Setting(Setting::NextHopSelf(true)),
             PeerStmt::Family(FamilyBlock {
                 afi: Afi::Ipv4,
@@ -2630,7 +2643,7 @@ async fn test_ggsh_set_then_commit_persists() {
     let added = after.peers.first().unwrap();
     assert_eq!(added.name, "peer1");
     assert_eq!(added.addr, Some(Ipv4Addr::new(10, 0, 0, 1).into()));
-    assert_eq!(added.asn, Some(65002));
+    assert_eq!(added.asn, Asn::new(65002));
     assert!(added.next_hop_self);
 
     // policy / prefix-list / family blocks now survive the round-trip.

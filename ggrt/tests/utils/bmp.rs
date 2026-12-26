@@ -31,6 +31,7 @@ use ggrt::bgp::peer::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES};
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::UpdateMessage;
+use ggrt::conf::bgp::Asn;
 use ggrt::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::io::AsyncReadExt;
@@ -41,7 +42,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct ExpectedPeerUp {
     pub local_addr: IpAddr,
     pub peer_addr: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     /// Expected remote port. If None, port is not checked (useful for active-active peering
     /// where the connection direction is non-deterministic).
@@ -52,7 +53,7 @@ pub struct ExpectedPeerUp {
 #[derive(Debug, Clone)]
 pub struct ExpectedStatistics {
     pub peer_addr: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub stats: Vec<(u16, u64)>,
 }
@@ -61,7 +62,7 @@ pub struct ExpectedStatistics {
 #[derive(Debug, Clone)]
 pub struct ExpectedPeerDown {
     pub peer_addr: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub reason: PeerDownReason,
 }
@@ -70,7 +71,7 @@ pub struct ExpectedPeerDown {
 #[derive(Debug, Clone)]
 pub struct ExpectedRouteMonitoring {
     pub peer_addr: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub peer_flags: u8,
     pub nlri: Vec<IpNetwork>,
@@ -130,7 +131,7 @@ fn parse_peer_header(body: &[u8]) -> PeerHeader {
         peer_distinguisher,
         peer_flags,
         peer_addr,
-        peer_as,
+        peer_as: Asn::new(peer_as).unwrap(),
         peer_bgp_id,
         timestamp_seconds,
         timestamp_microseconds,

@@ -57,6 +57,7 @@ pub(crate) mod test_helpers {
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
+    use crate::conf::bgp::Asn;
     use crate::net::{IpNetwork, Ipv4Net};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
@@ -116,7 +117,7 @@ pub(crate) mod test_helpers {
             origin: Origin::IGP,
             as_path: thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![100, 200],
+                asn_list: vec![Asn::new(100).unwrap(), Asn::new(200).unwrap()],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
             source: ebgp_source(peer_ip, bgp_id),
@@ -145,7 +146,7 @@ pub(crate) mod test_helpers {
             origin: Origin::IGP,
             as_path: thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![100, 200],
+                asn_list: vec![Asn::new(100).unwrap(), Asn::new(200).unwrap()],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
             source: ebgp_source(peer_ip, bgp_id),

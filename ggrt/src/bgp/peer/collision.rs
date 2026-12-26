@@ -445,6 +445,7 @@ mod tests {
     use crate::bgp::peer::fsm::BgpState;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::wire::msg_open::OpenMessage;
+    use crate::conf::bgp::{Asn, HoldTime};
     use std::net::Ipv4Addr;
 
     #[tokio::test]
@@ -477,7 +478,11 @@ mod tests {
 
         for (name, remote_id, remote_asn, expected) in cases {
             let peer = create_test_peer_with_state(BgpState::OpenSent).await;
-            let open = OpenMessage::new(remote_asn, 180, u32::from(remote_id));
+            let open = OpenMessage::new(
+                Asn::new(remote_asn).unwrap(),
+                HoldTime::default(),
+                u32::from(remote_id),
+            );
             assert_eq!(peer.local_wins_collision(&open), expected, "{}", name);
         }
     }

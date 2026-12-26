@@ -21,7 +21,7 @@ use crate::bgp::peer::outgoing::{
 use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::UpdateMessage;
-use crate::conf::bgp::{is_supported_family, PeerConfig};
+use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
 use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -238,7 +238,7 @@ impl BgpServer {
     pub(super) fn send_bmp_route_monitoring(
         &self,
         peer_ip: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         withdrawn: &[Withdrawal],
         announced: &[RoutePath],

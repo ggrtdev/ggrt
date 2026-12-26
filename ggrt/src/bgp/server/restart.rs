@@ -237,11 +237,12 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::peer::{BgpState, PeerCapabilities};
+    use crate::bgp::peer::{BgpState, PeerCapabilities, SessionNum};
     use crate::bgp::server::ops::ServerOp;
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
+    use crate::conf::bgp::{Asn, RestartTime};
     use crate::krib::{
         self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
@@ -279,7 +280,7 @@ mod tests {
     async fn test_selection_is_deferred() {
         let graceful_restart = |restart_state| {
             Some(GracefulRestartCapability {
-                restart_time: 120,
+                restart_time: RestartTime::default(),
                 restart_state,
                 families: vec![],
             })
@@ -302,7 +303,7 @@ mod tests {
         let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         for (name, graceful_restart, eor_received, deferral_secs, selected) in cases {
-            let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1));
+            let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1));
             config.selection_deferral_secs = deferral_secs;
             config.peers.push(PeerConfig {
                 addr: Some("10.0.0.1".parse().unwrap()),
@@ -315,7 +316,7 @@ mod tests {
 
             let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
             let mut peer = PeerInfo::new(false, peer_tx);
-            peer.conn.asn = Some(65000);
+            peer.conn.asn = Asn::new(65000);
             peer.conn.capabilities = Some(PeerCapabilities {
                 graceful_restart,
                 ..Default::default()
@@ -338,7 +339,7 @@ mod tests {
                 .handle_server_op(ServerOp::PeerStateChanged {
                     peer_ip,
                     state: BgpState::Established,
-                    session_num: 1,
+                    session_num: SessionNum(1),
                 })
                 .await;
             assert!(peer_rx.try_recv().is_err(), "{}: sent too early", name);

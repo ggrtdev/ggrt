@@ -14,6 +14,7 @@
 
 //! `originate` lines: static routes.
 
+use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{expect_word, parse_err, peek_kind, ParseError, Token, TokenKind};
 use crate::conf::lang_bgp::{parse_list, quote_word};
 use serde::{Deserialize, Serialize};
@@ -35,12 +36,13 @@ pub struct OriginateRoute {
     pub local_pref: Option<u32>,
     pub atomic_aggregate: bool,
     /// ASN and address.
-    pub aggregator: Option<(u32, Ipv4Addr)>,
-    pub communities: Vec<u32>,
+    pub aggregator: Option<(Asn, Ipv4Addr)>,
+    /// Kept as text, e.g. `65000:100`.
+    pub communities: Vec<String>,
     /// Kept as text, e.g. `rt:65000:1` or `0x...`.
     pub ext_communities: Vec<String>,
-    /// Global administrator and the two local data parts.
-    pub large_communities: Vec<(u32, u32, u32)>,
+    /// Kept as text, e.g. `65000:1:2`.
+    pub large_communities: Vec<String>,
     pub originator_id: Option<Ipv4Addr>,
     pub cluster_list: Vec<Ipv4Addr>,
     /// Name of a tunnel-set.
@@ -60,7 +62,7 @@ pub enum RouteOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsSegment {
     pub segment_type: AsSegmentType,
-    pub asns: Vec<u32>,
+    pub asns: Vec<Asn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,18 +116,9 @@ impl fmt::Display for OriginateRoute {
         if let Some((asn, addr)) = &self.aggregator {
             write!(f, " aggregator {}:{}", asn, addr)?;
         }
-        write_list(f, "community", &self.communities, |value| {
-            format!("{}:{}", value >> 16, value & 0xFFFF)
-        })?;
-        write_list(f, "ext-community", &self.ext_communities, |value| {
-            value.clone()
-        })?;
-        write_list(
-            f,
-            "large-community",
-            &self.large_communities,
-            |(ga, ld1, ld2)| format!("{}:{}:{}", ga, ld1, ld2),
-        )?;
+        write_list(f, "community", &self.communities, String::clone)?;
+        write_list(f, "ext-community", &self.ext_communities, String::clone)?;
+        write_list(f, "large-community", &self.large_communities, String::clone)?;
         if let Some(id) = &self.originator_id {
             write!(f, " originator-id {}", id)?;
         }
@@ -207,7 +200,7 @@ fn parse_as_path(text: &str) -> Result<Vec<AsSegment>, String> {
                 digits.push(digit);
                 chars.next();
             }
-            let asn: u32 = digits.parse().map_err(|_| invalid("ASN out of range"))?;
+            let asn: Asn = digits.parse().map_err(|_| invalid("ASN out of range"))?;
             let in_sequence = open.is_none()
                 && segments
                     .last()
@@ -229,30 +222,15 @@ fn parse_as_path(text: &str) -> Result<Vec<AsSegment>, String> {
     Ok(segments)
 }
 
-/// `AA:NN` or a decimal value.
-fn parse_comm(value: &str) -> Option<u32> {
-    if let Ok(number) = value.parse::<u32>() {
-        return Some(number);
-    }
-    let (high, low) = value.split_once(':')?;
-    let high = high.parse::<u16>().ok()?;
-    let low = low.parse::<u16>().ok()?;
-    Some((high as u32) << 16 | low as u32)
-}
-
-/// `GA:LD1:LD2`.
-fn parse_large_comm(value: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = value.split(':').map(|part| part.parse::<u32>().ok());
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(Some(ga)), Some(Some(ld1)), Some(Some(ld2)), None) => Some((ga, ld1, ld2)),
-        _ => None,
-    }
-}
-
 /// `<asn>:<ipv4>`.
-fn parse_aggregator(value: &str) -> Option<(u32, Ipv4Addr)> {
+fn parse_aggregator(value: &str) -> Option<(Asn, Ipv4Addr)> {
     let (asn, addr) = value.split_once(':')?;
     Some((asn.parse().ok()?, addr.parse().ok()?))
+}
+
+/// The items of a comma-separated list, as text.
+fn split_list(value: &str) -> Vec<String> {
+    value.split(',').map(str::to_string).collect()
 }
 
 /// Consume the body of an `originate <prefix> nexthop <addr> [<attribute>
@@ -316,16 +294,9 @@ pub(super) fn parse_originate_setting(
             "med" => route.med = Some(value.parse().map_err(|_| invalid())?),
             "local-pref" => route.local_pref = Some(value.parse().map_err(|_| invalid())?),
             "aggregator" => route.aggregator = Some(parse_aggregator(&value).ok_or_else(invalid)?),
-            "community" => {
-                route.communities = parse_list(&value, parse_comm).ok_or_else(invalid)?
-            }
-            "ext-community" => {
-                route.ext_communities = value.split(',').map(str::to_string).collect()
-            }
-            "large-community" => {
-                route.large_communities =
-                    parse_list(&value, parse_large_comm).ok_or_else(invalid)?
-            }
+            "community" => route.communities = split_list(&value),
+            "ext-community" => route.ext_communities = split_list(&value),
+            "large-community" => route.large_communities = split_list(&value),
             "originator-id" => route.originator_id = Some(value.parse().map_err(|_| invalid())?),
             "cluster-list" => {
                 route.cluster_list =
@@ -389,7 +360,7 @@ service bgp {
     fn test_as_path_round_trip() {
         let seg = |segment_type, asns: &[u32]| AsSegment {
             segment_type,
-            asns: asns.to_vec(),
+            asns: asns.iter().map(|asn| Asn::new(*asn).unwrap()).collect(),
         };
         let cases = vec![
             ("", vec![]),
@@ -433,9 +404,6 @@ service bgp {
             ("as-path \"65001 x\"", "unexpected character"),
             ("as-path 4294967296", "ASN out of range"),
             ("aggregator 65001", "invalid aggregator"),
-            ("community 65536:1", "invalid community"),
-            ("community 1:2,x", "invalid community"),
-            ("large-community 1:2", "invalid large-community"),
             ("originator-id ::1", "invalid originator-id"),
             ("cluster-list 1.1.1", "invalid cluster-list"),
         ];

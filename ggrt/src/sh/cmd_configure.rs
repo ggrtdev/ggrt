@@ -367,6 +367,7 @@ pub(crate) mod tests {
         apply_set_peer, apply_set_telemetry_json, apply_set_telemetry_prometheus,
         apply_set_telemetry_prometheus_listen, apply_set_top,
     };
+    use ggrt::conf::bgp::Asn;
     use ggrt::conf::lang_bgp::Setting;
     use ggrt::conf::lang_bgp::{BgpKey, PeerKey};
     use std::collections::HashMap;
@@ -419,7 +420,7 @@ pub(crate) mod tests {
         let body = shell.candidate.as_ref().unwrap().config.bgp().unwrap();
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(65001)));
+            .any(|setting| setting == &Setting::Asn(Asn::new(65001).unwrap())));
 
         // Pop Configure -> Root: the candidate and its edits are dropped.
         assert_eq!(shell.exit_level(), None);

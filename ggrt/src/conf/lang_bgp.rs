@@ -44,6 +44,8 @@ pub use crate::conf::lang_bgp_telemetry::*;
 pub use crate::conf::lang_bgp_tunnel::*;
 
 use crate::conf::bgp::PeerAddr;
+use crate::conf::bgp_asn::Asn;
+use crate::conf::bgp_timer::HoldTime;
 use crate::conf::lang::{
     expect_open_brace, expect_word, finish_statement, parse_err, parse_items, skip_newlines, stmts,
     stmts_mut, take_word, write_block, Item, ParseError, Token,
@@ -283,18 +285,18 @@ impl BgpServiceBody {
 /// Boolean settings (next-hop-self, passive, etc.) take "true" or "false".
 #[derive(Debug, Clone, PartialEq)]
 pub enum Setting {
-    Asn(u32),
+    Asn(Asn),
     RouterId(Ipv4Addr),
     ListenAddr(String),
     LogLevel(String),
-    HoldTime(u16),
+    HoldTime(HoldTime),
     ConnectRetry(u64),
     ClusterId(Ipv4Addr),
     SysName(String),
     SysDescr(String),
     EnhancedRrStaleTtl(u64),
     Address(String),
-    RemoteAs(u32),
+    RemoteAs(Asn),
     Port(u16),
     Md5KeyFile(String),
     TtlMin(u8),
@@ -1096,7 +1098,7 @@ service bgp {
         let body = root.bgp().unwrap();
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(65001)));
+            .any(|setting| setting == &Setting::Asn(Asn::new(65001).unwrap())));
         assert!(body
             .settings()
             .any(|setting| setting == &Setting::RouterId("1.1.1.1".parse().unwrap())));
@@ -1108,7 +1110,7 @@ service bgp {
             .any(|setting| setting == &Setting::LogLevel("debug".to_string())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(90)));
+            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(90).unwrap())));
         assert!(body
             .settings()
             .any(|setting| setting == &Setting::ConnectRetry(10)));
@@ -1158,7 +1160,7 @@ service bgp {
 
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(4242423930)));
+            .any(|setting| setting == &Setting::Asn(Asn::new(4242423930).unwrap())));
         assert_eq!(body.peers().count(), 1);
         assert!(body.settings().any(|setting| setting
             == &Setting::Originate(Box::new(OriginateRoute {
@@ -1179,7 +1181,7 @@ service bgp {
     #[test]
     fn test_setting_parse_ok() {
         let cases = vec![
-            ("asn", Some("65001"), Setting::Asn(65001)),
+            ("asn", Some("65001"), Setting::Asn(Asn::new(65001).unwrap())),
             (
                 "router-id",
                 Some("1.2.3.4"),
@@ -1199,7 +1201,11 @@ service bgp {
                 Some("2001:db8::1"),
                 Setting::LocalAddr("2001:db8::1".parse().unwrap()),
             ),
-            ("hold-time", Some("90"), Setting::HoldTime(90)),
+            (
+                "hold-time",
+                Some("90"),
+                Setting::HoldTime(HoldTime::new(90).unwrap()),
+            ),
             ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
             ("passive", Some("false"), Setting::Passive(false)),
             ("rr-client", Some("true"), Setting::RrClient(true)),
@@ -1255,6 +1261,13 @@ service bgp {
             ("asn", None, "asn requires a value"),
             ("asn", Some("true"), "invalid asn 'true'"),
             ("asn", Some("foo"), "invalid asn 'foo'"),
+            ("asn", Some("0"), "invalid asn '0': AS 0 is reserved"),
+            ("remote-as", Some("0"), "invalid remote-as '0'"),
+            (
+                "hold-time",
+                Some("2"),
+                "invalid hold-time '2': must be 0 or at least 3",
+            ),
             ("router-id", Some("300.0.0.0"), "invalid router-id"),
             ("port", Some("99999"), "invalid port"),
             ("next-hop-self", Some("yes"), "invalid next-hop-self 'yes'"),

@@ -17,7 +17,7 @@ use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::server::{Error, PolicyDirection, ResetType, Server, Table};
 use crate::bgp::table::RouteKey;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{PeerAddr, RpkiCacheConfig, TransportType};
+use crate::conf::bgp::{Asn, PeerAddr, RpkiCacheConfig, TransportType};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, SocketAddr};
 use tokio_stream::StreamExt;
@@ -254,7 +254,7 @@ impl BgpService for BgpGrpcService {
         let proto_peer = ProtoPeer {
             name: peer.name.clone(),
             addr: peer.addr.clone(),
-            asn: peer.asn.unwrap_or(0), // 0 for peers still in handshake
+            asn: peer.asn.map_or(0, Asn::get), // 0 for peers still in handshake
             state: to_proto_state(peer.state),
             admin_state: to_proto_admin_state(peer.admin_state),
             import_policies: peer.import_policies.clone(),

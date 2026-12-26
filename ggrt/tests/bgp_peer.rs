@@ -27,6 +27,7 @@ use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
+use ggrt::conf::bgp::{Asn, RestartTime};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -2106,7 +2107,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: true,
-                restart_time: 120,
+                restart_time: RestartTime::default(),
             },
             ..Default::default()
         })
@@ -2160,7 +2161,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
     // Server should accept the new connection (trigger GR, close old)
     // Read server's OPEN on new connection
     let open = reconnecting_peer.read_open().await;
-    assert_eq!(open.asn as u32, 65001);
+    assert_eq!(open.asn, Asn::new(65001).unwrap());
 
     // Complete handshake on new connection
     reconnecting_peer
@@ -2202,7 +2203,7 @@ async fn test_reject_incoming_when_established_no_gr() {
             port: peer_port,
             graceful_restart: ggrt::conf::bgp::GracefulRestartConfig {
                 enabled: false,
-                restart_time: 0,
+                restart_time: RestartTime::new(0).unwrap(),
             },
             ..Default::default()
         })
@@ -2295,7 +2296,7 @@ async fn test_large_asn_requires_4byte_capability() {
     // Server will send AS_TRANS (23456) in wire format but also capability 65 with real ASN
     let msg = peer.read_open().await;
     // The parsed OPEN contains the real ASN from capability 65
-    assert_eq!(msg.asn, large_asn);
+    assert_eq!(msg.asn, Asn::new(large_asn).unwrap());
 
     // OLD speaker sends OPEN without capability 65 (no optional parameters)
     // This simulates an OLD BGP speaker that doesn't understand 4-byte ASNs
@@ -2444,7 +2445,7 @@ async fn test_graceful_session_shutdown_receiver() {
     // Send a route WITH GRACEFUL_SHUTDOWN community
     let nlri_with_gshut = &[24u8, 10, 1, 0]; // 10.1.0.0/24
     let update_gshut =
-        build_ebgp_update_with_comms(65002, nh, &[comm::GRACEFUL_SHUTDOWN], nlri_with_gshut);
+        build_ebgp_update_with_comms(65002, nh, &[comm::GRACEFUL_SHUTDOWN.0], nlri_with_gshut);
     peer.send_raw(&update_gshut).await;
 
     // Send a route WITHOUT GRACEFUL_SHUTDOWN community
@@ -2464,7 +2465,7 @@ async fn test_graceful_session_shutdown_receiver() {
                     peer_addr: peer.addr.clone(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(0),
-                    communities: vec![comm::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN.0],
                     ..Default::default()
                 },
             ),
@@ -2523,7 +2524,7 @@ async fn test_graceful_session_shutdown_initiator() {
                 "10.0.0.0/24",
                 PathParams {
                     local_pref: Some(0),
-                    communities: vec![comm::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN.0],
                     ..PathParams::from_peer(&server1)
                 },
             )],
@@ -2586,7 +2587,7 @@ async fn test_dynamic_graceful_shutdown_toggle() {
         .set_peer_graceful_shutdown(server2.addr.to_string(), true)
         .await
         .unwrap();
-    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN], 0)])]).await;
+    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN.0], 0)])]).await;
 
     server1
         .client
@@ -2839,6 +2840,7 @@ async fn test_bare_open_ignores_peer_capabilities() {
         .unwrap()
         .into_iter()
         .flat_map(|segment| segment.asn_list)
+        .map(u32::from)
         .collect();
     assert_eq!(asns, vec![65001]);
 }

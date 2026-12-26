@@ -35,11 +35,13 @@ mod utils;
 pub use route_generator::calculate_expected_best_paths;
 
 use ggrt::bgp::table::{Path, PathAttrs, RouteSource};
+use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat};
 use ggrt::bgp::wire::msg_keepalive::KeepaliveMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, Origin};
+use ggrt::conf::bgp::{Asn, HoldTime};
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -53,11 +55,11 @@ pub async fn bgp_handshake(
     local_asn: u16,
     local_router_id: Ipv4Addr,
     peer_asn: u16,
-    hold_time: u16,
+    hold_time: HoldTime,
 ) -> io::Result<()> {
     // Send OPEN with Four-Octet ASN capability (RFC 6793)
     let open = OpenMessage::with_four_octet_asn_capability(
-        local_asn.into(),
+        Asn::new(local_asn.into()).unwrap(),
         hold_time,
         u32::from(local_router_id),
     );
@@ -85,7 +87,7 @@ pub async fn bgp_handshake(
 
     match msg {
         BgpMessage::Open(peer_open) => {
-            if peer_open.asn != peer_asn as u32 {
+            if peer_open.asn != Asn::new(peer_asn as u32).unwrap() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Expected ASN {}, got {}", peer_asn, peer_open.asn),
@@ -168,7 +170,10 @@ pub fn create_update_message(
     } else {
         vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
-            asn_list: as_path.iter().map(|&asn| asn as u32).collect(),
+            asn_list: as_path
+                .iter()
+                .map(|asn| Asn::new(u32::from(*asn)).unwrap())
+                .collect(),
         }]
     };
 
@@ -181,7 +186,7 @@ pub fn create_update_message(
         med,
         atomic_aggregate: false,
         aggregator: None,
-        communities: comms.into(),
+        communities: comms.into_iter().map(Community).collect(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),
@@ -221,7 +226,7 @@ pub fn transform_path_for_ebgp_export(
             let first_segment = &attrs.as_path[0];
             if first_segment.segment_type == AsPathSegmentType::AsSequence {
                 // Prepend to existing AS_SEQUENCE
-                let mut new_asn_list = vec![local_asn as u32];
+                let mut new_asn_list = vec![Asn::new(local_asn.into()).unwrap()];
                 new_asn_list.extend_from_slice(&first_segment.asn_list);
                 attrs.as_path[0] = AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
@@ -231,7 +236,7 @@ pub fn transform_path_for_ebgp_export(
                 // Create new AS_SEQUENCE with local ASN
                 let mut new_segments = vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![local_asn as u32],
+                    asn_list: vec![Asn::new(local_asn.into()).unwrap()],
                 }];
                 new_segments.extend_from_slice(&attrs.as_path);
                 attrs.as_path = new_segments.into();
@@ -240,7 +245,7 @@ pub fn transform_path_for_ebgp_export(
             // Empty AS_PATH, create new segment
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![local_asn as u32],
+                asn_list: vec![Asn::new(local_asn.into()).unwrap()],
             }];
         }
 
@@ -278,12 +283,16 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
                     AsPathSegmentType::AsSequence
                 }
             };
-            AsPathSegment {
+            Ok(AsPathSegment {
                 segment_type,
-                asn_list: seg.asns.clone(),
-            }
+                asn_list: seg
+                    .asns
+                    .iter()
+                    .map(|asn| Asn::try_from(*asn))
+                    .collect::<Result<_, _>>()?,
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     // Parse next hop
     let nh: Ipv4Addr = proto_path
@@ -308,7 +317,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
     };
 
     // Convert communities
-    let comms: Vec<u32> = proto_path.communities.clone();
+    let comms = proto_path.communities.clone();
 
     Ok(Path::new(PathAttrs {
         origin,
@@ -319,7 +328,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         med: proto_path.med,
         atomic_aggregate: proto_path.atomic_aggregate,
         aggregator: None,
-        communities: comms.into(),
+        communities: comms.into_iter().map(Community).collect(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),

@@ -15,10 +15,11 @@
 use super::metrics::MetricsSnapshot;
 use super::{AdminState, BgpServer, BmpPeerStats, ConnectionInfo};
 use crate::bgp::log::info;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::rpki::vrp::Vrp;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::conf::bgp::{Asn, StaleTime};
 use crate::telemetry::MetricRecord;
 use std::net::IpAddr;
 use std::time::Instant;
@@ -30,11 +31,11 @@ pub enum ServerOp {
         peer_ip: IpAddr,
         state: BgpState,
         /// The peer task's session number.
-        session_num: u64,
+        session_num: SessionNum,
     },
     PeerHandshakeComplete {
         peer_ip: IpAddr,
-        asn: u32,
+        asn: Asn,
     },
     /// Connection info sent when peer establishes
     PeerConnectionInfo {
@@ -82,7 +83,7 @@ pub enum ServerOp {
     GracefulRestartTimerExpired {
         peer_ip: IpAddr,
         /// RFC 9494: LLGR-capable AFI/SAFIs and their stale times from peer capability
-        llgr_afi_safis: Vec<(AfiSafi, u32)>,
+        llgr_afi_safis: Vec<(AfiSafi, StaleTime)>,
     },
     /// RFC 9494: Long-Lived Graceful Restart stale timer expired for a peer's AFI/SAFI
     LlgrTimerExpired {

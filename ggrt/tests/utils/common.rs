@@ -29,7 +29,7 @@ use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_comm, u64_to_proto_ext
 use ggrt::bgp::grpc::{BgpClient, BgpGrpcService};
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::Server;
-use ggrt::conf::bgp::BgpConfig;
+use ggrt::conf::bgp::{Asn, BgpConfig, HoldTime};
 use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
@@ -62,9 +62,9 @@ pub fn bgp_config(
     router_id: Ipv4Addr,
     hold_time_secs: u16,
 ) -> BgpConfig {
-    BgpConfig::new(asn, router_id)
+    BgpConfig::new(Asn::new(asn).unwrap(), router_id)
         .with_listen_addr(listen_addr.parse().unwrap())
-        .with_hold_time(hold_time_secs)
+        .with_hold_time(HoldTime::new(hold_time_secs).unwrap())
 }
 
 /// Extract the IP prefix string from a Route's key. Panics if not an IP route.
@@ -95,7 +95,7 @@ pub struct TestServer {
     /// In-process handle to the same server.
     pub bgp: Server,
     pub bgp_port: u16,
-    pub asn: u32,
+    pub asn: Asn,
     pub addr: std::net::IpAddr, // IP address the server is bound to (no port)
     pub config: BgpConfig,
     /// Captures every metric this server emits.
@@ -171,7 +171,7 @@ impl TestServer {
             name: self.addr.to_string(),
             addr: self.addr.to_string(),
             asn: if state == BgpState::Established {
-                self.asn
+                self.asn.get()
             } else {
                 0
             },
@@ -306,7 +306,7 @@ impl PathParams {
         PathParams {
             next_hop: peer.addr.to_string(),
             peer_addr: peer.addr.to_string(),
-            as_path: vec![as_sequence(vec![peer.asn])],
+            as_path: vec![as_sequence(vec![peer.asn.get()])],
             local_pref: Some(100),
             ..Default::default()
         }

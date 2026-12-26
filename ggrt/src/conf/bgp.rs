@@ -13,12 +13,14 @@
 // limitations under the License.
 
 pub use crate::conf::bgp_afi::*;
+pub use crate::conf::bgp_asn::*;
 pub use crate::conf::bgp_peer::*;
 pub use crate::conf::bgp_policy::*;
+pub use crate::conf::bgp_timer::*;
 
 use crate::conf::bgp_peer::{
     default_enhanced_rr_stale_ttl, default_selection_deferral_time, llgr_block, llgr_config,
-    peer_config_from_block, validate_llgr_stale_time,
+    peer_config_from_block,
 };
 use crate::conf::bgp_policy::{
     as_path_set_block_to_config, community_set_block_to_config, ext_community_set_block_to_config,
@@ -45,12 +47,6 @@ impl From<Safi> for u8 {
         safi as u8
     }
 }
-
-/// Largest Restart Time, 12 bits (RFC 4724).
-pub(super) const MAX_GR_RESTART_TIME: u16 = 4095;
-
-/// Largest Long-lived Stale Time, 24 bits (RFC 9494).
-pub(super) const MAX_LLGR_STALE_TIME: u32 = 0xFFFFFF;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct BmpConfig {
@@ -200,12 +196,12 @@ fn default_prometheus_max_connection_age() -> u64 {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct BgpConfig {
-    pub asn: u32,
+    pub asn: Asn,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
     pub router_id: Ipv4Addr,
-    #[serde(default = "default_hold_time")]
-    pub hold_time_secs: u16,
+    #[serde(default)]
+    pub hold_time_secs: HoldTime,
     #[serde(default = "default_connect_retry_time")]
     pub connect_retry_secs: u64,
     #[serde(default)]
@@ -260,13 +256,6 @@ fn default_listen_addr() -> String {
     "0.0.0.0:179".to_string()
 }
 
-/// RFC 4271 Section 4.2: Hold Time is 0 or at least 3 seconds.
-pub const MIN_HOLD_TIME_SECS: u16 = 3;
-
-fn default_hold_time() -> u16 {
-    180
-}
-
 fn default_connect_retry_time() -> u64 {
     30
 }
@@ -278,7 +267,7 @@ fn default_log_level() -> String {
 impl BgpConfig {
     /// A config with defaults for everything but the local ASN and router ID:
     /// listen on 0.0.0.0:179, hold time 180s, no peers.
-    pub fn new(asn: u32, router_id: Ipv4Addr) -> Self {
+    pub fn new(asn: Asn, router_id: Ipv4Addr) -> Self {
         BgpConfig {
             asn,
             router_id,
@@ -291,8 +280,8 @@ impl BgpConfig {
         self
     }
 
-    pub fn with_hold_time(mut self, secs: u16) -> Self {
-        self.hold_time_secs = secs;
+    pub fn with_hold_time(mut self, hold_time: HoldTime) -> Self {
+        self.hold_time_secs = hold_time;
         self
     }
 
@@ -365,9 +354,6 @@ impl BgpConfig {
 
     /// Validate peers and the BMP, RPKI and Prometheus addresses.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(llgr) = &self.llgr {
-            validate_llgr_stale_time(llgr)?;
-        }
         if let Some(word) = self.words().find(|word| !is_printable_word(word)) {
             return Err(format!(
                 "{:?} can't contain '\"' or control characters",
@@ -499,12 +485,6 @@ impl BgpConfig {
         if !has_router_id {
             return Err("missing required field 'router-id'".to_string());
         }
-        if (1..MIN_HOLD_TIME_SECS).contains(&config.hold_time_secs) {
-            return Err(format!(
-                "hold-time must be 0 or at least {}, got {}",
-                MIN_HOLD_TIME_SECS, config.hold_time_secs
-            ));
-        }
         // RFC 6286 2.2: a zero BGP Identifier is rejected by every peer
         if config.router_id.is_unspecified() {
             return Err("router-id must not be 0.0.0.0".to_string());
@@ -578,10 +558,10 @@ impl BgpConfig {
 impl Default for BgpConfig {
     fn default() -> Self {
         BgpConfig {
-            asn: 65000,
+            asn: Asn::DEFAULT,
             listen_addr: "0.0.0.0:179".to_string(),
             router_id: Ipv4Addr::new(1, 1, 1, 1),
-            hold_time_secs: default_hold_time(),
+            hold_time_secs: HoldTime::default(),
             connect_retry_secs: default_connect_retry_time(),
             peers: Vec::new(),
             bmp_servers: Vec::new(),
@@ -626,7 +606,7 @@ impl BgpConfig {
         if self.log_level != default_log_level() {
             settings.push(Setting::LogLevel(self.log_level.clone()));
         }
-        if self.hold_time_secs != default_hold_time() {
+        if self.hold_time_secs != HoldTime::default() {
             settings.push(Setting::HoldTime(self.hold_time_secs));
         }
         if self.connect_retry_secs != default_connect_retry_time() {
@@ -882,6 +862,7 @@ impl From<PeerAddr> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::bgp::Asn;
     use crate::conf::lang_bgp::{AsSegment, AsSegmentType, RouteOrigin};
 
     #[test]
@@ -1044,9 +1025,9 @@ service bgp {
         // Populate every optional scalar setting on BgpConfig and PeerConfig
         // (the ones the basic round-trip test doesn't exercise) and verify
         // they survive to_conf_str -> from_conf_str unchanged.
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.sys_name = Some("test-router".to_string());
         config.sys_descr = Some("test-build".to_string());
         config.enhanced_rr_stale_ttl = Some(120);
@@ -1055,7 +1036,7 @@ service bgp {
         config
             .insert_peer(PeerConfig {
                 addr: Some(Ipv4Addr::new(10, 0, 0, 1).into()),
-                asn: Some(65002),
+                asn: Asn::new(65002),
                 delay_open_time_secs: Some(2),
                 idle_hold_time_secs: Some(60),
                 damp_peer_oscillations: false,
@@ -1131,20 +1112,20 @@ service bgp {
             as_path: vec![
                 AsSegment {
                     segment_type: AsSegmentType::Sequence,
-                    asns: vec![65010, 65020],
+                    asns: vec![Asn::new(65010).unwrap(), Asn::new(65020).unwrap()],
                 },
                 AsSegment {
                     segment_type: AsSegmentType::Set,
-                    asns: vec![65030, 65040],
+                    asns: vec![Asn::new(65030).unwrap(), Asn::new(65040).unwrap()],
                 },
             ],
             med: Some(50),
             local_pref: Some(200),
             atomic_aggregate: true,
-            aggregator: Some((65010, Ipv4Addr::new(1, 1, 1, 1))),
-            communities: vec![65000 << 16 | 100, 0xFFFFFF01],
+            aggregator: Some((Asn::new(65010).unwrap(), Ipv4Addr::new(1, 1, 1, 1))),
+            communities: vec!["65000:100".to_string(), "65535:65281".to_string()],
             ext_communities: vec!["rt:65000:1".to_string()],
-            large_communities: vec![(65000, 1, 2)],
+            large_communities: vec!["65000:1:2".to_string()],
             originator_id: Some(Ipv4Addr::new(1, 1, 1, 1)),
             cluster_list: vec![Ipv4Addr::new(2, 2, 2, 2), Ipv4Addr::new(3, 3, 3, 3)],
             tunnel_encap: Some("edge-tunnels".to_string()),
@@ -1229,25 +1210,25 @@ service bgp {
 
     #[test]
     fn test_config_new() {
-        let config = BgpConfig::new(65100, Ipv4Addr::new(192, 168, 1, 1))
+        let config = BgpConfig::new(Asn::new(65100).unwrap(), Ipv4Addr::new(192, 168, 1, 1))
             .with_listen_addr("192.168.1.1:179".parse().unwrap());
-        assert_eq!(config.asn, 65100);
+        assert_eq!(config.asn, Asn::new(65100).unwrap());
         assert_eq!(config.listen_addr, "192.168.1.1:179");
         assert_eq!(config.router_id, Ipv4Addr::new(192, 168, 1, 1));
-        assert_eq!(config.hold_time_secs, 180);
+        assert_eq!(config.hold_time_secs.get(), 180);
     }
 
     #[test]
     fn test_config_default() {
         let config = BgpConfig::default();
-        assert_eq!(config.asn, 65000);
+        assert_eq!(config.asn, Asn::new(65000).unwrap());
         assert_eq!(config.listen_addr, "0.0.0.0:179");
         assert_eq!(config.router_id, Ipv4Addr::new(1, 1, 1, 1));
     }
 
     #[test]
     fn test_cluster_id() {
-        let mut config = BgpConfig::new(65000, Ipv4Addr::new(10, 0, 0, 1));
+        let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(10, 0, 0, 1));
         assert_eq!(config.cluster_id(), Ipv4Addr::new(10, 0, 0, 1));
         config.cluster_id = Some(Ipv4Addr::new(1, 2, 3, 4));
         assert_eq!(config.cluster_id(), Ipv4Addr::new(1, 2, 3, 4));
@@ -1255,7 +1236,7 @@ service bgp {
 
     #[test]
     fn test_bgp_config_validate() {
-        let base = || BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1));
+        let base = || BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1));
         let cases: Vec<(&str, BgpConfig, Option<&str>)> = vec![
             ("default", base(), None),
             (
@@ -1320,33 +1301,6 @@ service bgp {
                 },
                 Some("prometheus idle-timeout must be at least 1"),
             ),
-            (
-                "restart time over 12 bits",
-                BgpConfig {
-                    peers: vec![PeerConfig {
-                        addr: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
-                        graceful_restart: GracefulRestartConfig {
-                            enabled: true,
-                            restart_time: 4096,
-                        },
-                        ..Default::default()
-                    }],
-                    ..base()
-                },
-                Some("restart_time 4096 exceeds 12-bit maximum"),
-            ),
-            (
-                "stale time over 24 bits",
-                BgpConfig {
-                    llgr: Some(LlgrConfig {
-                        enabled: true,
-                        stale_time: Some(0x100_0000),
-                        afi_safis: None,
-                    }),
-                    ..base()
-                },
-                Some("stale_time 16777216 exceeds 24-bit maximum"),
-            ),
         ];
         for (name, config, want_err) in cases {
             match (config.validate(), want_err) {
@@ -1375,11 +1329,11 @@ service bgp {
   connect-retry 10
 }";
         let config = BgpConfig::from_conf_str(input).unwrap();
-        assert_eq!(config.asn, 65001);
+        assert_eq!(config.asn, Asn::new(65001).unwrap());
         assert_eq!(config.router_id, Ipv4Addr::new(1, 1, 1, 1));
         assert_eq!(config.listen_addr, "127.0.0.1:179");
         assert_eq!(config.log_level, "debug");
-        assert_eq!(config.hold_time_secs, 90);
+        assert_eq!(config.hold_time_secs.get(), 90);
         assert_eq!(config.connect_retry_secs, 10);
     }
 
@@ -1400,7 +1354,7 @@ service bgp {
             );
             let parsed = BgpConfig::from_conf_str(&input)
                 .ok()
-                .map(|config| config.hold_time_secs);
+                .map(|config| config.hold_time_secs.get());
             assert_eq!(parsed, expected, "hold-time {hold_time}");
         }
     }
@@ -1413,10 +1367,10 @@ service bgp {
   router-id 2.2.2.2
 }";
         let config = BgpConfig::from_conf_str(input).unwrap();
-        assert_eq!(config.asn, 65001);
+        assert_eq!(config.asn, Asn::new(65001).unwrap());
         assert_eq!(config.router_id, Ipv4Addr::new(2, 2, 2, 2));
         assert_eq!(config.listen_addr, "0.0.0.0:179");
-        assert_eq!(config.hold_time_secs, 180);
+        assert_eq!(config.hold_time_secs.get(), 180);
     }
 
     #[test]
@@ -1444,13 +1398,13 @@ service bgp {
   }
 }";
         let config = BgpConfig::from_conf_str(input).unwrap();
-        assert_eq!(config.asn, 4242423930);
+        assert_eq!(config.asn, Asn::new(4242423930).unwrap());
         assert_eq!(config.peers.len(), 2);
 
         let peer1 = config.find_peer("fe80::ade0".parse().unwrap()).unwrap();
         assert_eq!(peer1.name, "peer1");
         assert_eq!(peer1.addr, Some("fe80::ade0%peer1-us3".parse().unwrap()));
-        assert_eq!(peer1.asn, Some(4242423914));
+        assert_eq!(peer1.asn, Asn::new(4242423914));
         assert_eq!(peer1.md5_key_file.as_deref(), Some("/etc/bgp/peer1.key"));
         assert!(peer1.next_hop_self);
         assert_eq!(peer1.port, 1179);
@@ -1460,7 +1414,7 @@ service bgp {
         assert_eq!(upstream.name, "upstream");
         assert_eq!(upstream.addr, Some(Ipv4Addr::new(10, 0, 0, 1).into()));
         assert_eq!(upstream.local_addr, Some("10.0.0.2".parse().unwrap()));
-        assert_eq!(upstream.asn, Some(65000));
+        assert_eq!(upstream.asn, Asn::new(65000));
         assert!(upstream.passive_mode);
         assert!(upstream.rr_client);
     }

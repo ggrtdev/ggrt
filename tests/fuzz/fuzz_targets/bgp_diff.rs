@@ -171,7 +171,10 @@ fuzz_target!(|data: &[u8]| {
                     AsPathSegmentType::AsConfedSequence => 3,
                     AsPathSegmentType::AsConfedSet => 4,
                 };
-                (kind, seg.asn_list.clone())
+                (
+                    kind,
+                    seg.asn_list.iter().map(|asn| asn.get()).collect::<Vec<_>>(),
+                )
             })
             .collect::<Vec<_>>()
     });
@@ -236,7 +239,11 @@ fuzz_target!(|data: &[u8]| {
     }
     differ(
         "communities",
-        ggrt.comms().unwrap_or_default(),
+        ggrt.comms()
+            .unwrap_or_default()
+            .iter()
+            .map(|comm| comm.0)
+            .collect::<Vec<_>>(),
         kit_communities,
         body,
     );

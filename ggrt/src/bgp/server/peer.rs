@@ -406,7 +406,7 @@ impl BgpServer {
 mod tests {
     use super::*;
     use crate::bgp::server::test_helpers::{make_server, peer_info};
-    use crate::conf::bgp::PeerAddr;
+    use crate::conf::bgp::{Asn, PeerAddr};
     use crate::krib::{
         start as start_krib, InterfaceIndex, InterfaceInfo, MemoryKernel, RouteInstall,
     };
@@ -474,7 +474,7 @@ mod tests {
                 server.peers.insert(addr.ip(), peer_info());
                 server
                     .config
-                    .insert_peer(PeerConfig::new(addr, 65001))
+                    .insert_peer(PeerConfig::new(addr, Asn::new(65001).unwrap()))
                     .unwrap();
             }
             assert_eq!(

@@ -96,14 +96,16 @@ impl Message for PeerUpMessage {
 mod tests {
     use super::*;
     use crate::bgp::bmp::utils::test_peer_header;
+    use crate::conf::bgp::{Asn, HoldTime};
     use std::net::Ipv4Addr;
 
     #[test]
     fn test_peer_up_message() {
         use crate::bgp::wire::msg_open::OpenMessage;
 
-        let sent_open = OpenMessage::new(65000, 180, 0x0a000001);
-        let received_open = OpenMessage::new(65001, 180, 0x01010101);
+        let sent_open = OpenMessage::new(Asn::new(65000).unwrap(), HoldTime::default(), 0x0a000001);
+        let received_open =
+            OpenMessage::new(Asn::new(65001).unwrap(), HoldTime::default(), 0x01010101);
 
         let msg = PeerUpMessage::new(
             test_peer_header(),
@@ -124,8 +126,9 @@ mod tests {
     fn test_peer_up_message_with_info() {
         use crate::bgp::wire::msg_open::OpenMessage;
 
-        let sent_open = OpenMessage::new(65000, 180, 0x0a000001);
-        let received_open = OpenMessage::new(65001, 180, 0x01010101);
+        let sent_open = OpenMessage::new(Asn::new(65000).unwrap(), HoldTime::default(), 0x0a000001);
+        let received_open =
+            OpenMessage::new(Asn::new(65001).unwrap(), HoldTime::default(), 0x01010101);
 
         let msg = PeerUpMessage::new(
             test_peer_header(),

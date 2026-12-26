@@ -22,6 +22,7 @@ use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_update::UpdateMessage;
+use crate::conf::bgp::StaleTime;
 use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
 use tokio::task::JoinHandle;
@@ -61,12 +62,12 @@ impl Peer {
             if gr_cap.families.is_empty() {
                 return false;
             }
-            if gr_cap.restart_time > 0 {
+            if !gr_cap.restart_time.is_zero() {
                 return true;
             }
             // RFC 9494 Section 4.2: restart_time=0 with nonzero LLST still preserves routes
             if let Some(llgr_cap) = &self.capabilities.llgr {
-                return llgr_cap.entries.iter().any(|e| e.stale_time > 0);
+                return llgr_cap.entries.iter().any(|e| !e.stale_time.is_zero());
             }
         }
         false
@@ -110,7 +111,7 @@ impl Peer {
         }
 
         // RFC 9494: Collect LLGR-capable AFI/SAFIs and their stale times from peer cap
-        let llgr_afi_safis: Vec<(AfiSafi, u32)> = self
+        let llgr_afi_safis: Vec<(AfiSafi, StaleTime)> = self
             .capabilities
             .llgr
             .as_ref()
@@ -135,7 +136,7 @@ impl Peer {
         // Spawn restart timer. restart_time=0 with LLGR yields once to let
         // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(restart_time as u64)).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(restart_time.get().into())).await;
             let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
                 peer_ip,
                 llgr_afi_safis,
@@ -155,7 +156,7 @@ impl Peer {
             afi_safis: gr_afi_safis,
         });
 
-        info!(peer_ip = %peer_ip, restart_time = restart_time,
+        info!(peer_ip = %peer_ip, %restart_time,
               "started Graceful Restart timer (Receiving Speaker mode)");
     }
 
@@ -247,13 +248,14 @@ mod tests {
     use crate::bgp::wire::msg_open_types::{
         GracefulRestartCapability, GracefulRestartFamily, LlgrCapability, LlgrEntry,
     };
+    use crate::conf::bgp::RestartTime;
 
     #[tokio::test]
     async fn test_should_preserve_routes_with_gr() {
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let gr = |restart_time| {
             Some(GracefulRestartCapability {
-                restart_time,
+                restart_time: RestartTime::new(restart_time).unwrap(),
                 restart_state: false,
                 families: vec![GracefulRestartFamily {
                     afi_safi,
@@ -266,7 +268,7 @@ mod tests {
                 entries: vec![LlgrEntry {
                     afi_safi,
                     forwarding_preserved: true,
-                    stale_time,
+                    stale_time: StaleTime::new(stale_time).unwrap(),
                 }],
             })
         };

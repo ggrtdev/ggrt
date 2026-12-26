@@ -15,7 +15,7 @@
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
-use crate::bgp::wire::comm::LLGR_STALE;
+use crate::bgp::wire::comm::{Community, LLGR_STALE};
 use crate::bgp::wire::ls_attr::LsAttr;
 use crate::bgp::wire::merge_as_paths;
 use crate::bgp::wire::mp::AfiSafi;
@@ -25,8 +25,9 @@ use crate::bgp::wire::msg_update::{
     UpdateMessage,
 };
 use crate::bgp::wire::msg_update_types::PathId;
-use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
+use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity};
 use crate::bgp::wire::tunnel::TunnelEncap;
+use crate::conf::bgp::Asn;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
@@ -48,7 +49,7 @@ pub struct PathAttrs {
     pub med: Option<u32>,
     pub atomic_aggregate: bool,
     pub aggregator: Option<Aggregator>,
-    pub communities: ThinVec<u32>,
+    pub communities: ThinVec<Community>,
     pub extended_communities: ThinVec<u64>,
     pub large_communities: ThinVec<LargeCommunity>,
     pub unknown_attrs: ThinVec<PathAttribute>,
@@ -190,7 +191,7 @@ impl Path {
         self.attrs.aggregator.clone()
     }
 
-    pub fn comms(&self) -> &[u32] {
+    pub fn comms(&self) -> &[Community] {
         &self.attrs.communities
     }
 
@@ -286,7 +287,7 @@ impl Path {
         // If AGGREGATOR.asn != AS_TRANS, ignore AS4_PATH (OLD speaker aggregated or stale)
         // If AGGREGATOR.asn == AS_TRANS, merge AS4_PATH (NEW speaker with 4-byte ASN aggregated)
         if let Some(aggregator) = update_msg.aggregator() {
-            if aggregator.asn != AS_TRANS as u32 {
+            if !aggregator.asn.is_as_trans() {
                 return as_path_segments;
             }
         }
@@ -319,7 +320,7 @@ impl Path {
 
         // OLD speaker sent AGGREGATOR - check if we should use AS4_AGGREGATOR
         if let Some(agg) = update_msg.aggregator() {
-            if agg.asn == AS_TRANS as u32 {
+            if agg.asn.is_as_trans() {
                 // AS_TRANS in AGGREGATOR - prefer AS4_AGGREGATOR if present
                 update_msg.as4_aggregator().or(Some(agg))
             } else {
@@ -347,7 +348,7 @@ impl Path {
 
     /// Determine neighboring AS per RFC 4271 Section 9.1.2.2(c)
     /// Returns the first AS in the AS_PATH if present, None for locally originated routes
-    fn neighboring_as(&self) -> Option<u32> {
+    fn neighboring_as(&self) -> Option<Asn> {
         // Find first AS_SEQUENCE segment and return its first ASN
         for segment in self.as_path() {
             if segment.segment_type == AsPathSegmentType::AsSequence && !segment.asn_list.is_empty()
@@ -365,7 +366,7 @@ impl Path {
     pub fn origin_as(&self) -> Option<u32> {
         let last = self.as_path().last()?;
         match last.segment_type {
-            AsPathSegmentType::AsSequence => last.asn_list.last().copied(),
+            AsPathSegmentType::AsSequence => last.asn_list.last().map(|asn| asn.get()),
             _ => Some(0),
         }
     }
@@ -506,7 +507,7 @@ impl AcceptedPath {
 /// paths from the same neighbor AS, so we sort each neighbor AS's paths, then
 /// merge them by repeatedly taking the best head.
 pub fn rank_paths(paths: &mut Vec<AcceptedPath>) {
-    let mut group_of: HashMap<Option<u32>, usize> = HashMap::new();
+    let mut group_of: HashMap<Option<Asn>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     for path in paths.drain(..) {
         let idx = *group_of
@@ -594,7 +595,7 @@ mod tests {
             origin: Origin::IGP,
             as_path: thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001],
+                asn_list: vec![Asn::new(65001).unwrap()],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
             source: ebgp_source(test_ip(1), test_bgp_id(1)),
@@ -653,7 +654,7 @@ mod tests {
                     let mut path = make_base_path();
                     path.update_attrs(|attrs| {
                         attrs.source = ebgp_source(test_ip(bgp_id), test_bgp_id(bgp_id));
-                        attrs.as_path[0].asn_list = vec![asn];
+                        attrs.as_path[0].asn_list = vec![Asn::new(asn).unwrap()];
                         attrs.med = Some(med);
                         attrs.local_pref = Some(local_pref);
                     });
@@ -774,13 +775,13 @@ mod tests {
         path1.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001],
+                asn_list: vec![Asn::new(65001).unwrap()],
             }]
         });
         path2.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001, 65002],
+                asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
             }]
         });
 
@@ -795,14 +796,18 @@ mod tests {
         path1.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSet,
-                asn_list: vec![65001, 65002, 65003],
+                asn_list: vec![
+                    Asn::new(65001).unwrap(),
+                    Asn::new(65002).unwrap(),
+                    Asn::new(65003).unwrap()
+                ],
             }]
         });
         // path2: AS_SEQUENCE with 2 ASNs (counts as length 2)
         path2.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001, 65002],
+                asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
             }]
         });
 
@@ -935,7 +940,7 @@ mod tests {
             origin: Origin::IGP,
             as_path: thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001],
+                asn_list: vec![Asn::new(65001).unwrap()],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             source: RouteSource::Local,
@@ -976,7 +981,7 @@ mod tests {
                 "AS_SEQUENCE with multiple ASNs",
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 }],
                 Some(65001),
             ),
@@ -986,11 +991,11 @@ mod tests {
                 vec![
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![65001, 65002],
+                        asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                     },
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![65003],
+                        asn_list: vec![Asn::new(65003).unwrap()],
                     },
                 ],
                 Some(65003),
@@ -1000,7 +1005,12 @@ mod tests {
         for (name, as_path, expected) in tests {
             let mut path = make_base_path();
             path.update_attrs(|attrs| attrs.as_path = as_path.into());
-            assert_eq!(path.neighboring_as(), expected, "test case: {}", name);
+            assert_eq!(
+                path.neighboring_as().map(Asn::get),
+                expected,
+                "test case: {}",
+                name
+            );
         }
     }
 
@@ -1012,13 +1022,13 @@ mod tests {
                 ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(50),
                 ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(100),
                 Ordering::Greater, // path1 wins due to lower MED
@@ -1028,13 +1038,13 @@ mod tests {
                 ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(100),
                 ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65002],
+                    asn_list: vec![Asn::new(65002).unwrap()],
                 }],
                 Some(10),
                 Ordering::Equal, // MED skipped, both eBGP from same peer
@@ -1057,7 +1067,7 @@ mod tests {
                 ebgp_source(test_ip(1), test_bgp_id(1)),
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(10),
                 Ordering::Greater, // path1 wins at step 5 (Local > eBGP)
@@ -1119,7 +1129,7 @@ mod tests {
                 "normal AS_SEQUENCE with two ASNs",
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 }],
                 Some(65002),
             ),
@@ -1127,7 +1137,7 @@ mod tests {
                 "single AS in AS_SEQUENCE",
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(65001),
             ),
@@ -1136,7 +1146,7 @@ mod tests {
                 "AS_SET as final segment",
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 }],
                 Some(0),
             ),
@@ -1144,7 +1154,7 @@ mod tests {
                 "AS_CONFED_SEQUENCE as final segment",
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsConfedSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 Some(0),
             ),
@@ -1153,11 +1163,11 @@ mod tests {
                 vec![
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![65001],
+                        asn_list: vec![Asn::new(65001).unwrap()],
                     },
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![65002],
+                        asn_list: vec![Asn::new(65002).unwrap()],
                     },
                 ],
                 Some(0),
@@ -1167,11 +1177,11 @@ mod tests {
                 vec![
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![65001],
+                        asn_list: vec![Asn::new(65001).unwrap()],
                     },
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![65002, 65003],
+                        asn_list: vec![Asn::new(65002).unwrap(), Asn::new(65003).unwrap()],
                     },
                 ],
                 Some(65003),

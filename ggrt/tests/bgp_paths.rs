@@ -36,17 +36,17 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     self, add_route_request,
-    extended_community::{Community, TwoOctetAsSpecific},
+    extended_community::{Community as ProtoExtCommunity, TwoOctetAsSpecific},
     tunnel_encap_sub_tlv::SubTlv,
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
     ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
 };
-use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::comm::{self, Community};
 use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi};
+use ggrt::conf::bgp::{Afi, AfiSafiConfig, Asn, Safi};
 use ggrt::net::IpNetwork;
 use std::net::Ipv4Addr;
 
@@ -1258,9 +1258,9 @@ async fn test_normal_comm_propagation() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
     let comms = vec![
-        comm::from_asn_value(65001, 100),
-        comm::from_asn_value(65001, 200),
-        comm::from_asn_value(65001, 300),
+        Community::new(65001, 100).0,
+        Community::new(65001, 200).0,
+        Community::new(65001, 300).0,
     ];
 
     announce_route(
@@ -1297,7 +1297,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.1.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_ADVERTISE],
+            communities: vec![comm::NO_ADVERTISE.0],
             ..Default::default()
         })),
     )
@@ -1308,7 +1308,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.2.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_EXPORT],
+            communities: vec![comm::NO_EXPORT.0],
             ..Default::default()
         })),
     )
@@ -1319,7 +1319,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.3.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_EXPORT_SUBCONFED],
+            communities: vec![comm::NO_EXPORT_SUBCONFED.0],
             ..Default::default()
         })),
     )
@@ -1385,7 +1385,7 @@ async fn test_ext_comms_filtering() {
             65002,
             vec![as_sequence(vec![65001])],
             vec![ExtendedCommunity {
-                community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                     is_transitive: true,
                     sub_type: SUBTYPE_ROUTE_TARGET as u32,
                     asn: 65001,
@@ -1400,7 +1400,7 @@ async fn test_ext_comms_filtering() {
             vec![],
             vec![
                 ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: true,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -1408,7 +1408,7 @@ async fn test_ext_comms_filtering() {
                     })),
                 },
                 ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: false,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -1982,24 +1982,30 @@ async fn test_four_octet_asn_propagation() {
 
     // AS_PATH: large ASNs substituted with AS_TRANS
     let as_path = old_update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, AS_TRANS as u32]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(AS_TRANS as u32).unwrap()]
+    );
 
     // AS4_PATH: original large ASNs preserved
     let as4_path = old_update.as4_path().expect("UPDATE should have AS4_PATH");
-    assert_eq!(as4_path[0].asn_list, vec![65001, 4200000002]);
+    assert_eq!(
+        as4_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(4200000002).unwrap()]
+    );
 
     // AGGREGATOR: large ASN substituted with AS_TRANS
     let aggregator = old_update
         .aggregator()
         .expect("UPDATE should have AGGREGATOR");
-    assert_eq!(aggregator.asn, AS_TRANS as u32);
+    assert_eq!(aggregator.asn, Asn::new(AS_TRANS as u32).unwrap());
     assert_eq!(aggregator.ip_addr, aggregator_ip);
 
     // AS4_AGGREGATOR: original large ASN preserved
     let as4_aggregator = old_update
         .as4_aggregator()
         .expect("UPDATE should have AS4_AGGREGATOR");
-    assert_eq!(as4_aggregator.asn, aggregator_asn);
+    assert_eq!(as4_aggregator.asn, Asn::new(aggregator_asn).unwrap());
     assert_eq!(as4_aggregator.ip_addr, aggregator_ip);
 
     // Verify NEW speaker receives native 4-byte encoding
@@ -2007,10 +2013,13 @@ async fn test_four_octet_asn_propagation() {
 
     // AS_PATH: native 4-byte encoding (no AS_TRANS)
     let as_path = new_update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 4200000002]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(4200000002).unwrap()]
+    );
     for segment in &as_path {
         for asn in &segment.asn_list {
-            assert_ne!(*asn, AS_TRANS as u32);
+            assert_ne!(asn.get(), AS_TRANS as u32);
         }
     }
 
@@ -2021,7 +2030,7 @@ async fn test_four_octet_asn_propagation() {
     let aggregator = new_update
         .aggregator()
         .expect("UPDATE should have AGGREGATOR");
-    assert_eq!(aggregator.asn, aggregator_asn);
+    assert_eq!(aggregator.asn, Asn::new(aggregator_asn).unwrap());
     assert_eq!(aggregator.ip_addr, aggregator_ip);
 
     // AS4_AGGREGATOR: not present (only used for OLD speakers)
@@ -2100,7 +2109,14 @@ async fn test_four_octet_asn_malformed_as4_path() {
 
     // AS_PATH: server AS prepended + AS_TRANS remains (malformed AS4_PATH was discarded)
     let as_path = update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 65002, AS_TRANS as u32]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![
+            Asn::new(65001).unwrap(),
+            Asn::new(65002).unwrap(),
+            Asn::new(AS_TRANS as u32).unwrap()
+        ]
+    );
 
     // AS4_PATH: discarded (was malformed - longer than AS_PATH)
     assert!(update.as4_path().is_none());
@@ -2162,7 +2178,10 @@ async fn test_four_octet_asn_malformed_as4_aggregator() {
 
     // AS_PATH: server AS prepended to original path
     let as_path = update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 65002]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()]
+    );
 
     // AS4_AGGREGATOR: discarded (was malformed - wrong length)
     assert!(update.as4_aggregator().is_none());
@@ -2373,7 +2392,7 @@ async fn test_best_path_selection() {
             s1_as_path: vec![],
             s1_local_pref: Some(200),
             s1_med: None,
-            s1_communities: vec![comm::LLGR_STALE],
+            s1_communities: vec![comm::LLGR_STALE.0],
             s1_originator_id: None,
             s1_cluster_list: vec![],
             s2_next_hop: "192.168.2.9",

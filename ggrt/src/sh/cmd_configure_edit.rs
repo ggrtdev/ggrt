@@ -819,7 +819,7 @@ where
 mod tests {
     use super::*;
     use crate::cmd_configure::tests::setup_bgp;
-    use ggrt::conf::bgp::TransportType;
+    use ggrt::conf::bgp::{Asn, HoldTime, TransportType};
 
     #[test]
     fn test_apply_set_top() {
@@ -832,13 +832,13 @@ mod tests {
         let body = bgp_body_mut(&mut shell).unwrap();
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(65001)));
+            .any(|setting| setting == &Setting::Asn(Asn::new(65001).unwrap())));
         assert!(body
             .settings()
             .any(|setting| setting == &Setting::RouterId("1.2.3.4".parse().unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(120)));
+            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(120).unwrap())));
     }
 
     #[test]
@@ -856,7 +856,7 @@ mod tests {
         assert_eq!(asns.len(), 1);
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(65002)));
+            .any(|setting| setting == &Setting::Asn(Asn::new(65002).unwrap())));
     }
 
     #[test]
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(peer.name, "spine1");
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(65001)));
+            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65001).unwrap())));
         assert!(peer
             .settings()
             .any(|setting| setting == &Setting::Address("fe80::2%eth0".into())));
@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(asns.len(), 1);
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(65002)));
+            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65002).unwrap())));
     }
 
     #[test]
@@ -1172,7 +1172,7 @@ mod tests {
         let peer = body.peers().next().unwrap();
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(65001)));
+            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65001).unwrap())));
         assert!(!peer.settings().any(|s| matches!(s, Setting::Address(_))));
     }
 

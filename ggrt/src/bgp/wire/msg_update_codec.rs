@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::comm::Community;
 use super::ls_attr::parse_ls_attr;
 use super::mp::{Afi, AfiSafi, Safi};
 use super::msg::MessageFormat;
@@ -31,6 +32,7 @@ use super::reader::{exact, ByteReader, Truncated, WrongLength};
 use super::tunnel::TunnelEncap;
 use super::utils::{is_valid_unicast_ipv4, ParserError};
 use crate::bgp::log::warn;
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -223,7 +225,7 @@ pub(super) fn read_attr_nh(bytes: &[u8]) -> Result<Ipv4Addr, WrongLength> {
     exact::<4>(bytes).map(Ipv4Addr::from)
 }
 
-pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<u32>, ParserError> {
+pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<Community>, ParserError> {
     // Length must be multiple of 4 (each community is 4 octets)
     if !bytes.len().is_multiple_of(4) {
         return Err(ParserError::BgpError {
@@ -236,7 +238,7 @@ pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<u32>, ParserError> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|chunk| u32::from_be_bytes(*chunk))
+        .map(|chunk| Community(u32::from_be_bytes(*chunk)))
         .collect();
 
     Ok(comms)
@@ -358,9 +360,8 @@ fn parse_attr_value(
         }
         AttrType::AtomicAggregate => PathAttrValue::AtomicAggregate,
         AttrType::Aggregator => match read_attr_aggregator(attr_data) {
-            // RFC 7607 Section 2
-            Ok(aggregator) if aggregator.asn != 0 => PathAttrValue::Aggregator(aggregator),
-            Ok(_) | Err(_) => {
+            Some(aggregator) => PathAttrValue::Aggregator(aggregator),
+            None => {
                 warn!("malformed AGGREGATOR per RFC 7606");
                 return None;
             }
@@ -766,11 +767,11 @@ pub(super) fn write_nlri_list(nlri_list: &[Nlri]) -> Vec<u8> {
     bytes
 }
 
-fn encode_asn(asn: u32, use_4byte_asn: bool) -> Vec<u8> {
+fn encode_asn(asn: Asn, use_4byte_asn: bool) -> Vec<u8> {
     if use_4byte_asn {
-        asn.to_be_bytes().to_vec()
+        asn.get().to_be_bytes().to_vec()
     } else {
-        (asn as u16).to_be_bytes().to_vec()
+        asn.to_2byte().to_be_bytes().to_vec()
     }
 }
 
@@ -820,7 +821,7 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
         PathAttrValue::Communities(comms) => {
             let mut comm_bytes = Vec::new();
             for &comm in comms {
-                comm_bytes.extend_from_slice(&comm.to_be_bytes());
+                comm_bytes.extend_from_slice(&comm.0.to_be_bytes());
             }
             comm_bytes
         }
@@ -856,7 +857,7 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
                     path_bytes.push(segment.segment_type as u8);
                     path_bytes.push(chunk.len() as u8);
                     for asn in chunk {
-                        path_bytes.extend_from_slice(&asn.to_be_bytes());
+                        path_bytes.extend_from_slice(&asn.get().to_be_bytes());
                     }
                 }
             }
@@ -865,7 +866,7 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
         PathAttrValue::As4Aggregator(agg) => {
             // RFC 6793: AS4_AGGREGATOR always uses 4-byte ASN encoding
             let mut agg_bytes = Vec::new();
-            let asn_4byte = agg.asn.to_be_bytes();
+            let asn_4byte = agg.asn.get().to_be_bytes();
             agg_bytes.extend_from_slice(&asn_4byte);
             agg_bytes.extend_from_slice(&agg.ip_addr.octets());
             agg_bytes
@@ -941,6 +942,7 @@ pub(super) fn write_path_attributes(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::bgp::wire::comm::{NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
     use crate::bgp::wire::ls::LsTlv;
     use crate::bgp::wire::ls_attr::{build_ls_attr, LinkAttrTlv, LsAttr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::msg_update_types::{
@@ -992,7 +994,7 @@ pub(crate) mod tests {
             attr,
             PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Communities(vec![0x00010064, 0xFFFFFF01]),
+                value: PathAttrValue::Communities(vec![Community(0x00010064), NO_EXPORT]),
             }
         );
         assert_eq!(offset, 11);
@@ -1002,7 +1004,7 @@ pub(crate) mod tests {
     fn test_write_path_attribute_comms() {
         let attr = PathAttribute {
             flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-            value: PathAttrValue::Communities(vec![0x00010064, 0xFFFFFF01]),
+            value: PathAttrValue::Communities(vec![Community(0x00010064), NO_EXPORT]),
         };
 
         let bytes = write_path_attribute(&attr, false);
@@ -1011,7 +1013,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_comms_roundtrip() {
-        let original_comms = vec![0x00010064, 0xFFFFFF01, 0xFFFFFF02];
+        let original_comms = vec![Community(0x00010064), NO_EXPORT, NO_ADVERTISE];
         let attr = PathAttribute {
             flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
             value: PathAttrValue::Communities(original_comms.clone()),
@@ -1072,9 +1074,9 @@ pub(crate) mod tests {
 
         if let PathAttrValue::Communities(comms) = attr.value {
             assert_eq!(comms.len(), 3);
-            assert_eq!(comms[0], 0xFFFFFF01); // NO_EXPORT
-            assert_eq!(comms[1], 0xFFFFFF02); // NO_ADVERTISE
-            assert_eq!(comms[2], 0xFFFFFF03); // NO_EXPORT_SUBCONFED
+            assert_eq!(comms[0], NO_EXPORT);
+            assert_eq!(comms[1], NO_ADVERTISE);
+            assert_eq!(comms[2], NO_EXPORT_SUBCONFED);
         } else {
             panic!("Expected Communities attribute");
         }
@@ -1179,7 +1181,7 @@ pub(crate) mod tests {
         let as_path = result.unwrap();
         let segments = vec![AsPathSegment {
             segment_type: AsPathSegmentType::AsSet,
-            asn_list: vec![16, 274],
+            asn_list: vec![Asn::new(16).unwrap(), Asn::new(274).unwrap()],
         }];
 
         assert_eq!(
@@ -1194,13 +1196,16 @@ pub(crate) mod tests {
 
     #[test]
     fn test_write_as_path_splits_segments_over_255() {
-        let sequence = |asn_list: Vec<u32>| AsPathSegment {
+        let sequence = |asn_list: Vec<Asn>| AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list,
         };
-        let segment = sequence((1..=256).collect());
+        let segment = sequence((1..=256).map(|asn| Asn::new(asn).unwrap()).collect());
         // 255 ASNs fit one segment, the 256th starts a second
-        let expected = vec![sequence((1..=255).collect()), sequence(vec![256])];
+        let expected = vec![
+            sequence((1..=255).map(|asn| Asn::new(asn).unwrap()).collect()),
+            sequence(vec![Asn::new(256).unwrap()]),
+        ];
         let attrs = [
             PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
@@ -1316,11 +1321,11 @@ pub(crate) mod tests {
                     segments: vec![
                         AsPathSegment {
                             segment_type: AsPathSegmentType::AsSequence,
-                            asn_list: vec![10, 20],
+                            asn_list: vec![Asn::new(10).unwrap(), Asn::new(20).unwrap()],
                         },
                         AsPathSegment {
                             segment_type: AsPathSegmentType::AsSet,
-                            asn_list: vec![30],
+                            asn_list: vec![Asn::new(30).unwrap()],
                         }
                     ]
                 }),
@@ -1570,7 +1575,7 @@ pub(crate) mod tests {
             PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
                 value: PathAttrValue::Aggregator(Aggregator {
-                    asn: 16,
+                    asn: Asn::new(16).unwrap(),
                     ip_addr: Ipv4Addr::from_str("10.11.12.13").unwrap(),
                 }),
             }
@@ -1988,7 +1993,10 @@ pub(crate) mod tests {
         let attr = result.unwrap();
         if let PathAttrValue::As4Path(as_path) = attr.value {
             assert_eq!(as_path.segments.len(), 1);
-            assert_eq!(as_path.segments[0].asn_list, vec![10, 20]);
+            assert_eq!(
+                as_path.segments[0].asn_list,
+                vec![Asn::new(10).unwrap(), Asn::new(20).unwrap()]
+            );
         } else {
             panic!("Expected As4Path attribute");
         }

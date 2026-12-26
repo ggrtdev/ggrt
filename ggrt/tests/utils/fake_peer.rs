@@ -36,6 +36,7 @@ use ggrt::bgp::wire::msg_notification::NotificationMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
+use ggrt::conf::bgp::{Asn, HoldTime};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ggrt::net::apply_gtsm;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -285,7 +286,11 @@ impl FakePeer {
         self.asn = asn;
 
         // Send our OPEN
-        let open = OpenMessage::new(asn, hold_time, u32::from(router_id));
+        let open = OpenMessage::new(
+            Asn::new(asn).unwrap(),
+            HoldTime::new(hold_time).unwrap(),
+            u32::from(router_id),
+        );
         self.stream
             .as_mut()
             .unwrap()
@@ -318,7 +323,11 @@ impl FakePeer {
         }
 
         // Send our OPEN
-        let open = OpenMessage::new(asn, hold_time, u32::from(router_id));
+        let open = OpenMessage::new(
+            Asn::new(asn).unwrap(),
+            HoldTime::new(hold_time).unwrap(),
+            u32::from(router_id),
+        );
         self.stream
             .as_mut()
             .unwrap()
@@ -379,7 +388,11 @@ impl FakePeer {
             );
             self.send_raw(&open).await;
         } else {
-            let open = OpenMessage::new(asn, 300, u32::from(router_id));
+            let open = OpenMessage::new(
+                Asn::new(asn).unwrap(),
+                HoldTime::default(),
+                u32::from(router_id),
+            );
             self.stream
                 .as_mut()
                 .unwrap()
@@ -430,7 +443,11 @@ impl FakePeer {
 
     /// Send an OPEN message
     pub async fn send_open(&mut self, asn: u32, router_id: Ipv4Addr, hold_time: u16) {
-        let open = OpenMessage::new(asn, hold_time, u32::from(router_id));
+        let open = OpenMessage::new(
+            Asn::new(asn).unwrap(),
+            HoldTime::new(hold_time).unwrap(),
+            u32::from(router_id),
+        );
         self.stream
             .as_mut()
             .unwrap()

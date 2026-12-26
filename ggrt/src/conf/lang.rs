@@ -702,6 +702,7 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::bgp::{Asn, HoldTime};
     use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BgpStmt, Setting};
 
     #[test]
@@ -724,7 +725,7 @@ mod tests {
         let input = "service bgp { asn 65001\nrouter-id 1.1.1.1 }";
         let root = parse(input).unwrap();
         let settings: Vec<&Setting> = root.bgp().unwrap().settings().collect();
-        assert_eq!(settings[0], &Setting::Asn(65001));
+        assert_eq!(settings[0], &Setting::Asn(Asn::new(65001).unwrap()));
     }
 
     #[test]
@@ -777,7 +778,7 @@ mod tests {
             // Set in place: the comments stay.
             (
                 |body| {
-                    set_stmt(&mut body.items, BgpStmt::Setting(Setting::Asn(2)), |stmt| {
+                    set_stmt(&mut body.items, BgpStmt::Setting(Setting::Asn(Asn::new(2).unwrap())), |stmt| {
                         matches!(stmt, BgpStmt::Setting(Setting::Asn(_)))
                     })
                 },
@@ -794,7 +795,7 @@ mod tests {
             ),
             // A new line goes last.
             (
-                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(30))),
+                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(HoldTime::new(30).unwrap()))),
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
             ),
             // A new block goes last, after a blank line.
@@ -856,7 +857,7 @@ service bgp {
         assert_eq!(
             settings,
             [
-                &Setting::Asn(65001),
+                &Setting::Asn(Asn::new(65001).unwrap()),
                 &Setting::RouterId("1.1.1.1".parse().unwrap())
             ]
         );

@@ -446,12 +446,14 @@ impl UpdateMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::wire::comm::Community;
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
     use crate::bgp::wire::msg_update::tests::test_path;
     use crate::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, PathId};
     use crate::bgp::wire::{nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT};
+    use crate::conf::bgp::Asn;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use thin_vec::thin_vec;
@@ -603,10 +605,14 @@ mod tests {
             path.update_attrs(|attrs| {
                 attrs.as_path = thin_vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002, 65003],
+                    asn_list: vec![
+                        Asn::new(65001).unwrap(),
+                        Asn::new(65002).unwrap(),
+                        Asn::new(65003).unwrap()
+                    ],
                 }]
             });
-            path.update_attrs(|attrs| attrs.communities = (0..20).collect());
+            path.update_attrs(|attrs| attrs.communities = (0..20).map(Community).collect());
             let prefixes: Vec<IpNetwork> = (0..v4_count)
                 .map(ipv4)
                 .chain((0..v6_count).map(ipv6))

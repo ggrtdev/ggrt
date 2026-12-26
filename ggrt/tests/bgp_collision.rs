@@ -21,6 +21,7 @@ use ggrt::bgp::grpc::proto::BgpState;
 use ggrt::bgp::metrics;
 use ggrt::bgp::wire::msg::{read_bgp_message, BgpMessage, Message, PRE_OPEN_FORMAT};
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
+use ggrt::conf::bgp::Asn;
 use ggrt::conf::bgp::PeerConfig as BgpPeerConfig;
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
@@ -569,7 +570,7 @@ async fn setup_collision(
         .insert_peer(BgpPeerConfig {
             addr: Some("127.0.0.3".parse().unwrap()),
             port: peer.port(),
-            asn: expected_asn,
+            asn: expected_asn.and_then(Asn::new),
             idle_hold_time_secs: Some(0),
             ..Default::default()
         })
