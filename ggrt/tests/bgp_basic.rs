@@ -20,11 +20,11 @@ use ggrt::bgp::grpc::proto::{
     ListRoutesRequest, Origin, RemoveRouteRequest, RibType, Route, SessionConfig,
 };
 use ggrt::bgp::server::BgpServer;
+use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use ggrt::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_notification::BgpError;
 use ggrt::bgp::wire::msg_update::{PathAttrValue, UpdateMessage};
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, NextHopAddr, Nlri};
-use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::conf::lang_bgp::OriginateRoute;
 use ggrt::net::IpNetwork;
@@ -507,7 +507,7 @@ async fn test_ipv6_route_exchange() {
 }
 
 #[tokio::test]
-async fn test_ipv6_route_over_ipv4_session_keeps_next_hop() {
+async fn test_ipv6_route_over_ipv4_session_keeps_nh() {
     let server1 = start_test_server(bgp_config(
         65001,
         "127.0.0.1:0",
@@ -796,23 +796,23 @@ async fn test_adj_rib_out_no_stale_on_best_change() {
 /// ::ffff:127.0.0.1. The server must treat it as 127.0.0.1: IPv4 routes get
 /// 127.0.0.1 as next hop, IPv6 routes keep their own next hop.
 #[tokio::test]
-async fn test_ebgp_next_hop_with_v4_mapped_local_addr() {
-    let ipv6_next_hop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+async fn test_ebgp_nh_with_v4_mapped_local_addr() {
+    let ipv6_nh: Ipv6Addr = "2001:db8::1".parse().unwrap();
     // (attrs after ORIGIN and AS_PATH, IPv4 NLRI, expected next hop at the other peer)
     let cases = [
         (
-            attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             vec![24, 10, 0, 0],
             NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
         ),
         (
-            attr_mp_reach_ipv6(ipv6_next_hop, &[32, 0x20, 0x01, 0x0d, 0xb8]),
+            attr_mp_reach_ipv6(ipv6_nh, &[32, 0x20, 0x01, 0x0d, 0xb8]),
             vec![],
-            NextHopAddr::Ipv6(ipv6_next_hop),
+            NextHopAddr::Ipv6(ipv6_nh),
         ),
     ];
 
-    for (next_hop_attr, nlri, expected) in cases {
+    for (nh_attr, nlri, expected) in cases {
         let mut config = test_config(65001, 1);
         config.listen_addr = "[::ffff:127.0.0.1]:0".to_string();
         let server = start_test_server(config).await;
@@ -855,7 +855,7 @@ async fn test_ebgp_next_hop_with_v4_mapped_local_addr() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_4byte(vec![65002]),
-                &next_hop_attr,
+                &nh_attr,
             ],
             &nlri,
             None,
@@ -863,7 +863,7 @@ async fn test_ebgp_next_hop_with_v4_mapped_local_addr() {
         fakes[0].send_raw(&update).await;
 
         let received = fakes[1].read_update().await;
-        assert_eq!(received.next_hop(), Some(expected));
+        assert_eq!(received.nh(), Some(expected));
     }
 }
 
@@ -942,7 +942,7 @@ async fn test_next_hop_self() {
         )
         .await;
 
-        let expected_next_hop = if tc.next_hop_self {
+        let expected_nh = if tc.next_hop_self {
             server_b.addr.to_string() // B rewrites to its own address
         } else {
             server_a.addr.to_string() // C sees A's address (iBGP preserves NH)
@@ -954,7 +954,7 @@ async fn test_next_hop_self() {
                 "10.0.0.0/24",
                 PathParams {
                     as_path: vec![as_sequence(vec![65001])],
-                    next_hop: expected_next_hop,
+                    next_hop: expected_nh,
                     peer_addr: server_b.addr.to_string(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(100),
@@ -997,7 +997,7 @@ async fn test_next_hop_self_cross_family() {
 
     // The IPv4 route is announced last, so once it arrives the IPv6 route
     // has already been filtered.
-    for (prefix, next_hop) in [
+    for (prefix, nh) in [
         ("2001:db8:1::/48", "2001:db8::1"),
         ("10.0.0.0/24", "192.168.1.1"),
     ] {
@@ -1005,7 +1005,7 @@ async fn test_next_hop_self_cross_family() {
             &server_a,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: prefix.to_string(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 ..Default::default()
             })),
         )
@@ -1029,12 +1029,12 @@ async fn test_next_hop_self_cross_family() {
 }
 
 /// MP_REACH_NLRI for IPv4 Unicast with a 16-byte IPv6 next hop (RFC 8950).
-fn attr_mp_reach_ipv4_with_ipv6_next_hop(next_hop: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
+fn attr_mp_reach_ipv4_with_ipv6_nh(nh: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
     let mut value = Vec::new();
     value.extend_from_slice(&1u16.to_be_bytes()); // AFI = IPv4
     value.push(1); // SAFI = Unicast
     value.push(16); // Next hop length
-    value.extend_from_slice(&next_hop.octets());
+    value.extend_from_slice(&nh.octets());
     value.push(0); // Reserved
     value.extend_from_slice(nlri);
     build_attr_bytes(
@@ -1101,12 +1101,12 @@ async fn test_extended_next_hop() {
         )
         .await;
         let update = peer.read_update().await;
-        let (expected_next_hop, in_mp_reach) = if negotiated {
+        let (expected_nh, in_mp_reach) = if negotiated {
             (NextHopAddr::Ipv6(Ipv6Addr::LOCALHOST), true)
         } else {
             (NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), false)
         };
-        assert_eq!(update.next_hop(), Some(expected_next_hop));
+        assert_eq!(update.nh(), Some(expected_nh));
         assert_eq!(update.nlri_prefixes(), vec!["10.1.0.0/24".parse().unwrap()]);
         let has_mp_reach = update
             .path_attributes()
@@ -1115,13 +1115,13 @@ async fn test_extended_next_hop() {
         assert_eq!(has_mp_reach, in_mp_reach);
 
         // Receive: IPv4 route with an IPv6 next hop.
-        let next_hop: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        let nh: Ipv6Addr = "2001:db8::9".parse().unwrap();
         let update = build_raw_update(
             &[],
             &[
                 &attr_origin_igp(),
                 &attr_as_path_4byte(vec![65002]),
-                &attr_mp_reach_ipv4_with_ipv6_next_hop(next_hop, &[24, 10, 2, 0]),
+                &attr_mp_reach_ipv4_with_ipv6_nh(nh, &[24, 10, 2, 0]),
             ],
             &[],
             None,
@@ -1134,7 +1134,7 @@ async fn test_extended_next_hop() {
                 expected_route(
                     "10.2.0.0/24",
                     PathParams {
-                        next_hop: next_hop.to_string(),
+                        next_hop: nh.to_string(),
                         peer_addr: "::1".to_string(),
                         as_path: vec![as_sequence(vec![65002])],
                         origin: Some(Origin::Igp),
@@ -1517,17 +1517,17 @@ async fn test_ipv6_link_local_nexthop() {
         }]
     );
     assert_eq!(
-        received.next_hop(),
+        received.nh(),
         Some(NextHopAddr::Ipv6("2001:db8::1".parse().unwrap()))
     );
 
     // Both routes are in the Loc-RIB with their received next hops, but only
     // 2001:db8::/32 is in the Adj-RIB-Out toward the iBGP peer.
-    let expected = |prefix: &str, next_hop: &str| {
+    let expected = |prefix: &str, nh: &str| {
         expected_route(
             prefix,
             PathParams {
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 link_local_next_hop: Some("fe80::1".to_string()),
                 peer_addr: "127.0.0.2".to_string(),
                 as_path: vec![as_sequence(vec![65002])],
@@ -1652,10 +1652,10 @@ async fn test_large_update_is_split() {
     }
     let routes = prefixes
         .iter()
-        .map(|(prefix, next_hop)| AddRouteRequest {
+        .map(|(prefix, nh)| AddRouteRequest {
             route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
                 prefix: prefix.clone(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 ..Default::default()
             }))),
         })

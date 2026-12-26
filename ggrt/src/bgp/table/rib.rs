@@ -23,8 +23,8 @@ use crate::bgp::table::{
     rank_paths, AcceptedPath, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource,
     RouteTable, DEFAULT_LOCAL_PREF,
 };
+use crate::bgp::wire::mp::{Afi, AfiSafi};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -200,7 +200,7 @@ fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, Ne
         return HashSet::new();
     }
     dest.received_from(peer_ip)
-        .map(|path| (path.source(), *path.next_hop()))
+        .map(|path| (path.source(), *path.nh()))
         .collect()
 }
 
@@ -799,8 +799,8 @@ mod tests {
     use super::*;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::community;
-    use crate::bgp::wire::multiprotocol::Safi;
+    use crate::bgp::wire::comm;
+    use crate::bgp::wire::mp::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -827,16 +827,12 @@ mod tests {
         announce_with(octet, remote_path_id, vec![])
     }
 
-    fn announce_with(
-        octet: u8,
-        remote_path_id: Option<PathId>,
-        communities: Vec<u32>,
-    ) -> PendingRoute {
+    fn announce_with(octet: u8, remote_path_id: Option<PathId>, comms: Vec<u32>) -> PendingRoute {
         PendingRoute::Announce(RoutePath {
             key: key(octet),
             path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
                 p.remote_path_id = remote_path_id;
-                p.update_attrs(|attrs| attrs.communities = communities.into());
+                p.update_attrs(|attrs| attrs.communities = comms.into());
             }),
         })
     }
@@ -1161,7 +1157,7 @@ mod tests {
         let routes = vec![
             announce(1, Some(PathId::from(1))),
             announce(1, Some(PathId::from(2))),
-            announce_with(2, None, vec![community::NO_LLGR]),
+            announce_with(2, None, vec![comm::NO_LLGR]),
         ];
         update(&mut rib, routes, true);
         rib.mark_stale(test_peer_ip(), v4());
@@ -1180,7 +1176,7 @@ mod tests {
         let tagged = |path: &Arc<Path>| {
             (
                 path.remote_path_id,
-                path.attrs.communities.contains(&community::LLGR_STALE),
+                path.attrs.communities.contains(&comm::LLGR_STALE),
             )
         };
         let dest = rib.routes.get(&key(1)).unwrap();

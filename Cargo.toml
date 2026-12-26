@@ -1,8 +1,7 @@
 [workspace]
 members = [
-    "ggsh",
     "ggrt",
-    "loadtests",
+    "tests/load",
 ]
 resolver = "2"
 

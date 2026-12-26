@@ -1,0 +1,252 @@
+"""krib's routes in a real kernel. Needs root on Linux."""
+
+import signal
+import subprocess
+from typing import Any
+
+import pytest
+
+from topo import (
+    BGP_PORT, OUR_PROTO, Router, Topo, bgp_conf, block, peer_conf, poll_until, poll_while,
+)
+
+PREFIX = "10.99.0.0/24"
+PREFIX_V6 = "2001:db8:99::/48"
+
+
+def linked_pair(topo: Topo) -> tuple[Router, Router]:
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.link(r1, r2, ["10.200.0.1/24"], ["10.200.0.2/24"])
+    return r1, r2
+
+
+@pytest.mark.parametrize(
+    "daemon, metric, krib_lines", [("ggrtd", 20, []), ("ggbgpd", 30, ["metric 30"])]
+)
+def test_install(topo: Topo, daemon: str, metric: int, krib_lines: list[str]) -> None:
+    """r2 installs the route from r1, and keeps it right when other programs,
+    link changes and restarts get in the way."""
+    r1, r2 = linked_pair(topo)
+    r1_conf = bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop 192.168.1.1",
+        peer_conf("r2", "10.200.0.2", "next-hop-self true"),
+    )
+    r2_conf = block("service krib", *krib_lines) + "\n" + bgp_conf(
+        "2.2.2.2",
+        block("telemetry", "prometheus {}"),
+        peer_conf("r1", "10.200.0.1"),
+    )
+
+    def installed() -> bool:
+        return r2.has_our_route(PREFIX, "10.200.0.1", "to-r1", metric)
+
+    def dsts(family: int, proto: str) -> list[str]:
+        return [route["dst"] for route in r2.ip_json(f"-{family} route show proto {proto}")]
+
+    def our_nhs() -> list[dict[str, Any]]:
+        return r2.ip_json(f"nexthop show proto {OUR_PROTO}")
+
+    def metrics_exported() -> bool:
+        out = r2.run("curl", "-s", "http://127.0.0.1:9273/metrics").stdout
+        return "bgpgg_krib_routes_installed 1" in out.splitlines()
+
+    # Leftovers from a crash, and routes and next hops that aren't ours.
+    r2.ip(f"route add 10.98.0.0/24 via 10.200.0.1 proto {OUR_PROTO} metric 7")
+    r2.ip(f"-6 route add 2001:db8:98::/48 dev to-r1 proto {OUR_PROTO}")
+    r2.ip("route add 10.97.0.0/24 via 10.200.0.1 proto static")
+    r2.ip(f"nexthop add id 210000500 via 10.200.0.1 dev to-r1 proto {OUR_PROTO}")
+    r2.ip("nexthop add id 210000000 via 10.200.0.1 dev to-r1 proto static")
+
+    r2.start(daemon, r2_conf)
+    r1.start("ggbgpd", r1_conf)
+    poll_until(installed, "route not installed")
+    poll_until(metrics_exported, "krib metrics not exported")
+
+    assert dsts(4, OUR_PROTO) == [PREFIX], "leftover IPv4 route not deleted"
+    assert dsts(6, OUR_PROTO) == [], "leftover IPv6 route not deleted"
+    assert dsts(4, "static") == ["10.97.0.0/24"], "static route deleted"
+    nhs = {nh["id"]: nh for nh in r2.ip_json("nexthop show")}
+    assert 210000500 not in nhs, "leftover next hop not deleted"
+    assert nhs[210000000]["protocol"] == "static", "next hop of another program replaced"
+
+    r2.ip(f"route del {PREFIX} proto {OUR_PROTO} metric {metric}")
+    poll_until(installed, "route not installed again after someone deleted it")
+
+    # On link down the kernel deletes our route without a route message.
+    r2.ip("link set to-r1 down")
+    poll_until(lambda: not r2.our_routes(), "route not deleted on link down")
+    r2.ip("link set to-r1 up")
+    poll_until(installed, "route not installed again after link up")
+
+    # Down and up at once: the interface looks the same when krib reads it.
+    for _ in range(20):
+        r2.run("ip", "-batch", "-", stdin="link set to-r1 down\nlink set to-r1 up\n")
+        poll_until(installed, "route lost after a fast link bounce")
+
+    # Deleting the neighbor deletes its group, so the flush misses that one
+    # and fails.
+    r2.run("ip", "nexthop", "flush", "proto", OUR_PROTO, check=False)
+    poll_until(installed, "route not installed again after its next hop was deleted")
+
+    r1.stop()
+    poll_until(lambda: not r2.our_routes(), "route not removed after peer down")
+    poll_until(lambda: not our_nhs(), "next hops not removed after peer down")
+    r1.start("ggbgpd")
+    poll_until(installed, "route not installed after peer up")
+
+    # After a crash our routes stay, until r1 has sent its routes again. It
+    # doesn't send 10.96.0.0/24.
+    r2.stop(signal.SIGKILL)
+    r2.ip(f"route add 10.96.0.0/24 via 10.200.0.1 proto {OUR_PROTO} metric {metric}")
+    monitor_path = topo.tmp_path / "monitor"
+    with monitor_path.open("w") as out:
+        monitor = r2.popen("ip", "monitor", "route", stdout=out)
+    try:
+        r2.start(daemon)
+        poll_until(
+            lambda: "Deleted 10.96.0.0/24" in monitor_path.read_text(),
+            "stale route not deleted",
+            60,
+        )
+    finally:
+        monitor.kill()
+        monitor.wait()
+    assert installed(), "route deleted after a crash"
+    assert PREFIX not in monitor_path.read_text(), "route written again after a crash"
+
+    r2.stop()
+    assert installed(), "route deleted on shutdown"
+
+    r2.start(daemon)
+    poll_until(metrics_exported, "route not taken over after a restart")
+    r2.configure("krib", "retain-fib false")
+    r2.stop()
+    poll_until(lambda: not r2.our_routes(), "route not removed with retain-fib false")
+    poll_until(lambda: not our_nhs(), "next hops not removed with retain-fib false")
+
+
+def test_link_local_next_hop(topo: Topo) -> None:
+    """r1 has next-hop-self and only a link-local address, so it sends both
+    routes with next hop fe80::1, the IPv4 one as an extended next hop
+    (RFC 8950). r2 installs them through the session's interface."""
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.link(r1, r2, ["fe80::1/64"], ["fe80::2/64"])
+
+    listen = f"[::]:{BGP_PORT}"
+    peer_lines = [
+        "extended-next-hop true",
+        block("family ipv4 unicast"),
+        block("family ipv6 unicast"),
+    ]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", "fe80::1%to-r1", *peer_lines), listen=listen,
+    ))
+    r1.start("ggbgpd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX_V6} nexthop 2001:db8:ffff::1",
+        f"originate {PREFIX} nexthop 192.168.1.1",
+        peer_conf("r2", "fe80::2%to-r2", "next-hop-self true", *peer_lines),
+        listen=listen,
+    ))
+    for prefix in [PREFIX_V6, PREFIX]:
+        poll_until(
+            lambda: r2.has_our_route(prefix, "fe80::1", "to-r1"), f"{prefix} not installed"
+        )
+
+    # The kernel tells route listeners about our own writes, even an IPv6
+    # replace that changes nothing. We ignore those, so we write each route
+    # once.
+    monitor = r2.popen("ip", "monitor", "route", stdout=subprocess.PIPE)
+    try:
+        monitor.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        monitor.kill()
+    writes = monitor.communicate()[0]
+    assert PREFIX not in writes and PREFIX_V6 not in writes, "routes written again"
+
+    # The interface is renamed while the session stays up. The link down
+    # deletes our routes, and they come back through the renamed link.
+    r2.run("sysctl", "-qw", "net.ipv6.conf.to-r1.keep_addr_on_down=1")
+    r2.ip("link set to-r1 down")
+    r2.ip("link set to-r1 name renamed")
+    r2.ip("link set renamed up")
+    poll_until(
+        lambda: r2.has_our_route(PREFIX_V6, "fe80::1", "renamed"),
+        "route not installed via the renamed interface",
+    )
+
+
+def test_recursive_next_hop(topo: Topo) -> None:
+    """r1 sends an iBGP route whose next hop is not on the link. r2 installs
+    it only once a route other than the default reaches the next hop, and
+    follows that route as it changes."""
+    r1, r2 = linked_pair(topo)
+    r2.ip("route add default via 10.200.0.1")
+    r1.start("ggbgpd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop 10.255.0.1",
+        peer_conf("r2", "10.200.0.2"),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", "10.200.0.1"),
+    ))
+
+    def unused() -> bool:
+        return not r2.our_routes() and not r2.has_bgp_route(PREFIX)
+
+    def poll_installed(gateway: str, onlink: bool = False) -> None:
+        poll_until(
+            lambda: r2.has_our_route(PREFIX, gateway, "to-r1", onlink=onlink),
+            f"route not installed via {gateway}",
+        )
+
+    poll_until(
+        lambda: PREFIX in r2.ggsh("show bgp peers 10.200.0.1 in"), "route not received"
+    )
+    poll_while(unused, "used through the default route", 5)
+    poll_until(
+        lambda: r2.krib_shows("nexthops", r"^10\.255\.0\.1 +recursive .*unreachable"),
+        "next hop not shown as unreachable",
+    )
+
+    r2.ip("route add 10.255.0.0/16 via 10.200.0.3")
+    poll_installed("10.200.0.3")
+    poll_until(
+        lambda: r2.krib_shows(
+            f"routes {PREFIX}",
+            r"^10\.99\.0\.0/24 +bgp +20 +10\.255\.0\.1 +10\.200\.0\.3 +to-r1 +installed",
+        ),
+        "route not shown as installed",
+    )
+    poll_until(
+        lambda: r2.krib_shows(
+            "nexthops", r"^10\.255\.0\.1 +recursive +10\.255\.0\.0/16 .* reachable"
+        ),
+        "next hop not shown as reachable",
+    )
+
+    # A more specific route to the next hop wins.
+    r2.ip("route add 10.255.0.1/32 via 10.200.0.4")
+    poll_installed("10.200.0.4")
+
+    r2.ip("route del 10.255.0.1/32")
+    r2.ip("route del 10.255.0.0/16")
+    poll_until(unused, "route still used without a route to its next hop")
+
+    # The route to the next hop comes from BGP itself.
+    r1.configure("bgp", "originate 10.255.0.0/16 nexthop 10.200.0.5")
+    poll_installed("10.200.0.5")
+
+    # The same subnet on a second interface, without carrier.
+    r2.ip("link add nocarrier0 type veth peer name nocarrier1")
+    r2.ip("addr add 10.200.0.6/24 dev nocarrier0")
+    r2.ip("link set nocarrier0 up")
+    poll_while(
+        lambda: r2.has_our_route(PREFIX, "10.200.0.5", "to-r1"),
+        "lost to an interface without carrier",
+        5,
+    )
+
+    r2.ip("route add 10.255.0.1/32 via 198.51.100.1 dev to-r1 onlink")
+    poll_installed("198.51.100.1", onlink=True)

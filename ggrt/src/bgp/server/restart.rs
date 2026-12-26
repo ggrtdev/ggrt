@@ -22,8 +22,8 @@ use super::{AdminState, BgpServer, PeerInfo};
 use crate::bgp::log::info;
 use crate::bgp::peer::PeerOp;
 use crate::bgp::table::RouteKey;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::AfiSafiMask;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{BgpConfig, PeerConfig};
 use crate::krib::RouteFamilies;
 use std::collections::{HashMap, HashSet};
@@ -323,10 +323,10 @@ mod tests {
             server.peers.insert(peer_ip, peer);
             server.refresh_peer_policies(peer_ip);
             let prefix = RouteKey::Prefix("10.1.0.0/24".parse().unwrap());
-            let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
+            let nh = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
             let delta = server
                 .rib
-                .add_local_route(prefix, PathAttrs::local(next_hop))
+                .add_local_route(prefix, PathAttrs::local(nh))
                 .unwrap();
             server.apply_delta(delta).await;
             if deferral_secs > 0 {

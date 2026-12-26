@@ -14,10 +14,10 @@
 
 use crate::bgp::peer::SessionType;
 use crate::bgp::table::path::Path;
-use crate::bgp::wire::bgpls_nlri::LsNlri;
+use crate::bgp::wire::ls_nlri::LsNlri;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::Nlri;
 use crate::bgp::wire::msg_update_types::PathId;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -32,7 +32,8 @@ pub enum RouteKey {
 impl RouteKey {
     pub fn afi_safi(&self) -> AfiSafi {
         match self {
-            RouteKey::Prefix(prefix) => prefix.afi_safi(),
+            RouteKey::Prefix(IpNetwork::V4(_)) => AfiSafi::new(Afi::Ipv4, Safi::Unicast),
+            RouteKey::Prefix(IpNetwork::V6(_)) => AfiSafi::new(Afi::Ipv6, Safi::Unicast),
             RouteKey::LinkState(nlri) => AfiSafi::new(Afi::LinkState, nlri.safi()),
         }
     }

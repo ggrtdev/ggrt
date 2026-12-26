@@ -41,8 +41,8 @@ use ggrt::bgp::grpc::proto::{
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
     ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
 };
-use ggrt::bgp::wire::community;
-use ggrt::bgp::wire::ext_community::*;
+use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
@@ -66,12 +66,12 @@ async fn test_origin_preservation() {
         ("10.3.0.0/24", "192.168.3.1", Origin::Incomplete),
     ];
 
-    for (prefix, next_hop, origin) in test_routes {
+    for (prefix, nh, origin) in test_routes {
         announce_route(
             server1,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: prefix.to_string(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 origin: Some(origin),
                 ..Default::default()
             })),
@@ -80,7 +80,7 @@ async fn test_origin_preservation() {
     }
 
     // Helper to build expected routes with different AS_PATH, next_hop, and peer_addr
-    let build_expected_routes = |as_path: Vec<AsPathSegment>, next_hop: &str, peer_addr: String| {
+    let build_expected_routes = |as_path: Vec<AsPathSegment>, nh: &str, peer_addr: String| {
         test_routes
             .iter()
             .map(|(prefix, _, origin)| {
@@ -88,7 +88,7 @@ async fn test_origin_preservation() {
                     prefix,
                     PathParams {
                         as_path: as_path.clone(),
-                        next_hop: next_hop.to_string(),
+                        next_hop: nh.to_string(),
                         peer_addr: peer_addr.clone(),
                         origin: Some(*origin),
                         local_pref: Some(100),
@@ -325,7 +325,7 @@ async fn test_ebgp_prepend_overflows_segment() {
 }
 
 #[tokio::test]
-async fn test_next_hop_locally_originated_to_ibgp() {
+async fn test_nh_locally_originated_to_ibgp() {
     // RFC 4271 Section 5.1.3: NEXT_HOP for locally-originated routes
     //
     // "When announcing a locally-originated route to an internal peer, the BGP speaker
@@ -374,7 +374,7 @@ async fn test_next_hop_locally_originated_to_ibgp() {
 }
 
 #[tokio::test]
-async fn test_next_hop_rewrite_to_ebgp() {
+async fn test_nh_rewrite_to_ebgp() {
     // RFC 4271 Section 5.1.3: NEXT_HOP handling when advertising to eBGP
     //
     // "By default, the BGP speaker SHOULD use the IP address of the interface
@@ -861,7 +861,7 @@ async fn test_unknown_optional_attribute_propagation() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65001]),
-                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+                &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
                 &unknown_attr,
             ],
             &[24, 192, 168, 1],
@@ -912,7 +912,7 @@ async fn test_unknown_optional_attribute_propagation() {
 async fn test_tunnel_encap_scoping() {
     let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
     let encapsulation = from_encapsulation(7);
-    let ext_communities = [route_target.to_be_bytes(), encapsulation.to_be_bytes()].concat();
+    let ext_comms = [route_target.to_be_bytes(), encapsulation.to_be_bytes()].concat();
     // IP-in-IP with Tunnel Egress Endpoint 10.0.0.10 (RFC 9012 Section 3.1)
     let valid = vec![0, 7, 0, 12, 6, 10, 0, 0, 0, 0, 0, 1, 10, 0, 0, 10];
     // TLV overruns the attribute (RFC 9012 Section 13)
@@ -994,14 +994,9 @@ async fn test_tunnel_encap_scoping() {
                 &[
                     &attr_origin_igp(),
                     &as_path,
-                    &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+                    &attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
                     &attr_local_pref(100),
-                    &build_attr_bytes(
-                        flags,
-                        attr_type_code::EXTENDED_COMMUNITIES,
-                        16,
-                        &ext_communities,
-                    ),
+                    &build_attr_bytes(flags, attr_type_code::EXTENDED_COMMUNITIES, 16, &ext_comms),
                     &build_attr_bytes(
                         flags,
                         attr_type_code::TUNNEL_ENCAPSULATION,
@@ -1021,7 +1016,7 @@ async fn test_tunnel_encap_scoping() {
         } else {
             vec![route_target]
         };
-        assert_eq!(update.extended_communities(), Some(expected), "{name}");
+        assert_eq!(update.ext_comms(), Some(expected), "{name}");
     }
 }
 
@@ -1259,13 +1254,13 @@ async fn test_med_best_path_independent_of_arrival_order() {
 }
 
 #[tokio::test]
-async fn test_normal_community_propagation() {
+async fn test_normal_comm_propagation() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
-    let communities = vec![
-        community::from_asn_value(65001, 100),
-        community::from_asn_value(65001, 200),
-        community::from_asn_value(65001, 300),
+    let comms = vec![
+        comm::from_asn_value(65001, 100),
+        comm::from_asn_value(65001, 200),
+        comm::from_asn_value(65001, 300),
     ];
 
     announce_route(
@@ -1273,7 +1268,7 @@ async fn test_normal_community_propagation() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.0.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: communities.clone(),
+            communities: comms.clone(),
             ..Default::default()
         })),
     )
@@ -1284,7 +1279,7 @@ async fn test_normal_community_propagation() {
         vec![expected_route(
             "10.0.0.0/24",
             PathParams {
-                communities,
+                communities: comms,
                 ..PathParams::from_peer(&server1)
             },
         )],
@@ -1293,7 +1288,7 @@ async fn test_normal_community_propagation() {
 }
 
 #[tokio::test]
-async fn test_well_known_communities() {
+async fn test_well_known_comms() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
     // Add routes with well-known communities (should be filtered)
@@ -1302,7 +1297,7 @@ async fn test_well_known_communities() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.1.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![community::NO_ADVERTISE],
+            communities: vec![comm::NO_ADVERTISE],
             ..Default::default()
         })),
     )
@@ -1313,7 +1308,7 @@ async fn test_well_known_communities() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.2.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![community::NO_EXPORT],
+            communities: vec![comm::NO_EXPORT],
             ..Default::default()
         })),
     )
@@ -1324,7 +1319,7 @@ async fn test_well_known_communities() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.3.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![community::NO_EXPORT_SUBCONFED],
+            communities: vec![comm::NO_EXPORT_SUBCONFED],
             ..Default::default()
         })),
     )
@@ -1375,13 +1370,13 @@ async fn test_well_known_communities() {
 }
 
 #[tokio::test]
-async fn test_extended_communities_filtering() {
+async fn test_ext_comms_filtering() {
     // RFC 4360: Transitive propagate everywhere, non-transitive filtered on eBGP only
     let transitive = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
     let non_transitive = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 200)
         | ((TYPE_NON_TRANSITIVE_BIT as u64) << 56);
 
-    let announced_next_hop = "192.168.1.1".to_string();
+    let announced_nh = "192.168.1.1".to_string();
 
     let tests = vec![
         (
@@ -1424,11 +1419,11 @@ async fn test_extended_communities_filtering() {
         ),
     ];
 
-    for (name, asn1, asn2, expected_as_path, expected_communities) in tests {
+    for (name, asn1, asn2, expected_as_path, expected_comms) in tests {
         let [server1, server2] = &mut create_asn_chain([asn1, asn2], None).await;
 
-        let expected_next_hop = if asn1 == asn2 {
-            announced_next_hop.clone()
+        let expected_nh = if asn1 == asn2 {
+            announced_nh.clone()
         } else {
             server1.addr.to_string()
         };
@@ -1437,7 +1432,7 @@ async fn test_extended_communities_filtering() {
             server1,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: "10.0.0.0/24".to_string(),
-                next_hop: announced_next_hop.clone(),
+                next_hop: announced_nh.clone(),
                 extended_communities: vec![transitive, non_transitive],
                 ..Default::default()
             })),
@@ -1450,10 +1445,10 @@ async fn test_extended_communities_filtering() {
                 "10.0.0.0/24",
                 PathParams {
                     as_path: expected_as_path,
-                    next_hop: expected_next_hop,
+                    next_hop: expected_nh,
                     peer_addr: server1.addr.to_string(),
                     local_pref: Some(100),
-                    extended_communities: expected_communities,
+                    extended_communities: expected_comms,
                     ..Default::default()
                 },
             )],
@@ -1465,7 +1460,7 @@ async fn test_extended_communities_filtering() {
 }
 
 #[tokio::test]
-async fn test_large_community_propagation() {
+async fn test_large_comm_propagation() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
     let large_comms = vec![
@@ -1629,12 +1624,11 @@ async fn test_tunnel_encap_ipv6() {
             tunnel.len() as u8,
             tunnel,
         );
-        for (next_hop, tunnel_attr) in [("2001:db8::1", None), ("2001:db8::2", Some(&tunnel_attr))]
-        {
+        for (nh, tunnel_attr) in [("2001:db8::1", None), ("2001:db8::2", Some(&tunnel_attr))] {
             let mut attrs = vec![
                 attr_origin_igp(),
                 attr_as_path_2byte(vec![65002]),
-                attr_mp_reach_ipv6(next_hop.parse().unwrap(), &nlri),
+                attr_mp_reach_ipv6(nh.parse().unwrap(), &nlri),
             ];
             attrs.extend(tunnel_attr.cloned());
             let attr_refs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
@@ -1659,13 +1653,13 @@ async fn test_tunnel_encap_ipv6() {
                         .and_then(|route| route.paths.first());
                     match (path, want) {
                         (Some(path), Some(count)) => {
-                            path.next_hop == next_hop && path.tunnel_encap.len() == count
+                            path.next_hop == nh && path.tunnel_encap.len() == count
                         }
                         (None, None) => true,
                         _ => false,
                     }
                 },
-                &format!("{name}: {prefix} via {next_hop}"),
+                &format!("{name}: {prefix} via {nh}"),
             )
             .await;
         }
@@ -1743,7 +1737,7 @@ async fn test_tunnel_encap_propagation() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65002]),
-                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+                &attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
                 &build_attr_bytes(
                     flags,
                     attr_type_code::TUNNEL_ENCAPSULATION,
@@ -1885,7 +1879,7 @@ async fn test_partial_bit_kept() {
     let mut attrs = vec![
         attr_origin_igp(),
         attr_as_path_2byte(vec![65002]),
-        attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+        attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
     ];
     for (type_code, value, partial) in &cases {
         let partial_flag = if *partial { attr_flags::PARTIAL } else { 0 };
@@ -1975,7 +1969,7 @@ async fn test_four_octet_asn_propagation() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_4byte(vec![4200000002]),
-                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
                 &attr_aggregator(aggregator_asn, aggregator_ip),
             ],
             &[24, 10, 0, 0], // 10.0.0.0/24
@@ -2088,7 +2082,7 @@ async fn test_four_octet_asn_malformed_as4_path() {
                     as_path_value.len() as u8,
                     &as_path_value,
                 ),
-                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
                 &build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AS4_PATH,
@@ -2150,7 +2144,7 @@ async fn test_four_octet_asn_malformed_as4_aggregator() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65002]),
-                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
                 &build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AS4_AGGREGATOR,
@@ -2379,7 +2373,7 @@ async fn test_best_path_selection() {
             s1_as_path: vec![],
             s1_local_pref: Some(200),
             s1_med: None,
-            s1_communities: vec![community::LLGR_STALE],
+            s1_communities: vec![comm::LLGR_STALE],
             s1_originator_id: None,
             s1_cluster_list: vec![],
             s2_next_hop: "192.168.2.9",
@@ -2473,7 +2467,7 @@ async fn test_large_community_set_over_255_bytes_readvertises() {
     // S1's route to S3; without the flag the length truncates and S3 resets.
     let [server1, server2, server3] = &mut create_asn_chain([65001, 65002, 65003], None).await;
 
-    let large_communities: Vec<LargeCommunity> = (0..30)
+    let large_comms: Vec<LargeCommunity> = (0..30)
         .map(|i| LargeCommunity::new(i, i * 2, i * 3))
         .collect();
 
@@ -2482,13 +2476,13 @@ async fn test_large_community_set_over_255_bytes_readvertises() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.0.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            large_communities: large_communities.clone(),
+            large_communities: large_comms.clone(),
             ..Default::default()
         })),
     )
     .await;
 
-    let expected_large_comms: Vec<proto::LargeCommunity> = large_communities
+    let expected_large_comms: Vec<proto::LargeCommunity> = large_comms
         .iter()
         .map(|lc| proto::LargeCommunity {
             global_admin: lc.global_admin,
@@ -2536,21 +2530,21 @@ async fn test_route_too_large_to_send_withdraws_previous() {
 
     // UPDATE for 10.0.0.0/24 with `count` large communities
     let update = |count: u32| {
-        let mut large_communities = vec![
+        let mut large_comms = vec![
             attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::EXTENDED_LENGTH,
             attr_type_code::LARGE_COMMUNITIES,
         ];
-        large_communities.extend_from_slice(&(count as u16 * 12).to_be_bytes());
+        large_comms.extend_from_slice(&(count as u16 * 12).to_be_bytes());
         for i in 0..count {
             for value in [65002, i, i] {
-                large_communities.extend_from_slice(&value.to_be_bytes());
+                large_comms.extend_from_slice(&value.to_be_bytes());
             }
         }
         let attrs = [
             attr_origin_igp(),
             attr_as_path_4byte(vec![65002]),
-            attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
-            large_communities,
+            attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+            large_comms,
         ];
         let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
         build_raw_update(&[], &attrs, &[24, 10, 0, 0], None)

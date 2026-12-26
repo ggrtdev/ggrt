@@ -16,7 +16,7 @@
 
 use super::proto;
 use super::proto::tunnel_encap_sub_tlv::{SubTlv as ProtoSubTlv, Unknown};
-use crate::bgp::wire::tunnel_encap::{Encapsulation, SubTlv, SubTlvValue, Tunnel, TunnelEndpoint};
+use crate::bgp::wire::tunnel::{Encapsulation, SubTlv, SubTlvValue, Tunnel, TunnelEndpoint};
 
 pub fn tunnel_to_proto(tunnel: &Tunnel) -> proto::TunnelEncapTlv {
     proto::TunnelEncapTlv {
@@ -115,7 +115,7 @@ fn sub_tlv_to_proto(sub_tlv: &SubTlv) -> proto::TunnelEncapSubTlv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::tunnel_encap::TunnelEncap;
+    use crate::bgp::wire::tunnel::TunnelEncap;
 
     #[test]
     fn test_tunnel_to_proto_shows_sub_tlvs_as_received() {

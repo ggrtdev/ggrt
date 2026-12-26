@@ -24,10 +24,10 @@ before you push:
 ## Setup
 
 On Linux, install a C toolchain, `pkg-config`, OpenSSL headers, `unzip`,
-`curl` and [rustup](https://rustup.rs). On Ubuntu:
+`curl`, `pytest` and [rustup](https://rustup.rs). On Ubuntu:
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libssl-dev unzip curl git
+sudo apt-get install -y build-essential pkg-config libssl-dev unzip curl git python3-pytest
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
 ```
 
@@ -39,6 +39,10 @@ make setup                 # installs protoc >= 3.15 if it's missing
 make                       # release build
 ```
 
+The system tests need Python 3.12 or newer and `pytest`, and no other
+Python packages. The OS packages are enough: there is no virtualenv and no
+pinned version.
+
 ## Build and test
 
 ```bash
@@ -47,10 +51,6 @@ make test    # lint, all tests with cargo-nextest, then the system tests
 make ci      # make test + Linux system tests (needs sudo), same as CI
 cargo test -p ggrt --test bgp_collision   # one integration test file
 ```
-
-ggsh tests run the real `ggbgpd` and `ggsh` binaries. `make test` builds them
-first. If you run `cargo test -p ggsh` directly, build them first with
-`cargo build --bin ggbgpd --bin ggsh`.
 
 See [Testing](testing.md) for how to write tests.
 
@@ -83,7 +83,7 @@ Install the toolchain in the VM, as in [Setup](#setup):
 
 ```bash
 limactl shell ggrt
-sudo apt-get install -y build-essential pkg-config libssl-dev unzip curl git
+sudo apt-get install -y build-essential pkg-config libssl-dev unzip curl git python3-pytest
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
 source ~/.cargo/env
 cd ~/path/to/ggrt   # your Mac checkout, same path

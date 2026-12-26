@@ -64,12 +64,12 @@ fn as_path_set_config(name: &str, patterns: Vec<&str>) -> DefinedSetConfig {
     }
 }
 
-fn community_set_config(name: &str, communities: Vec<&str>) -> DefinedSetConfig {
+fn community_set_config(name: &str, comms: Vec<&str>) -> DefinedSetConfig {
     DefinedSetConfig {
         set_type: "community-set".to_string(),
         name: name.to_string(),
         config: Some(defined_set_config::Config::CommunitySet(CommunitySetData {
-            communities: communities.into_iter().map(|c| c.to_string()).collect(),
+            communities: comms.into_iter().map(|c| c.to_string()).collect(),
         })),
     }
 }
@@ -110,12 +110,12 @@ fn expected_as_path_set_info(name: &str, patterns: Vec<&str>) -> DefinedSetInfo 
     }
 }
 
-fn expected_community_set_info(name: &str, communities: Vec<&str>) -> DefinedSetInfo {
+fn expected_community_set_info(name: &str, comms: Vec<&str>) -> DefinedSetInfo {
     DefinedSetInfo {
         set_type: "community-set".to_string(),
         name: name.to_string(),
         set_data: Some(defined_set_info::SetData::CommunitySet(CommunitySetData {
-            communities: communities.into_iter().map(|c| c.to_string()).collect(),
+            communities: comms.into_iter().map(|c| c.to_string()).collect(),
         })),
     }
 }

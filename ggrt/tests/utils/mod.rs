@@ -15,5 +15,6 @@
 pub mod bmp;
 pub mod common;
 pub mod rtr;
+pub mod sh;
 
 pub use common::*;

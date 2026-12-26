@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use super::krib::forwarding_nh;
-use super::{bmp_route_format, BgpServer, BmpOp, ConnectionInfo};
+use super::{bmp_route_format, BgpServer, BmpOp, LocalNextHops};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
 use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::UpdateMessage;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
 use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
@@ -108,9 +108,9 @@ impl BgpServer {
             };
 
             let peer_asn = conn.asn.unwrap_or(local_asn);
-            let conn_info = conn.conn_info.as_ref();
-            let (local_ipv4, local_ipv6) = local_next_hops(conn_info, local_addr);
-            let local_link_local = conn_info.and_then(|ci| ci.next_hops.link_local);
+            let nhs = conn.next_hops.as_ref();
+            let (local_ipv4, local_ipv6) = local_nhs(nhs, local_addr);
+            let local_link_local = nhs.and_then(|nhs| nhs.link_local);
             let send_format = conn.send_format();
             let negotiated_afi_safis = conn.negotiated_afi_safis();
 
@@ -176,9 +176,9 @@ impl BgpServer {
                 return;
             };
             let send_format = conn.send_format();
-            let conn_info = conn.conn_info.as_ref();
-            let (local_ipv4, local_ipv6) = local_next_hops(conn_info, self.local_addr);
-            let local_link_local = conn_info.and_then(|ci| ci.next_hops.link_local);
+            let nhs = conn.next_hops.as_ref();
+            let (local_ipv4, local_ipv6) = local_nhs(nhs, self.local_addr);
+            let local_link_local = nhs.and_then(|nhs| nhs.link_local);
             let negotiated_afi_safis = conn.negotiated_afi_safis();
             (
                 peer_asn,
@@ -285,12 +285,12 @@ impl BgpServer {
 
 /// Our NEXT_HOP addresses by family. Before connection info arrives, use the
 /// listen address.
-fn local_next_hops(
-    conn_info: Option<&ConnectionInfo>,
+fn local_nhs(
+    nhs: Option<&LocalNextHops>,
     listen_addr: IpAddr,
 ) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    match (conn_info, listen_addr) {
-        (Some(info), _) => (info.next_hops.ipv4, info.next_hops.ipv6),
+    match (nhs, listen_addr) {
+        (Some(nhs), _) => (nhs.ipv4, nhs.ipv6),
         (None, IpAddr::V4(addr)) => (Some(addr), None),
         (None, IpAddr::V6(addr)) => (None, Some(addr)),
     }
@@ -307,7 +307,7 @@ fn krib_change(
     let RouteKey::Prefix(prefix) = *key else {
         return None;
     };
-    let nh = best.and_then(|path| forwarding_nh(path.source(), *path.next_hop(), iface));
+    let nh = best.and_then(|path| forwarding_nh(path.source(), *path.nh(), iface));
     let Some(nh) = nh else {
         return Some(KribChange::Remove(RouteProtocol::Bgp, prefix));
     };
@@ -334,12 +334,12 @@ mod tests {
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
         let eth1 = || InterfaceIndex::new(3);
         let on_eth1 = NextHop::LinkLocal(link_local, InterfaceIndex::new(3).unwrap());
-        let path = |next_hop, multihop| {
+        let path = |nh, multihop| {
             let peer_ip = "192.0.2.9".parse().unwrap();
             let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
             Some(create_test_path_with(peer_ip, bgp_id, |path| {
                 path.update_attrs(|attrs| {
-                    attrs.next_hop = next_hop;
+                    attrs.next_hop = nh;
                     attrs.source = RouteSource::Ebgp {
                         peer_ip,
                         bgp_id,
@@ -348,11 +348,11 @@ mod tests {
                 })
             }))
         };
-        let set = |next_hop| {
+        let set = |nh| {
             Some(KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix,
-                nhs: BTreeMap::from([(next_hop, Weight::ONE)]),
+                nhs: BTreeMap::from([(nh, Weight::ONE)]),
             }))
         };
         let remove = Some(KribChange::Remove(RouteProtocol::Bgp, prefix));

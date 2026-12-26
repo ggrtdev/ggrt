@@ -15,8 +15,9 @@
 use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError};
 use crate::bgp::metrics;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::server::ops::ServerOp;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::server::ConnectionInfo;
 use crate::telemetry::Unit;
 use std::time::Instant;
 
@@ -87,12 +88,14 @@ impl Peer {
                     {
                         let _ = self.server_tx.send(ServerOp::PeerConnectionInfo {
                             peer_ip: self.addr,
-                            // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d.
-                            local_addr: local_addr.ip().to_canonical(),
-                            local_port: local_addr.port(),
-                            remote_port: remote_addr.port(),
-                            sent_open: sent_open.clone(),
-                            received_open: received_open.clone(),
+                            conn_info: ConnectionInfo {
+                                // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d.
+                                local_addr: local_addr.ip().to_canonical(),
+                                local_port: local_addr.port(),
+                                remote_port: remote_addr.port(),
+                                sent_open: sent_open.clone(),
+                                received_open: received_open.clone(),
+                            },
                             negotiated_capabilities: self.capabilities.clone(),
                         });
                     }

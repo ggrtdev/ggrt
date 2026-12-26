@@ -4,7 +4,8 @@
 set -e
 
 # rsync copies the checkout into a Lima VM.
-pkg install -y bash protobuf curl gmake sudo rsync
+pkg install -y bash protobuf curl gmake sudo rsync python3
+pkg install -y "$(python3 -c 'import sys; print("py%d%d-pytest" % sys.version_info[:2])')"
 
 NEXTEST_VERSION=0.9.152
 if [ "$(uname -m)" = amd64 ]; then

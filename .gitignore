@@ -2,3 +2,4 @@
 /release
 *.tar.gz
 .hugo_build.lock
+__pycache__/

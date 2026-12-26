@@ -10,9 +10,9 @@ How to write tests for ggrt. For the commands that run them, see
 |---|---|---|
 | `#[cfg(test)]` modules in `src/` | unit tests | `cargo test -p <crate> --lib` |
 | `ggrt/tests/` | integration tests: in-process servers over real TCP | `cargo test -p ggrt --test <file>` |
-| `ggsh/tests/` | ggsh end to end: real `ggbgpd` and `ggsh` subprocesses | `cargo test -p ggsh --test bgp` |
-| `systests/` | shell tests against release binaries in `${CARGO_TARGET_DIR:-target}/release`, or `BGPD` / `GGSH` | `make systest` |
-| `loadtests/` | load tests | `make loadtest` |
+| `ggrt/tests/sh_*.rs` | ggsh end to end: real `ggbgpd` and `ggsh` subprocesses | `cargo test -p ggrt --test sh_bgp` |
+| `tests/system/` | pytest: release binaries in `${CARGO_TARGET_DIR:-target}/release`, or `BGPD` / `RTD` / `GGSH` | `make systest`, `make systest-linux` |
+| `tests/load/` | load tests | `make loadtest` |
 
 ## Rules
 
@@ -142,7 +142,7 @@ To build malformed messages:
 - `build_raw_update`, `build_raw_message`, `build_raw_keepalive`,
   `build_raw_notification`, `build_raw_route_refresh`.
 - `build_attr_bytes(flags, type_code, len, value)` and ready-made attributes
-  such as `attr_origin_igp()`, `attr_as_path_empty()`, `attr_next_hop(ip)`.
+  such as `attr_origin_igp()`, `attr_as_path_empty()`, `attr_nh(ip)`.
 
 From `ggrt/tests/bgp_errors_header.rs`:
 
@@ -175,18 +175,38 @@ async fn test_invalid_marker() {
 
 ## ggsh tests
 
-`ggsh/tests/common` has the `Ggrt` harness. `Ggrt::new(seed_conf)` writes
+`ggrt/tests/utils/sh.rs` has the `Ggrt` harness. `Ggrt::new(seed_conf)` writes
 `ggrt.conf` into a temp dir, starts a real `ggbgpd` on it, and runs the real
 `ggsh` binary against it. Check results with `ggrt.client` (gRPC) or by
 reading `ggrt.conf` back.
 
-The binaries come from `GGBGPD_BIN` / `GGSH_BIN`, or from
-`{debug,release}` in the test's own target dir (`CARGO_TARGET_DIR` works). Rebuild them before you run these tests
-(`cargo build --bin ggbgpd --bin ggsh`), or you test stale binaries.
+Cargo builds both binaries before it runs these tests.
+
+## System tests
+
+`tests/system/` runs the release binaries as users do: real daemons,
+configured with `ggsh`, and on Linux a real kernel. Write one when a test
+needs the kernel or several daemons. Everything else goes in `ggrt/tests/`.
+
+| Files | Needs | Topology |
+|---|---|---|
+| `test_linux_*.py` | root on Linux | the `topo` fixture: routers in network namespaces, joined with `topo.link()` |
+| the others | nothing, they also run on FreeBSD | the `loopback_pair` fixture: two `ggbgpd` on loopback |
+
+`topo.py` has the helpers: `Router` (start and stop a daemon, `ggsh`,
+`configure`, the kernel's routes), `bgp_conf`, `peer_conf`, `poll_until` and
+`poll_while`. When a test fails, pytest prints each daemon's log.
+
+Run one test, after `make systest` has built the binaries:
+
+```bash
+python3 -m pytest tests/system -k test_ggsh
+sudo CARGO_TARGET_DIR="$CARGO_TARGET_DIR" python3 -m pytest tests/system -k test_multihop
+```
 
 ## Fuzzing
 
-`fuzz/` holds cargo-fuzz targets, built against this checkout. Change them
+`tests/fuzz/` holds cargo-fuzz targets, built against this checkout. Change them
 with the code they call: `make lint` and `make test` build and lint them
 (on the pinned toolchain, sharing `target/`, without running them), so a
 change that breaks a target fails CI. They add seconds once `target/` is
@@ -206,13 +226,13 @@ Checks are named, e.g. `[rib-order]` in the panic message.
 `FUZZ_KNOWN=rib-order,foreign-safi` switches checks off while their bug is
 open, so fuzzing goes on past them; `FUZZ_KNOWN=all` switches them all off,
 e.g. for `cargo fuzz coverage`. Shared code (input formats, the
-independent UPDATE decoder) is in `fuzz/src/lib.rs`.
+independent UPDATE decoder) is in `tests/fuzz/src/lib.rs`.
 
 Run a target with nightly and cargo-fuzz:
 
 ```bash
 make fuzz target=bgp_message      # cargo +nightly fuzz run, with its dictionary
-cargo +nightly fuzz run --fuzz-dir fuzz rib fuzz/artifacts/rib/crash-...   # reproduce a crash
+cargo +nightly fuzz run --fuzz-dir tests/fuzz rib tests/fuzz/artifacts/rib/crash-...   # reproduce a crash
 ```
 
 When you add code that parses peer input or changes RIB or session

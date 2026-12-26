@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use super::msg::{Message, MessageType};
-use super::utils::{PeerDistinguisher, PeerHeader};
+use super::utils::PeerHeader;
 use crate::bgp::peer::FsmEvent;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg::Message as BgpMessage;
-use std::net::IpAddr;
-use std::time::SystemTime;
 
 impl PeerDownReason {
     fn reason_code(&self) -> u8 {
@@ -58,27 +56,9 @@ pub struct PeerDownMessage {
 }
 
 impl PeerDownMessage {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        peer_distinguisher: PeerDistinguisher,
-        peer_addr: IpAddr,
-        peer_as: u32,
-        peer_bgp_id: u32,
-        post_policy: bool,
-        use_4byte_asn: bool,
-        timestamp: Option<SystemTime>,
-        reason: PeerDownReason,
-    ) -> Self {
+    pub fn new(peer_header: PeerHeader, reason: PeerDownReason) -> Self {
         Self {
-            peer_header: PeerHeader::new(
-                peer_distinguisher,
-                peer_addr,
-                peer_as,
-                peer_bgp_id,
-                post_policy,
-                use_4byte_asn,
-                timestamp,
-            ),
+            peer_header,
             reason,
         }
     }
@@ -105,7 +85,7 @@ impl Message for PeerDownMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use crate::bgp::bmp::utils::test_peer_header;
 
     #[test]
     fn test_peer_down_message_no_notification() {
@@ -117,13 +97,7 @@ mod tests {
         for (event, expected) in cases {
             let name = format!("{:?}", event);
             let msg = PeerDownMessage::new(
-                PeerDistinguisher::Global,
-                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                65001,
-                0x01010101,
-                false,
-                true,
-                Some(SystemTime::now()),
+                test_peer_header(),
                 PeerDownReason::LocalNoNotification(event),
             );
 
@@ -140,16 +114,8 @@ mod tests {
 
         let notif =
             NotificationMessage::new(BgpError::Cease(CeaseSubcode::AdministrativeReset), vec![]);
-        let msg = PeerDownMessage::new(
-            PeerDistinguisher::Global,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
-            0x01010101,
-            false,
-            true,
-            Some(SystemTime::now()),
-            PeerDownReason::LocalNotification(notif),
-        );
+        let msg =
+            PeerDownMessage::new(test_peer_header(), PeerDownReason::LocalNotification(notif));
 
         let serialized = msg.serialize();
         assert_eq!(serialized[0], 3); // Version

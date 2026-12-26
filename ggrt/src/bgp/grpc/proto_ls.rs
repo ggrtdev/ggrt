@@ -15,11 +15,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::proto;
-use crate::bgp::wire::bgpls::LsTlv;
-use crate::bgp::wire::bgpls_attr::{
+use crate::bgp::wire::ls::LsTlv;
+use crate::bgp::wire::ls_attr::{
     build_ls_attr, LinkAttrTlv, LsAttr, LsAttrTlv, NodeAttrTlv, PrefixAttrTlv,
 };
-use crate::bgp::wire::bgpls_nlri::{
+use crate::bgp::wire::ls_nlri::{
     build_ls_nlri, LinkDescriptor, LsDescriptors, LsNlri, LsNlriType, LsProtocolId, NodeDescriptor,
     PrefixDescriptor,
 };

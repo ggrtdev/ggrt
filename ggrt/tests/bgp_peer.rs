@@ -21,12 +21,12 @@ use ggrt::bgp::grpc::proto::{
     remove_route_request, AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest,
     Origin, Peer, RemoveRouteRequest, ResetType, RibType, Safi, SessionConfig,
 };
-use ggrt::bgp::wire::community;
+use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::mp::{self, AfiSafi};
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::bgp::wire::multiprotocol::{self, AfiSafi};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -831,7 +831,7 @@ async fn test_delay_open_negotiates_capabilities() {
         &[
             &attr_origin_igp(),
             &attr_as_path_4byte(vec![peer_asn]),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
         ],
         &[24, 10, 0, 0], // 10.0.0.0/24
         None,
@@ -1828,8 +1828,8 @@ async fn test_eor_sent_for_each_session_family() {
     )
     .await;
 
-    let ipv4 = AfiSafi::new(multiprotocol::Afi::Ipv4, multiprotocol::Safi::Unicast);
-    let ipv6 = AfiSafi::new(multiprotocol::Afi::Ipv6, multiprotocol::Safi::Unicast);
+    let ipv4 = AfiSafi::new(mp::Afi::Ipv4, mp::Safi::Unicast);
+    let ipv6 = AfiSafi::new(mp::Afi::Ipv6, mp::Safi::Unicast);
     let cases = [
         (
             "IPv4",
@@ -1916,7 +1916,7 @@ async fn test_graceful_restart_sweeps_stale() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65002]),
-                &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             ],
             &[net.prefix_length, octets[0], octets[1], octets[2]],
             None,
@@ -2134,7 +2134,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
         ],
         &[24, 10, 0, 0], // 10.0.0.0/24
         None,
@@ -2439,24 +2439,20 @@ async fn test_graceful_session_shutdown_receiver() {
     let (server, mut peer) = setup_server_and_fake_peer().await;
     apply_import_accept_all(&server, &peer.addr).await;
 
-    let next_hop = Ipv4Addr::new(127, 0, 0, 2);
+    let nh = Ipv4Addr::new(127, 0, 0, 2);
 
     // Send a route WITH GRACEFUL_SHUTDOWN community
     let nlri_with_gshut = &[24u8, 10, 1, 0]; // 10.1.0.0/24
-    let update_gshut = build_ebgp_update_with_communities(
-        65002,
-        next_hop,
-        &[community::GRACEFUL_SHUTDOWN],
-        nlri_with_gshut,
-    );
+    let update_gshut =
+        build_ebgp_update_with_comms(65002, nh, &[comm::GRACEFUL_SHUTDOWN], nlri_with_gshut);
     peer.send_raw(&update_gshut).await;
 
     // Send a route WITHOUT GRACEFUL_SHUTDOWN community
     let nlri_no_gshut = &[24u8, 10, 2, 0]; // 10.2.0.0/24
-    let update_no_gshut = build_ebgp_update_with_communities(65002, next_hop, &[], nlri_no_gshut);
+    let update_no_gshut = build_ebgp_update_with_comms(65002, nh, &[], nlri_no_gshut);
     peer.send_raw(&update_no_gshut).await;
 
-    let next_hop_str = "127.0.0.2".to_string();
+    let nh_str = "127.0.0.2".to_string();
     poll_rib(&[(
         &server,
         vec![
@@ -2464,11 +2460,11 @@ async fn test_graceful_session_shutdown_receiver() {
                 "10.1.0.0/24",
                 PathParams {
                     as_path: vec![as_sequence(vec![65002])],
-                    next_hop: next_hop_str.clone(),
+                    next_hop: nh_str.clone(),
                     peer_addr: peer.addr.clone(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(0),
-                    communities: vec![community::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN],
                     ..Default::default()
                 },
             ),
@@ -2476,7 +2472,7 @@ async fn test_graceful_session_shutdown_receiver() {
                 "10.2.0.0/24",
                 PathParams {
                     as_path: vec![as_sequence(vec![65002])],
-                    next_hop: next_hop_str,
+                    next_hop: nh_str,
                     peer_addr: peer.addr.clone(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(100),
@@ -2527,7 +2523,7 @@ async fn test_graceful_session_shutdown_initiator() {
                 "10.0.0.0/24",
                 PathParams {
                     local_pref: Some(0),
-                    communities: vec![community::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN],
                     ..PathParams::from_peer(&server1)
                 },
             )],
@@ -2572,12 +2568,12 @@ async fn test_dynamic_graceful_shutdown_toggle() {
     )
     .await;
 
-    let route_at = |communities: Vec<u32>, local_pref: u32| {
+    let route_at = |comms: Vec<u32>, local_pref: u32| {
         expected_route(
             "10.0.0.0/24",
             PathParams {
                 local_pref: Some(local_pref),
-                communities,
+                communities: comms,
                 ..PathParams::from_peer(&server1)
             },
         )
@@ -2590,11 +2586,7 @@ async fn test_dynamic_graceful_shutdown_toggle() {
         .set_peer_graceful_shutdown(server2.addr.to_string(), true)
         .await
         .unwrap();
-    poll_rib(&[(
-        &server2,
-        vec![route_at(vec![community::GRACEFUL_SHUTDOWN], 0)],
-    )])
-    .await;
+    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN], 0)])]).await;
 
     server1
         .client
@@ -2657,7 +2649,7 @@ async fn test_gr_restart_time_zero_sweeps_immediately() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
         ],
         &[24, 10, 0, 0],
         None,
@@ -2894,7 +2886,7 @@ async fn test_gr_non_gr_family_removed_on_disconnect() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 0],
@@ -3001,7 +2993,7 @@ async fn test_routes_before_disconnect_not_installed_after_reconnect() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 1], // 10.0.1.0/24

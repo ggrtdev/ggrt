@@ -14,8 +14,8 @@
 
 //! EVPN NLRI (AFI 25, SAFI 70): RFC 7432 Section 7 and RFC 9136 Section 3.
 
-use super::byte_reader::{ByteReader, Truncated};
-use super::route_distinguisher::RouteDistinguisher;
+use super::rd::RouteDistinguisher;
+use super::reader::{ByteReader, Truncated};
 use crate::bgp::log::warn;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::fmt;

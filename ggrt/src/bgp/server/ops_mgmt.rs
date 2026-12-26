@@ -16,51 +16,28 @@ use super::config::{
     block_text, canonical_ls_nlri, change_config, check_body, commit_config, remove_originate,
     save_originates,
 };
-use super::metrics::STATS_TIMEOUT;
-use super::Error;
 use super::{
-    bmp_route_format, AdminState, BgpServer, BmpOp, BmpPeerStats, ConfigChange, ConfigSnapshot,
+    bmp_route_format, BgpServer, BmpOp, BmpPeerStats, ConfigChange, ConfigSnapshot, Error,
     GetPeerResponse, GetPeersResponse, PeerInfo, PolicyDirection, ResetType, Table,
 };
 use crate::bgp::log::info;
-use crate::bgp::peer::{PeerOp, PeerStatistics};
+use crate::bgp::peer::outgoing::batch_announcements;
 use crate::bgp::policy::DefinedSetType;
-use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
-use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
+use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
+use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey, RoutePath};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    bmp_block_from_config, peer_block_from_config, policy_definition_to_block,
-    rpki_block_from_config, AsPathSetConfig, BmpConfig, CommunitySetConfig, DefinedSetConfig,
-    NeighborSetConfig, PeerConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig,
+    bmp_block_from_config, rpki_block_from_config, BmpConfig, DefinedSetConfig, PeerConfig,
     RpkiCacheConfig, StatementConfig,
 };
-use crate::conf::lang::{parse, push_block, push_stmt, remove_stmts, set_stmt};
-use crate::conf::lang_bgp::{
-    BgpServiceBody, BgpStmt, FamilyDirective, FamilyDirectiveKey, OriginateLsRoute, OriginateRoute,
-    PeerBlock, PeerKey, Setting,
-};
-use crate::net::IpNetwork;
-
 use crate::conf::fs::config_hash;
+use crate::conf::lang::{parse, push_block, remove_stmts};
+use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, OriginateLsRoute, OriginateRoute};
+use crate::net::IpNetwork;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
-
-use crate::bgp::rpki::manager::{RpkiCacheState, RpkiOp};
-use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
-
-/// Map a DefinedSetConfig to its DefinedSetType.
-fn defined_set_type(set: &DefinedSetConfig) -> DefinedSetType {
-    match set {
-        DefinedSetConfig::PrefixSet(_) => DefinedSetType::PrefixSet,
-        DefinedSetConfig::NeighborSet(_) => DefinedSetType::NeighborSet,
-        DefinedSetConfig::AsPathSet(_) => DefinedSetType::AsPathSet,
-        DefinedSetConfig::CommunitySet(_) => DefinedSetType::CommunitySet,
-        DefinedSetConfig::ExtCommunitySet(_) => DefinedSetType::ExtCommunitySet,
-        DefinedSetConfig::LargeCommunitySet(_) => DefinedSetType::LargeCommunitySet,
-    }
-}
 
 // Management operations that can be sent to the BGP server
 pub enum MgmtOp {
@@ -211,6 +188,66 @@ pub enum MgmtOp {
 pub struct PolicyInfoResponse {
     pub name: String,
     pub statements: Vec<StatementConfig>,
+}
+
+/// Send initial BMP messages for existing peers after BMP server connects.
+pub(super) fn send_initial_bmp_state(
+    task_tx: &mpsc::UnboundedSender<Arc<BmpOp>>,
+    established_peers: Vec<(IpAddr, &PeerInfo)>,
+    rib: &Rib,
+) {
+    // Send all PeerUp messages first
+    for (peer_ip, peer_info) in &established_peers {
+        let Some(conn) = peer_info.established_conn() else {
+            continue;
+        };
+        if let (Some(asn), Some(bgp_id), Some(conn_info)) = (conn.asn, conn.bgp_id, &conn.conn_info)
+        {
+            let use_4byte_asn = peer_info.supports_4byte_asn();
+            let _ = task_tx.send(Arc::new(BmpOp::PeerUp {
+                peer_ip: *peer_ip,
+                peer_as: asn,
+                peer_bgp_id: bgp_id,
+                local_addr: conn_info.local_addr,
+                local_port: conn_info.local_port,
+                remote_port: conn_info.remote_port,
+                sent_open: conn_info.sent_open.clone(),
+                received_open: conn_info.received_open.clone(),
+                use_4byte_asn,
+            }));
+        }
+    }
+
+    // Then send all RouteMonitoring messages from each peer's adj-rib-in
+    for (peer_ip, peer_info) in established_peers {
+        let Some(conn) = peer_info.established_conn() else {
+            continue;
+        };
+        if let (Some(asn), Some(bgp_id)) = (conn.asn, conn.bgp_id) {
+            let routes = rib.adj_in(peer_ip).get_routes(None);
+            let format = bmp_route_format(Some(peer_info));
+
+            // Build BMP Route Monitoring messages for this peer's routes.
+            let announcements: Vec<RoutePath> = routes
+                .iter()
+                .flat_map(|route| {
+                    route.paths.iter().map(|path| RoutePath {
+                        key: route.key.clone(),
+                        path: Arc::clone(path),
+                    })
+                })
+                .collect();
+            let batches = batch_announcements(&announcements, &format.add_path);
+            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
+                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
+                    peer_ip,
+                    peer_as: asn,
+                    peer_bgp_id: bgp_id,
+                    update,
+                }));
+            }
+        }
+    }
 }
 
 impl BgpServer {
@@ -412,249 +449,6 @@ impl BgpServer {
         Ok(config_hash(&block_text(&self.config_body)))
     }
 
-    async fn handle_add_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        mut config: PeerConfig,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        info!(peer_addr = %peer_ip, "adding peer via request");
-        if self.peers.contains_key(&peer_ip) {
-            let _ = response.send(Err(Error::PeerExists(peer_ip)));
-            return;
-        }
-        config.fill_name();
-        let block = peer_block_from_config(&config);
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BgpStmt::Peer(block));
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    async fn handle_remove_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        info!(peer_ip = %peer_ip, "removing peer via request");
-        if !self.peers.contains_key(&peer_ip) {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        }
-        let Some(name) = self.config.find_peer(peer_ip).map(|peer| peer.name.clone()) else {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        };
-        let edit = |body: &mut BgpServiceBody| {
-            remove_stmts(
-                &mut body.items,
-                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == name),
-            );
-        };
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    async fn handle_disable_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.set(PeerKey::AdminDown, Setting::AdminDown(true))
-            })
-            .await;
-        let _ = response.send(result);
-    }
-
-    async fn handle_set_peer_graceful_shutdown(
-        &mut self,
-        peer_ip: IpAddr,
-        enabled: bool,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| match enabled {
-                true => block.set(PeerKey::GracefulShutdown, Setting::GracefulShutdown(true)),
-                false => {
-                    block.unset(PeerKey::GracefulShutdown);
-                }
-            })
-            .await;
-        let _ = response.send(result);
-    }
-
-    /// Clear admin-down, and start a session stopped at runtime (e.g. by
-    /// the max-prefix limit) even when the config doesn't change.
-    async fn handle_enable_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.unset(PeerKey::AdminDown);
-            })
-            .await;
-        if result.is_err() {
-            let _ = response.send(result);
-            return;
-        }
-        let stopped = self
-            .peers
-            .get(&peer_ip)
-            .is_some_and(|peer| peer.admin_state != AdminState::Up);
-        if stopped {
-            let passive = self
-                .config
-                .find_peer(peer_ip)
-                .is_some_and(|cfg| cfg.passive_mode);
-            self.admin_start_peer(peer_ip, passive);
-        }
-        let _ = response.send(Ok(()));
-    }
-
-    /// Change a configured peer's `peer` block with `edit`.
-    async fn change_peer_config(
-        &mut self,
-        peer_ip: IpAddr,
-        edit: impl FnOnce(&mut PeerBlock),
-    ) -> Result<(), Error> {
-        let name = self
-            .config
-            .find_peer(peer_ip)
-            .map(|peer| peer.name.clone())
-            .ok_or(Error::PeerNotFound(peer_ip))?;
-        let edit = |body: &mut BgpServiceBody| {
-            if let Some(block) = body.peers_mut().find(|block| block.name == name) {
-                edit(block);
-            }
-        };
-        change_config(self, edit).await
-    }
-
-    async fn handle_reset_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        reset_type: ResetType,
-        afi: Option<Afi>,
-        safi: Option<Safi>,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let Some(entry) = self.peers.get(&peer_ip) else {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        };
-
-        // Only allow soft reset on Established peers
-        let Some(caps) = entry
-            .established_conn()
-            .and_then(|conn| conn.capabilities.as_ref())
-        else {
-            let _ = response.send(Err(Error::PeerNotEstablished(peer_ip)));
-            return;
-        };
-        let negotiated = caps.afi_safis();
-
-        // Determine which AFI/SAFIs to reset based on parameters
-        let afi_safis: Vec<AfiSafi> = match (afi, safi) {
-            // Both specified: validate it's negotiated
-            (Some(afi), Some(safi)) => {
-                let requested = AfiSafi::new(afi, safi);
-                if !negotiated.contains(&requested) {
-                    let _ = response.send(Err(Error::FailedPrecondition(format!(
-                        "AFI/SAFI {:?}/{:?} not negotiated with peer {}",
-                        afi, safi, peer_ip
-                    ))));
-                    return;
-                }
-                vec![requested]
-            }
-
-            // Any parameter unset: filter negotiated capabilities
-            _ => negotiated
-                .into_iter()
-                .filter(|cap| {
-                    afi.is_none_or(|a| cap.afi == a) && safi.is_none_or(|s| cap.safi == s)
-                })
-                .collect(),
-        };
-
-        match reset_type {
-            ResetType::SoftIn => {
-                self.handle_reset_soft_in(peer_ip, &afi_safis, Some(response));
-            }
-            ResetType::SoftOut => {
-                self.handle_reset_soft_out(peer_ip, &afi_safis, response);
-            }
-            ResetType::Soft => {
-                self.handle_reset_soft_in(peer_ip, &afi_safis, None);
-                self.handle_reset_soft_out(peer_ip, &afi_safis, response);
-            }
-            ResetType::Hard => {
-                self.handle_reset_hard(peer_ip, response);
-            }
-        }
-    }
-
-    fn handle_reset_hard(&mut self, peer_ip: IpAddr, response: oneshot::Sender<Result<(), Error>>) {
-        let Some(peer) = self.peers.get(&peer_ip) else {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        };
-
-        // Hard reset only applies to the established connection
-        let Some(peer_tx) = peer.established_peer_tx() else {
-            let _ = response.send(Err(Error::PeerNotEstablished(peer_ip)));
-            return;
-        };
-
-        if peer_tx.send(PeerOp::HardReset).is_err() {
-            let _ = response.send(Err(Error::Internal(format!(
-                "failed to send hard reset to peer {}",
-                peer_ip
-            ))));
-            return;
-        }
-
-        info!(%peer_ip, "hard reset initiated");
-        let _ = response.send(Ok(()));
-    }
-
-    pub(super) fn handle_reset_soft_in(
-        &mut self,
-        peer_ip: IpAddr,
-        afi_safis: &[AfiSafi],
-        response: Option<oneshot::Sender<Result<(), Error>>>,
-    ) {
-        if let Some(peer_tx) = self
-            .peers
-            .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
-        {
-            for afi_safi in afi_safis {
-                let _ = peer_tx.send(PeerOp::SendRouteRefresh {
-                    afi: afi_safi.afi,
-                    safi: afi_safi.safi,
-                    subtype: RouteRefreshSubtype::Normal,
-                });
-            }
-        }
-        if let Some(resp) = response {
-            let _ = resp.send(Ok(()));
-        }
-    }
-
-    fn handle_reset_soft_out(
-        &mut self,
-        peer_ip: IpAddr,
-        afi_safis: &[AfiSafi],
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        for afi_safi in afi_safis {
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
-        }
-        let _ = response.send(Ok(()));
-    }
-
     async fn handle_add_routes(&mut self, routes: Vec<(RouteKey, PathAttrs)>) -> Result<(), Error> {
         let identifier = self.config.bgp_ls.instance_id;
         let mut ip_entries = Vec::new();
@@ -696,69 +490,6 @@ impl BgpServer {
         Ok(())
     }
 
-    fn peer_summary(&self, addr: IpAddr, entry: &PeerInfo) -> GetPeersResponse {
-        let cfg = self.config.find_peer(addr);
-        GetPeersResponse {
-            name: cfg.map(|c| c.name.clone()).unwrap_or_default(),
-            addr: addr.to_string(),
-            asn: entry.conn.asn.or_else(|| cfg.and_then(|c| c.asn)),
-            state: entry.conn.state,
-            admin_state: entry.admin_state,
-            import_policies: cfg.map(|c| c.import_policy_names()).unwrap_or_default(),
-            export_policies: cfg.map(|c| c.export_policy_names()).unwrap_or_default(),
-            established_at: entry.conn.established_at,
-        }
-    }
-
-    fn handle_get_peers(&self, response: oneshot::Sender<Result<Vec<GetPeersResponse>, Error>>) {
-        let peers: Vec<GetPeersResponse> = self
-            .peers
-            .iter()
-            .map(|(addr, entry)| self.peer_summary(*addr, entry))
-            .collect();
-        let _ = response.send(Ok(peers));
-    }
-
-    fn handle_get_peer(
-        &self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<GetPeerResponse, Error>>,
-    ) {
-        let (Some(entry), Some(cfg)) = (self.peers.get(&peer_ip), self.config.find_peer(peer_ip))
-        else {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        };
-
-        let stats_rx = entry.request_statistics();
-        let adj_rib_in_count = self.adj_rib_in_count(peer_ip);
-        let (asn, state) = (entry.conn.asn, entry.conn.state);
-        let mut reply = GetPeerResponse {
-            name: cfg.name.clone(),
-            addr: peer_ip.to_string(),
-            asn: asn.or(cfg.asn),
-            state,
-            admin_state: entry.admin_state,
-            import_policies: cfg.import_policy_names(),
-            export_policies: cfg.export_policy_names(),
-            established_at: entry.conn.established_at,
-            statistics: PeerStatistics::default(),
-            config: cfg.clone(),
-        };
-
-        // Off the server loop: a peer task stuck on a full socket doesn't
-        // answer. Its counters read zero on timeout.
-        tokio::spawn(async move {
-            if let Some(stats_rx) = stats_rx {
-                if let Ok(Ok(stats)) = timeout(STATS_TIMEOUT, stats_rx).await {
-                    reply.statistics = stats;
-                }
-            }
-            reply.statistics.adj_rib_in_count = adj_rib_in_count;
-            let _ = response.send(Ok(reply));
-        });
-    }
-
     fn get_routes(&self, table: Table, afi_safi: Option<AfiSafi>) -> Result<Vec<Route>, Error> {
         match table {
             Table::Loc => Ok(self.rib.loc().get_routes(afi_safi)),
@@ -767,12 +498,40 @@ impl BgpServer {
         }
     }
 
-    fn handle_get_peers_stream(&self, tx: mpsc::UnboundedSender<GetPeersResponse>) {
-        for (addr, entry) in self.peers.iter() {
-            if tx.send(self.peer_summary(*addr, entry)).is_err() {
-                break;
-            }
+    pub(super) fn adj_rib_in_count(&self, peer_ip: IpAddr) -> u64 {
+        self.rib.adj_in(peer_ip).len() as u64
+    }
+
+    fn get_adj_rib_in(
+        &self,
+        peer_addr: IpAddr,
+        afi_safi: Option<AfiSafi>,
+    ) -> Result<Vec<Route>, Error> {
+        let peer_info = self
+            .peers
+            .get(&peer_addr)
+            .ok_or(Error::PeerNotFound(peer_addr))?;
+
+        if peer_info.established_conn().is_none() {
+            return Err(Error::PeerNotEstablished(peer_addr));
         }
+
+        Ok(self.rib.adj_in(peer_addr).get_routes(afi_safi))
+    }
+
+    fn get_adj_rib_out(
+        &self,
+        peer_addr: IpAddr,
+        afi_safi: Option<AfiSafi>,
+    ) -> Result<Vec<Route>, Error> {
+        if !self.peers.contains_key(&peer_addr) {
+            return Err(Error::PeerNotFound(peer_addr));
+        }
+        Ok(self
+            .rib
+            .adj_out(peer_addr)
+            .map(|adj_rib_out| adj_rib_out.get_routes(afi_safi))
+            .unwrap_or_default())
     }
 
     async fn handle_add_bmp_server(
@@ -946,471 +705,104 @@ impl BgpServer {
         let covering = self.vrp_table.covering_vrps(prefix);
         let _ = response.send(Ok((validation, covering)));
     }
-
-    async fn handle_add_defined_set(
-        &mut self,
-        set: DefinedSetConfig,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        if self
-            .policy_ctx
-            .defined_sets
-            .contains(defined_set_type(&set), set.name())
-        {
-            let _ = response.send(Err(Error::AlreadyExists(format!(
-                "defined set '{}' already exists",
-                set.name()
-            ))));
-            return;
-        }
-        let block = match set.block() {
-            Ok(block) => block,
-            Err(err) => {
-                let _ = response.send(Err(Error::InvalidArgument(err)));
-                return;
-            }
-        };
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, block);
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    async fn handle_remove_defined_set(
-        &mut self,
-        set_type: DefinedSetType,
-        name: String,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        for (policy_name, policy) in &self.policy_ctx.policies {
-            if self.policy_references_set(policy, set_type, &name) {
-                let _ = response.send(Err(Error::FailedPrecondition(format!(
-                    "cannot remove {}: referenced by policy '{}'",
-                    set_type.as_str(),
-                    policy_name
-                ))));
-                return;
-            }
-        }
-        // Idempotent: succeeds even if the set doesn't exist.
-        let edit = |body: &mut BgpServiceBody| {
-            remove_stmts(&mut body.items, |stmt| {
-                let set_name = match (set_type, stmt) {
-                    (DefinedSetType::PrefixSet, BgpStmt::PrefixList(set)) => &set.name,
-                    (DefinedSetType::AsPathSet, BgpStmt::AsPathSet(set)) => &set.name,
-                    (DefinedSetType::CommunitySet, BgpStmt::CommunitySet(set)) => &set.name,
-                    (DefinedSetType::ExtCommunitySet, BgpStmt::ExtCommunitySet(set)) => &set.name,
-                    (DefinedSetType::NeighborSet, BgpStmt::NeighborSet(set)) => &set.name,
-                    (DefinedSetType::LargeCommunitySet, BgpStmt::LargeCommunitySet(set)) => {
-                        &set.name
-                    }
-                    _ => return false,
-                };
-                *set_name == name
-            });
-        };
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    fn handle_list_defined_sets(
-        &self,
-        set_type: Option<DefinedSetType>,
-        name: Option<String>,
-        response: oneshot::Sender<Result<Vec<DefinedSetConfig>, Error>>,
-    ) {
-        let mut results = Vec::new();
-
-        // Collect prefix sets
-        if set_type.is_none() || set_type == Some(DefinedSetType::PrefixSet) {
-            for (set_name, prefix_set) in &self.policy_ctx.defined_sets.prefix_sets {
-                if name.is_some() && name.as_ref() != Some(set_name) {
-                    continue;
-                }
-                let prefixes = prefix_set
-                    .prefixes
-                    .iter()
-                    .map(|pm| PrefixMatchConfig {
-                        prefix: pm.network.to_string(),
-                        masklength_range: if pm.min_len == pm.max_len {
-                            None
-                        } else {
-                            Some(format!("{}..{}", pm.min_len, pm.max_len))
-                        },
-                    })
-                    .collect();
-
-                results.push(DefinedSetConfig::PrefixSet(PrefixSetConfig {
-                    name: set_name.clone(),
-                    prefixes,
-                }));
-            }
-        }
-
-        // Collect neighbor sets
-        if set_type.is_none() || set_type == Some(DefinedSetType::NeighborSet) {
-            for (set_name, neighbor_set) in &self.policy_ctx.defined_sets.neighbor_sets {
-                if name.is_some() && name.as_ref() != Some(set_name) {
-                    continue;
-                }
-                let neighbors = neighbor_set
-                    .neighbors
-                    .iter()
-                    .map(|addr| addr.to_string())
-                    .collect();
-
-                results.push(DefinedSetConfig::NeighborSet(NeighborSetConfig {
-                    name: set_name.clone(),
-                    neighbors,
-                }));
-            }
-        }
-
-        // Collect AS path sets
-        if set_type.is_none() || set_type == Some(DefinedSetType::AsPathSet) {
-            for (set_name, as_path_set) in &self.policy_ctx.defined_sets.as_path_sets {
-                if name.is_some() && name.as_ref() != Some(set_name) {
-                    continue;
-                }
-                let patterns = as_path_set
-                    .patterns
-                    .iter()
-                    .map(|r| r.as_str().to_string())
-                    .collect();
-
-                results.push(DefinedSetConfig::AsPathSet(AsPathSetConfig {
-                    name: set_name.clone(),
-                    patterns,
-                }));
-            }
-        }
-
-        // Collect community sets
-        if set_type.is_none() || set_type == Some(DefinedSetType::CommunitySet) {
-            for (set_name, community_set) in &self.policy_ctx.defined_sets.community_sets {
-                if name.is_some() && name.as_ref() != Some(set_name) {
-                    continue;
-                }
-                let communities = community_set
-                    .communities
-                    .iter()
-                    .map(|c| {
-                        let high = (*c >> 16) as u16;
-                        let low = (*c & 0xFFFF) as u16;
-                        format!("{}:{}", high, low)
-                    })
-                    .collect();
-
-                results.push(DefinedSetConfig::CommunitySet(CommunitySetConfig {
-                    name: set_name.clone(),
-                    communities,
-                }));
-            }
-        }
-
-        let _ = response.send(Ok(results));
-    }
-
-    async fn handle_add_policy(
-        &mut self,
-        name: String,
-        statements: Vec<StatementConfig>,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        if name.starts_with('_') {
-            let _ = response.send(Err(Error::InvalidArgument(
-                "policy names cannot start with underscore (reserved for built-in policies)"
-                    .to_string(),
-            )));
-            return;
-        }
-        let policy_def = PolicyDefinitionConfig {
-            name: name.clone(),
-            statements,
-        };
-        let block = match policy_definition_to_block(&policy_def) {
-            Ok(block) => block,
-            Err(err) => {
-                let _ = response.send(Err(Error::InvalidArgument(err)));
-                return;
-            }
-        };
-        let is_policy =
-            |stmt: &BgpStmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name);
-        let edit = |body: &mut BgpServiceBody| {
-            if body.policies().any(|policy| policy.name == name) {
-                set_stmt(&mut body.items, BgpStmt::Policy(block), is_policy)
-            } else {
-                push_block(&mut body.items, BgpStmt::Policy(block))
-            }
-        };
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    async fn handle_remove_policy(
-        &mut self,
-        name: String,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let assigned_to = self.config.peers.iter().find(|peer| {
-            peer.afi_safis.iter().any(|family| {
-                family.import_policy.contains(&name) || family.export_policy.contains(&name)
-            })
-        });
-        if let Some(peer) = assigned_to {
-            let _ = response.send(Err(Error::FailedPrecondition(format!(
-                "cannot remove policy: assigned to peer {}",
-                peer.name
-            ))));
-            return;
-        }
-        // Idempotent: succeeds even if the policy doesn't exist.
-        let edit = |body: &mut BgpServiceBody| {
-            remove_stmts(
-                &mut body.items,
-                |stmt| matches!(stmt, BgpStmt::Policy(policy) if policy.name == name),
-            );
-        };
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    fn handle_list_policies(
-        &self,
-        name: Option<String>,
-        response: oneshot::Sender<Result<Vec<PolicyInfoResponse>, Error>>,
-    ) {
-        let mut results = Vec::new();
-
-        for (policy_name, policy) in &self.policy_ctx.policies {
-            if name.is_some() && name.as_ref() != Some(policy_name) {
-                continue;
-            }
-
-            // Convert compiled statements back to config format
-            let statements = policy
-                .statements()
-                .iter()
-                .map(|stmt| stmt.to_config())
-                .collect();
-
-            results.push(PolicyInfoResponse {
-                name: policy_name.clone(),
-                statements,
-            });
-        }
-
-        let _ = response.send(Ok(results));
-    }
-
-    async fn handle_set_policy_assignment(
-        &mut self,
-        peer_addr: IpAddr,
-        family: AfiSafi,
-        direction: PolicyDirection,
-        policy_names: Vec<String>,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        for name in &policy_names {
-            if !self.policy_ctx.policies.contains_key(name) {
-                let _ = response.send(Err(Error::NotFound(format!("policy '{}' not found", name))));
-                return;
-            }
-        }
-        // A family is a capability in OPEN, so a policy call doesn't add one.
-        if let Some(peer) = self.config.find_peer(peer_addr) {
-            if !peer.advertised_afi_safis().contains(&family) {
-                let _ = response.send(Err(Error::FailedPrecondition(format!(
-                    "family {} {} not configured for peer {}",
-                    family.afi, family.safi, peer_addr
-                ))));
-                return;
-            }
-        }
-        let directives: Vec<FamilyDirective> = policy_names
-            .iter()
-            .cloned()
-            .map(match direction {
-                PolicyDirection::Import => FamilyDirective::ImportPolicy,
-                PolicyDirection::Export => FamilyDirective::ExportPolicy,
-            })
-            .collect();
-        let key = match direction {
-            PolicyDirection::Import => FamilyDirectiveKey::ImportPolicy,
-            PolicyDirection::Export => FamilyDirectiveKey::ExportPolicy,
-        };
-        let result = self
-            .change_peer_config(peer_addr, |block| {
-                if let Some(block) = block.family_mut(family.afi, family.safi) {
-                    remove_stmts(&mut block.items, |directive| key.matches(directive));
-                    for directive in directives {
-                        push_stmt(&mut block.items, directive);
-                    }
-                }
-            })
-            .await;
-        let _ = response.send(result);
-    }
-
-    fn adj_rib_in_count(&self, peer_ip: IpAddr) -> u64 {
-        self.rib.adj_in(peer_ip).len() as u64
-    }
-
-    pub(super) fn get_established_peers(&self) -> Vec<(IpAddr, &PeerInfo)> {
-        self.peers
-            .iter()
-            .filter(|(_, peer_info)| peer_info.established_conn().is_some())
-            .map(|(peer_ip, peer_info)| (*peer_ip, peer_info))
-            .collect()
-    }
-
-    fn get_adj_rib_in(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        let peer_info = self
-            .peers
-            .get(&peer_addr)
-            .ok_or(Error::PeerNotFound(peer_addr))?;
-
-        if peer_info.established_conn().is_none() {
-            return Err(Error::PeerNotEstablished(peer_addr));
-        }
-
-        Ok(self.rib.adj_in(peer_addr).get_routes(afi_safi))
-    }
-
-    fn get_adj_rib_out(
-        &self,
-        peer_addr: IpAddr,
-        afi_safi: Option<AfiSafi>,
-    ) -> Result<Vec<Route>, Error> {
-        if !self.peers.contains_key(&peer_addr) {
-            return Err(Error::PeerNotFound(peer_addr));
-        }
-        Ok(self
-            .rib
-            .adj_out(peer_addr)
-            .map(|adj_rib_out| adj_rib_out.get_routes(afi_safi))
-            .unwrap_or_default())
-    }
-
-    /// Check if a policy references a specific defined set
-    fn policy_references_set(
-        &self,
-        policy: &crate::bgp::policy::Policy,
-        set_type: DefinedSetType,
-        set_name: &str,
-    ) -> bool {
-        for stmt in policy.statements() {
-            let config = stmt.to_config();
-
-            match set_type {
-                DefinedSetType::PrefixSet => {
-                    if let Some(ref match_set) = config.conditions.match_prefix_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-                DefinedSetType::NeighborSet => {
-                    if let Some(ref match_set) = config.conditions.match_neighbor_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-                DefinedSetType::AsPathSet => {
-                    if let Some(ref match_set) = config.conditions.match_as_path_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-                DefinedSetType::CommunitySet => {
-                    if let Some(ref match_set) = config.conditions.match_community_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-                DefinedSetType::ExtCommunitySet => {
-                    if let Some(ref match_set) = config.conditions.match_ext_community_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-                DefinedSetType::LargeCommunitySet => {
-                    if let Some(ref match_set) = config.conditions.match_large_community_set {
-                        if match_set.set_name == set_name {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        false
-    }
 }
 
-/// Send initial BMP messages for existing peers after BMP server connects.
-pub(super) fn send_initial_bmp_state(
-    task_tx: &mpsc::UnboundedSender<Arc<BmpOp>>,
-    established_peers: Vec<(IpAddr, &PeerInfo)>,
-    rib: &Rib,
-) {
-    use crate::bgp::peer::outgoing::batch_announcements;
-    use crate::bgp::table::RoutePath;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::peer::BgpState;
+    use crate::bgp::server::test_helpers::{announce, make_established, make_server, peer_ip};
 
-    // Send all PeerUp messages first
-    for (peer_ip, peer_info) in &established_peers {
-        let Some(conn) = peer_info.established_conn() else {
-            continue;
+    #[tokio::test]
+    async fn test_add_remove_rpki_cache() {
+        let (mut server, _dir) = make_server();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let config = RpkiCacheConfig {
+            addr: addr.to_string(),
+            ..Default::default()
         };
-        if let (Some(asn), Some(bgp_id), Some(conn_info)) = (conn.asn, conn.bgp_id, &conn.conn_info)
-        {
-            let use_4byte_asn = peer_info.supports_4byte_asn();
-            let _ = task_tx.send(Arc::new(BmpOp::PeerUp {
-                peer_ip: *peer_ip,
-                peer_as: asn,
-                peer_bgp_id: bgp_id,
-                local_addr: conn_info.local_addr,
-                local_port: conn_info.local_port,
-                remote_port: conn_info.remote_port,
-                sent_open: conn_info.sent_open.clone(),
-                received_open: conn_info.received_open.clone(),
-                use_4byte_asn,
-            }));
+        for expected in [
+            Ok(()),
+            Err(Error::AlreadyExists(format!(
+                "RPKI cache {addr} already exists"
+            ))),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            server.handle_add_rpki_cache(config.clone(), tx).await;
+            assert_eq!(rx.await.unwrap(), expected);
+            assert_eq!(server.config.rpki_caches.len(), 1);
+        }
+        for expected in [
+            Ok(()),
+            Err(Error::NotFound(format!("RPKI cache {addr} not found"))),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            server.handle_remove_rpki_cache(addr, tx).await;
+            assert_eq!(rx.await.unwrap(), expected);
+            assert_eq!(server.config.rpki_caches.len(), 0);
         }
     }
 
-    // Then send all RouteMonitoring messages from each peer's adj-rib-in
-    for (peer_ip, peer_info) in established_peers {
-        let Some(conn) = peer_info.established_conn() else {
-            continue;
-        };
-        if let (Some(asn), Some(bgp_id)) = (conn.asn, conn.bgp_id) {
-            let routes = rib.adj_in(peer_ip).get_routes(None);
-            let format = bmp_route_format(Some(peer_info));
+    #[tokio::test]
+    async fn test_add_remove_bmp_server() {
+        let (mut server, _dir) = make_server();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
-            // Build BMP Route Monitoring messages for this peer's routes.
-            let announcements: Vec<RoutePath> = routes
-                .iter()
-                .flat_map(|route| {
-                    route.paths.iter().map(|path| RoutePath {
-                        key: route.key.clone(),
-                        path: Arc::clone(path),
-                    })
-                })
-                .collect();
-            let batches = batch_announcements(&announcements, &format.add_path);
-            for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
-                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
-                    peer_ip,
-                    peer_as: asn,
-                    peer_bgp_id: bgp_id,
-                    update,
-                }));
-            }
+        for expected in [
+            Ok(()),
+            Err(Error::AlreadyExists(format!(
+                "BMP server {addr} already exists"
+            ))),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            server.handle_add_bmp_server(addr, None, tx).await;
+            assert_eq!(rx.await.unwrap(), expected);
+            assert_eq!(server.bmp_tasks.len(), 1);
+        }
+        for expected in [
+            Ok(()),
+            Err(Error::NotFound(format!("BMP server not found: {addr}"))),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            server.handle_remove_bmp_server(addr, tx).await;
+            assert_eq!(rx.await.unwrap(), expected);
+            assert_eq!(server.bmp_tasks.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_routes() {
+        let (mut server, _dir, _peer_rx) = make_established();
+        server
+            .handle_peer_update(peer_ip(), vec![announce("10.1.0.0/24")])
+            .await;
+        let unknown: IpAddr = "10.0.0.9".parse().unwrap();
+
+        // (session state, table, number of routes)
+        let cases = [
+            (BgpState::Established, Table::AdjIn(peer_ip()), Ok(1)),
+            (BgpState::Established, Table::AdjOut(peer_ip()), Ok(0)),
+            (
+                BgpState::Established,
+                Table::AdjIn(unknown),
+                Err(Error::PeerNotFound(unknown)),
+            ),
+            (
+                BgpState::Established,
+                Table::AdjOut(unknown),
+                Err(Error::PeerNotFound(unknown)),
+            ),
+            (
+                BgpState::Idle,
+                Table::AdjIn(peer_ip()),
+                Err(Error::PeerNotEstablished(peer_ip())),
+            ),
+            (BgpState::Idle, Table::AdjOut(peer_ip()), Ok(0)),
+        ];
+        for (state, table, expected) in cases {
+            server.peers.get_mut(&peer_ip()).unwrap().conn.state = state;
+            let count = server.get_routes(table, None).map(|routes| routes.len());
+            assert_eq!(count, expected, "{state:?} {table:?}");
         }
     }
 }

@@ -2,9 +2,11 @@
 name = "ggrt"
 version.workspace = true
 edition.workspace = true
+# src/bin/daemon.rs is shared code, not a binary.
+autobins = false
 
 [features]
-default = ["bgp", "jemalloc", "krib"]
+default = ["bgp", "ggsh", "jemalloc", "krib"]
 bgp = [
     "grpc",
     "krib",
@@ -15,6 +17,8 @@ bgp = [
     "dep:tower",
     "dep:tracing-subscriber",
 ]
+# The operator shell.
+ggsh = ["bgp", "dep:rustyline"]
 # jemalloc as ggbgpd's allocator. It returns freed memory to the OS.
 jemalloc = ["dep:tikv-jemallocator"]
 krib = []
@@ -32,6 +36,11 @@ name = "ggrtd"
 path = "src/bin/ggrtd.rs"
 required-features = ["bgp", "jemalloc", "krib"]
 
+[[bin]]
+name = "ggsh"
+path = "src/sh/main.rs"
+required-features = ["ggsh"]
+
 [dependencies]
 libc = "0.2.191"
 serde.workspace = true
@@ -46,6 +55,7 @@ hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 clap = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
+rustyline = { version = "15", features = ["derive"], optional = true }
 russh = { version = "0.58", optional = true }
 tokio-stream = { version = "0.1", optional = true }
 tonic = { workspace = true, optional = true }

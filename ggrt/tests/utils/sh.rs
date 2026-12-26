@@ -1,0 +1,336 @@
+// Copyright 2026 bgpgg Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Subprocess harness for end-to-end ggsh tests. Spawns a real `ggbgpd`
+//! and shells out to a real `ggsh`, both pointed at an isolated tempdir.
+//! State is verified via `ggrt::bgp::grpc::BgpClient` and by re-parsing
+//! `ggrt.conf` from disk.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use ggrt::bgp::grpc::BgpClient;
+use ggrt::conf::bgp::BgpConfig;
+use ggrt::conf::testutil::TempDir;
+
+/// Subprocess-based ggsh harness. Each `Ggrt` owns one `ggbgpd` child
+/// plus a tempdir scoped to it: ggrt.conf, gRPC socket, history --
+/// all live under the tempdir so parallel tests cannot trample each other.
+pub struct Ggrt {
+    daemon: Child,
+    _tempdir: TempDir,
+    config_path: PathBuf,
+    grpc_socket: PathBuf,
+    state_dir: PathBuf,
+    pub client: BgpClient,
+}
+
+impl Ggrt {
+    /// Spawn `ggbgpd` against a freshly seeded `ggrt.conf`, serving
+    /// gRPC on a socket in the tempdir.
+    pub async fn new(seed_conf: &str) -> Self {
+        let tempdir = TempDir::new().expect("create harness tempdir");
+        let config_path = tempdir.path().join("ggrt.conf");
+        fs::write(&config_path, seed_conf).expect("write seed ggrt.conf");
+
+        let grpc_socket = tempdir.path().join("ggbgpd.sock");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("create harness scratch dir");
+
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_ggbgpd"))
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--grpc-socket")
+            .arg(&grpc_socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ggbgpd");
+
+        let url = format!("unix:{}", grpc_socket.display());
+        let client = match wait_for_grpc(&url, &mut daemon, Duration::from_secs(10)).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = daemon.kill();
+                panic!("gRPC at {} never accepted: {}", url, e);
+            }
+        };
+
+        Ggrt {
+            daemon,
+            _tempdir: tempdir,
+            config_path,
+            grpc_socket,
+            state_dir,
+            client,
+        }
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn grpc_socket(&self) -> &Path {
+        &self.grpc_socket
+    }
+
+    /// Pre-built `Command` pointed at the daemon's socket.
+    /// `XDG_STATE_HOME` is scoped to the tempdir so each test gets its own
+    /// ggsh history file.
+    pub fn ggsh_command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ggsh"));
+        cmd.arg("--bgp-addr")
+            .arg(format!("unix:{}", self.grpc_socket.display()))
+            .env("XDG_STATE_HOME", &self.state_dir);
+        cmd
+    }
+
+    /// Run `ggsh` with `stdin` text, close stdin, wait for exit. Asserts
+    /// the process exited 0 and returns combined stdout+stderr -- per-line
+    /// errors from the shell go to stderr but the process itself stays
+    /// on the success exit code in piped mode.
+    pub fn ggsh(&self, stdin: &str) -> String {
+        let mut child = self
+            .ggsh_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ggsh");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .expect("write ggsh stdin");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait ggsh");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.status.success(),
+            "ggsh exited {}: {}",
+            out.status,
+            combined
+        );
+        combined
+    }
+
+    /// Run `ggsh` with one-shot subcommand args (e.g. `ggsh show bgp summary`).
+    /// Asserts success; returns combined stdout+stderr.
+    pub fn ggsh_cmd(&self, args: &[&str]) -> String {
+        let out = self
+            .ggsh_command()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run ggsh subcommand");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.status.success(),
+            "ggsh {:?} exited {}: {}",
+            args,
+            out.status,
+            combined
+        );
+        combined
+    }
+
+    /// Spawn `ggsh` under a PTY for real interactive-mode testing.
+    pub fn ggsh_pty(&self) -> (File, Child) {
+        // `pty_fd` is what the test reads/writes; `tty_fd` is what the
+        // child sees as its controlling terminal.
+        let mut pty_fd: i32 = -1;
+        let mut tty_fd: i32 = -1;
+        // SAFETY: openpty writes the two fds out-params; nullable args
+        // are passed as null per libc docs.
+        let rc = unsafe {
+            libc::openpty(
+                &mut pty_fd,
+                &mut tty_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+
+        let pty = unsafe { File::from_raw_fd(pty_fd) };
+        let tty = unsafe { OwnedFd::from_raw_fd(tty_fd) };
+        let stdin = tty.try_clone().expect("dup tty for stdin");
+        let stdout = tty.try_clone().expect("dup tty for stdout");
+        let stderr = tty;
+
+        let mut cmd = self.ggsh_command();
+        cmd.stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        // SAFETY: setsid/TIOCSCTTY are async-signal-safe and required
+        // to make the slave the controlling terminal of the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().expect("spawn ggsh under pty");
+        (pty, child)
+    }
+
+    /// Run a single command at the real interactive prompt and return the
+    /// captured PTY output (rustyline echo + prompt + command output).
+    pub fn ggsh_pty_run(&self, cmd: &str) -> String {
+        let (mut pty, mut child) = self.ggsh_pty();
+        let mut reader = pty.try_clone().expect("dup pty");
+        let drain = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            buf
+        });
+
+        pty.write_all(cmd.as_bytes()).expect("write pty");
+        pty.write_all(b"\n").expect("write newline");
+        std::thread::sleep(Duration::from_millis(300));
+        // Ctrl-D: rustyline returns Eof, run_interactive breaks the loop.
+        pty.write_all(&[0x04]).expect("write EOF");
+        drop(pty);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        String::from_utf8_lossy(&drain.join().expect("drain thread")).into_owned()
+    }
+
+    /// Spawn `ggsh` with `stdin_prefix` written but not closed. Caller
+    /// drives the child's stdin to keep configure mode open across
+    /// concurrency tests.
+    pub fn ggsh_spawn(&self, stdin_prefix: &str) -> Child {
+        let mut child = self
+            .ggsh_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ggsh");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_prefix.as_bytes())
+            .expect("write ggsh stdin prefix");
+        child
+    }
+
+    /// Stop the daemon with SIGTERM and wait for it to exit.
+    pub fn stop(&mut self) -> ExitStatus {
+        // SAFETY: kill(2) on our own child's pid.
+        let rc = unsafe { libc::kill(self.daemon.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(rc, 0, "kill: {}", io::Error::last_os_error());
+        self.daemon.wait().expect("wait daemon")
+    }
+
+    /// Daemon's view via `GetConfig`, parsed back into `BgpConfig`.
+    pub async fn running_config(&self) -> BgpConfig {
+        let config = self.client.get_config().await.expect("get_config");
+        BgpConfig::from_conf_str(&config.text).expect("parse running config")
+    }
+
+    /// On-disk `ggrt.conf`, parsed.
+    pub fn read_ggrt_conf(&self) -> BgpConfig {
+        BgpConfig::from_conf_file(&self.config_path).expect("parse ggrt.conf")
+    }
+}
+
+impl Drop for Ggrt {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+/// Wait until the daemon answers gRPC at `url`. Fails early if the daemon
+/// exited.
+async fn wait_for_grpc(
+    url: &str,
+    daemon: &mut Child,
+    timeout: Duration,
+) -> Result<BgpClient, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = "no attempt".to_string();
+    while Instant::now() < deadline {
+        if let Some(status) = daemon.try_wait().ok().flatten() {
+            return Err(format!("daemon exited early: {}", status));
+        }
+        match BgpClient::connect(url.to_string()).await {
+            Ok(client) => match client.get_server_info().await {
+                Ok(_) => return Ok(client),
+                Err(e) => last_err = e.to_string(),
+            },
+            Err(e) => last_err = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(last_err)
+}
+
+/// Helper: poll an async predicate until it returns Ok or `timeout` lapses.
+pub async fn poll_until_ok<F, Fut, T, E>(timeout: Duration, mut f: F) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<E> = None;
+    while Instant::now() < deadline {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(last.expect("polled at least once"))
+}

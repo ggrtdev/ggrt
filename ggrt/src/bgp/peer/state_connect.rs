@@ -16,7 +16,7 @@ use super::fsm::{BgpState, FsmEvent};
 use super::{outgoing_ttl, Peer, PeerConn, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
 use crate::net::create_and_bind_tcp_socket;
 use crate::telemetry::Unit;

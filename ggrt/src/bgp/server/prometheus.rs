@@ -21,7 +21,7 @@ use super::metrics::{collect_peer_statistics, MetricsSnapshot, PeerMetricsSnapsh
 use super::{BgpServer, ServerOp};
 use crate::bgp::metrics::{self, prometheus_name};
 use crate::bgp::peer::PeerStatistics;
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{BgpConfig, PrometheusConfig};
 use crate::krib::KribStats;
 use crate::telemetry::prometheus::{serve, ConnectionLimits, MetricFamily, MetricType, Sample};
@@ -325,7 +325,7 @@ fn build_families(
 mod tests {
     use super::*;
     use crate::bgp::peer::BgpState;
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
+    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::krib::KribClient;
     use crate::telemetry::prometheus::render;
 

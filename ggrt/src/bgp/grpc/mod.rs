@@ -15,9 +15,11 @@
 // tonic APIs return Result<_, tonic::Status>, and Status is large.
 #[allow(clippy::result_large_err)]
 pub mod client;
-pub mod proto_community;
+pub mod proto_comm;
 pub(crate) mod proto_ls;
+mod proto_peer;
 mod proto_policy;
+mod proto_route;
 mod proto_tunnel;
 pub mod service;
 

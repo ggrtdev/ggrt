@@ -14,7 +14,7 @@
 
 use crate::bgp::table::rib::PeerKeys;
 use crate::bgp::table::{PerFamily, Route, RouteKey, RouteTable};
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::mp::AfiSafi;
 use std::net::IpAddr;
 
 /// Adj-RIB-In: the paths a peer sent us, as it sent them, before import
@@ -80,11 +80,11 @@ mod tests {
     use crate::bgp::peer::PendingRoute;
     use crate::bgp::table::{ImportDecision, Rib, RouteKey, RoutePath};
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::bgpls_nlri::{
+    use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
+    use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
     use crate::bgp::wire::msg_update_types::PathId;
-    use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
     use std::collections::{HashMap, HashSet};
     use std::net::{IpAddr, Ipv4Addr};
 

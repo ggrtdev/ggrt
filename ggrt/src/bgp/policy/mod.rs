@@ -14,13 +14,13 @@
 
 pub mod set;
 pub mod set_tunnel;
-pub mod statement;
+pub mod stmt;
 
 pub use set::{DefinedSetType, DefinedSets};
-pub use statement::{CommunityOp, RouteType, Statement};
+pub use stmt::{CommunityOp, RouteType, Statement};
 
 use crate::bgp::table::{Path, RouteKey};
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl Policy {
         let mut policy = Policy::new(def.name.clone());
 
         for stmt_def in &def.statements {
-            let stmt = statement::build_statement(stmt_def, defined_sets)?;
+            let stmt = stmt::build_statement(stmt_def, defined_sets)?;
             policy = policy.with(stmt);
         }
 

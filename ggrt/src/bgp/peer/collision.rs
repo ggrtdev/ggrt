@@ -42,11 +42,11 @@
 //! - Anything else on the held connection: it is dropped.
 
 use super::fsm::{BgpState, FsmEvent};
-use super::messages::extract_capabilities;
+use super::msg::extract_capabilities;
 use super::{Peer, PeerConn};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg::{BgpMessage, Message, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};

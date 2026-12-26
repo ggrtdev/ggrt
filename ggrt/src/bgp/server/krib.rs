@@ -126,7 +126,7 @@ impl Krib {
         if !self.installs_routes() {
             return ImportDecision::Accept { igp_metric: 0 };
         }
-        let Some(nh) = forwarding_nh(path.source(), *path.next_hop(), iface) else {
+        let Some(nh) = forwarding_nh(path.source(), *path.nh(), iface) else {
             return ImportDecision::Reject;
         };
         let (metric, lookups) = match self.nhs.get(&nh) {
@@ -183,7 +183,7 @@ fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool 
 }
 
 /// The next hop we forward packets to, for a route from `source` with
-/// `next_hop`. It can have a global and a link-local address:
+/// `nh`. It can have a global and a link-local address:
 /// - From a multihop peer, we prefer the global one.
 /// - From a direct peer, we prefer the link-local one.
 ///
@@ -191,13 +191,13 @@ fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool 
 /// None if no address is usable, or the route is local.
 pub(super) fn forwarding_nh(
     source: RouteSource,
-    next_hop: NextHopAddr,
+    nh: NextHopAddr,
     iface: Option<InterfaceIndex>,
 ) -> Option<NextHop> {
     if source.is_local() {
         return None;
     }
-    let (global, link_local) = match next_hop {
+    let (global, link_local) = match nh {
         NextHopAddr::Ipv4(addr) => (Some(IpAddr::V4(addr)), None),
         NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => (None, Some(addr)),
         NextHopAddr::Ipv6(addr) => (Some(IpAddr::V6(addr)), None),
@@ -258,7 +258,7 @@ impl BgpServer {
                 continue;
             }
             let path = &route_path.path;
-            match forwarding_nh(path.source(), *path.next_hop(), iface) {
+            match forwarding_nh(path.source(), *path.nh(), iface) {
                 Some(nh) => {
                     nhs.insert(nh);
                 }
@@ -298,9 +298,9 @@ impl BgpServer {
         }
         let used: HashSet<NextHop> = routes
             .keys()
-            .filter_map(|(source, next_hop)| {
+            .filter_map(|(source, nh)| {
                 let iface = self.session_iface(source.peer_ip()?);
-                forwarding_nh(*source, *next_hop, iface)
+                forwarding_nh(*source, *nh, iface)
             })
             .collect();
         let unused: Vec<NextHop> = self
@@ -402,12 +402,12 @@ impl BgpServer {
             return delta;
         }
         let mut routes: HashMap<IpAddr, HashSet<RouteKey>> = HashMap::new();
-        for ((source, next_hop), keys) in self.rib.routes_by_nh() {
+        for ((source, nh), keys) in self.rib.routes_by_nh() {
             let Some(peer_ip) = source.peer_ip() else {
                 continue;
             };
-            let nh = forwarding_nh(*source, *next_hop, self.session_iface(peer_ip));
-            if nh.is_some_and(|nh| nhs.contains(&nh)) {
+            let krib_nh = forwarding_nh(*source, *nh, self.session_iface(peer_ip));
+            if krib_nh.is_some_and(|nh| nhs.contains(&nh)) {
                 routes
                     .entry(peer_ip)
                     .or_default()
@@ -461,13 +461,13 @@ impl BgpServer {
         }
         let mut nhs = HashSet::new();
         let mut keys = HashSet::new();
-        for ((source, next_hop), nh_keys) in self.rib.routes_by_nh() {
+        for ((source, nh), nh_keys) in self.rib.routes_by_nh() {
             if source.peer_ip() != Some(peer_ip) {
                 continue;
             }
-            let nh = forwarding_nh(*source, *next_hop, Some(iface));
-            if nh != forwarding_nh(*source, *next_hop, before) {
-                nhs.extend(nh);
+            let krib_nh = forwarding_nh(*source, *nh, Some(iface));
+            if krib_nh != forwarding_nh(*source, *nh, before) {
+                nhs.extend(krib_nh);
                 keys.extend(nh_keys.iter().cloned());
             }
         }
@@ -505,11 +505,11 @@ mod tests {
     }
 
     /// A path from a multihop peer.
-    fn path_via(next_hop: &str) -> Arc<Path> {
+    fn path_via(nh: &str) -> Arc<Path> {
         let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
         create_test_path_with(PEER_IP, bgp_id, |path| {
             path.update_attrs(|attrs| {
-                attrs.next_hop = NextHopAddr::Ipv4(next_hop.parse().unwrap());
+                attrs.next_hop = NextHopAddr::Ipv4(nh.parse().unwrap());
                 attrs.source = RouteSource::Ebgp {
                     peer_ip: PEER_IP,
                     bgp_id,
@@ -658,10 +658,10 @@ mod tests {
         );
         server.start_nh_tracking();
 
-        let announce = |prefix, next_hop| {
+        let announce = |prefix, nh| {
             PendingRoute::Announce(RoutePath {
                 key: key(prefix),
-                path: path_via(next_hop),
+                path: path_via(nh),
             })
         };
         let withdraw = |prefix| PendingRoute::Withdraw((key(prefix), None));

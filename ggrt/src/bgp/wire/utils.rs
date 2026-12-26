@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::byte_reader::ByteReader;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{Nlri, PathId};
+use super::reader::ByteReader;
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::error::Error;
 use std::fmt::{Display, Formatter};

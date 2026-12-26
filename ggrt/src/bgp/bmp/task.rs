@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::destination::{BmpDestination, SendOutcome};
+use super::dest::{BmpDestination, SendOutcome};
 use super::msg::BmpMessage;
 use super::msg_initiation::InitiationMessage;
 use super::msg_peer_down::PeerDownMessage;
 use super::msg_peer_up::PeerUpMessage;
 use super::msg_route_monitoring::RouteMonitoringMessage;
-use super::msg_statistics::{StatType, StatisticsReportMessage, StatisticsTlv};
+use super::msg_stats::{StatType, StatisticsReportMessage, StatisticsTlv};
 use super::msg_termination::{TerminationMessage, TerminationReason};
-use super::utils::PeerDistinguisher;
+use super::utils::{PeerDistinguisher, PeerHeader};
 use crate::bgp::log::info;
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::BmpOp;
 use crate::telemetry::{MetricRecord, Unit};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +35,19 @@ use tokio::time::Instant;
 // Batching constants
 const MAX_BATCH_SIZE: usize = 100;
 const MAX_BATCH_TIME: Duration = Duration::from_millis(100);
+
+/// Header of a message about a peer, before import policy and timestamped now.
+fn peer_header(peer_ip: IpAddr, peer_as: u32, peer_bgp_id: u32, use_4byte_asn: bool) -> PeerHeader {
+    PeerHeader::new(
+        PeerDistinguisher::Global,
+        peer_ip,
+        peer_as,
+        peer_bgp_id,
+        false, // post_policy
+        use_4byte_asn,
+        Some(SystemTime::now()),
+    )
+}
 
 /// Individual BMP task handling one destination
 pub struct BmpTask {
@@ -184,13 +197,7 @@ impl BmpTask {
             } => {
                 info!(peer_ip = %peer_ip, "BMP: Peer Up");
                 Some(BmpMessage::PeerUp(PeerUpMessage::new(
-                    PeerDistinguisher::Global,
-                    *peer_ip,
-                    *peer_as,
-                    *peer_bgp_id,
-                    false, // post_policy
-                    *use_4byte_asn,
-                    Some(SystemTime::now()),
+                    peer_header(*peer_ip, *peer_as, *peer_bgp_id, *use_4byte_asn),
                     *local_addr,
                     *local_port,
                     *remote_port,
@@ -208,13 +215,7 @@ impl BmpTask {
             } => {
                 info!(peer_ip = %peer_ip, "BMP: Peer Down");
                 Some(BmpMessage::PeerDown(PeerDownMessage::new(
-                    PeerDistinguisher::Global,
-                    *peer_ip,
-                    *peer_as,
-                    *peer_bgp_id,
-                    false, // post_policy
-                    *use_4byte_asn,
-                    Some(SystemTime::now()),
+                    peer_header(*peer_ip, *peer_as, *peer_bgp_id, *use_4byte_asn),
                     reason.clone(),
                 )))
             }
@@ -224,13 +225,7 @@ impl BmpTask {
                 peer_bgp_id,
                 update,
             } => Some(BmpMessage::RouteMonitoring(RouteMonitoringMessage::new(
-                PeerDistinguisher::Global,
-                *peer_ip,
-                *peer_as,
-                *peer_bgp_id,
-                false, // post_policy
-                update.use_4byte_asn(),
-                Some(SystemTime::now()),
+                peer_header(*peer_ip, *peer_as, *peer_bgp_id, update.use_4byte_asn()),
                 update.clone(),
             ))),
         }

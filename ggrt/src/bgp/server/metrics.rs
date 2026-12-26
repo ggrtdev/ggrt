@@ -20,7 +20,7 @@ use super::BgpServer;
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
 use crate::bgp::table::{AdjRibOut, PerFamily};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::krib::KribClient;
 use crate::telemetry::{Telemetry, Unit};
 use std::net::IpAddr;

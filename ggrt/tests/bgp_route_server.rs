@@ -22,8 +22,8 @@ use ggrt::bgp::grpc::proto::{
     route, AddPathSendMode, BgpState, ExtendedCommunity, ListRoutesRequest, Origin, Route,
     SessionConfig, UnknownAttribute,
 };
-use ggrt::bgp::wire::community::{self, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
-use ggrt::bgp::wire::ext_community::*;
+use ggrt::bgp::wire::comm::{self, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
+use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity as BgpLargeCommunity;
 use std::net::Ipv4Addr;
@@ -316,12 +316,12 @@ async fn test_rs_attribute_transparency() {
         // 2.2.4: Standard communities (RFC 1997) preserved
         Case {
             route: IpRouteParams {
-                communities: vec![community::from_asn_value(65001, 100)],
+                communities: vec![comm::from_asn_value(65001, 100)],
                 ..Default::default()
             },
             expected: PathParams {
                 as_path: client1_as_path.clone(),
-                communities: vec![community::from_asn_value(65001, 100)],
+                communities: vec![comm::from_asn_value(65001, 100)],
                 ..Default::default()
             },
         },
@@ -366,8 +366,8 @@ async fn test_rs_attribute_transparency() {
         Case {
             route: IpRouteParams {
                 communities: vec![
-                    community::from_asn_value(65001, 100),
-                    community::from_asn_value(65001, 200),
+                    comm::from_asn_value(65001, 100),
+                    comm::from_asn_value(65001, 200),
                 ],
                 extended_communities: vec![from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100)],
                 large_communities: vec![BgpLargeCommunity::new(65001, 1, 100)],
@@ -376,8 +376,8 @@ async fn test_rs_attribute_transparency() {
             expected: PathParams {
                 as_path: client1_as_path.clone(),
                 communities: vec![
-                    community::from_asn_value(65001, 100),
-                    community::from_asn_value(65001, 200),
+                    comm::from_asn_value(65001, 100),
+                    comm::from_asn_value(65001, 200),
                 ],
                 extended_communities: vec![ExtendedCommunity {
                     community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
@@ -481,7 +481,7 @@ async fn test_rs_unknown_attr_transparency() {
                 4,
                 &[0x02, 0x01, 0xFD, 0xE9],
             ),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 5)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 5)),
             &build_attr_bytes(
                 attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                 200,
@@ -535,7 +535,7 @@ async fn test_rs_unknown_attr_transparency() {
 ///
 /// FakePeer(AS65001, 127.0.0.5) -- RS(AS65000) -- Client2(AS65002)
 #[tokio::test]
-async fn test_rs_well_known_communities_block_propagation() {
+async fn test_rs_well_known_comms_block_propagation() {
     struct Case {
         name: &'static str,
         community: u32,
@@ -593,7 +593,7 @@ async fn test_rs_well_known_communities_block_propagation() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65001]),
-                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 5)),
+                &attr_nh(Ipv4Addr::new(127, 0, 0, 5)),
                 &build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::COMMUNITIES,
@@ -612,7 +612,7 @@ async fn test_rs_well_known_communities_block_propagation() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65001]),
-                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 5)),
+                &attr_nh(Ipv4Addr::new(127, 0, 0, 5)),
             ],
             &[24, 10, 1, 0],
             None,

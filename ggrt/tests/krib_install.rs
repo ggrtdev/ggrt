@@ -105,19 +105,15 @@ async fn poll_kernel(kernel: &MemoryKernel, expected: HashMap<IpNetwork, KernelR
 #[tokio::test]
 async fn test_best_routes_installed_and_removed() {
     let (server, mut peer, kernel) = setup().await;
-    let next_hop = peer.addr.clone();
+    let nh = peer.addr.clone();
 
     fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 0], "10.0.0.0/24").await;
     fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 1], "10.0.1.0/24").await;
-    poll_kernel(
-        &kernel,
-        installed(&["10.0.0.0/24", "10.0.1.0/24"], &next_hop),
-    )
-    .await;
+    poll_kernel(&kernel, installed(&["10.0.0.0/24", "10.0.1.0/24"], &nh)).await;
 
     peer.send_raw(&build_raw_update(&[24, 10, 0, 0], &[], &[], None))
         .await;
-    poll_kernel(&kernel, installed(&["10.0.1.0/24"], &next_hop)).await;
+    poll_kernel(&kernel, installed(&["10.0.1.0/24"], &nh)).await;
 
     // Peer down withdraws its routes.
     drop(peer);
@@ -127,10 +123,10 @@ async fn test_best_routes_installed_and_removed() {
 #[tokio::test]
 async fn test_bgp_shutdown_removes_routes() {
     let (server, mut peer, kernel) = setup().await;
-    let next_hop = peer.addr.clone();
+    let nh = peer.addr.clone();
 
     fake_announce_prefix(&server, &mut peer, &[24, 10, 0, 0], "10.0.0.0/24").await;
-    poll_kernel(&kernel, installed(&["10.0.0.0/24"], &next_hop)).await;
+    poll_kernel(&kernel, installed(&["10.0.0.0/24"], &nh)).await;
 
     server.bgp.shutdown().await.unwrap();
     poll_kernel(&kernel, HashMap::new()).await;
@@ -250,8 +246,8 @@ async fn test_recursive_route_is_kept_after_a_restart() {
 
     let to_nh = Ipv4Addr::new(127, 0, 0, 2);
     let nh = Ipv4Addr::new(10, 0, 0, 5);
-    for (prefix, next_hop) in [([24, 20, 0, 0], nh), ([24, 10, 0, 0], to_nh)] {
-        let attrs = [attr_origin_igp(), peer.as_path(), attr_next_hop(next_hop)];
+    for (prefix, nh) in [([24, 20, 0, 0], nh), ([24, 10, 0, 0], to_nh)] {
+        let attrs = [attr_origin_igp(), peer.as_path(), attr_nh(nh)];
         let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
         peer.send_raw(&build_raw_update(&[], &attrs, &prefix, None))
             .await;
@@ -519,7 +515,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
 }
 
 #[tokio::test]
-async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
+async fn test_ibgp_nh_resolves_through_kernel_routes() {
     let kernel = kernel_with_lo();
     kernel.add_other_route(other_route("0.0.0.0/0", Some("127.0.0.9")), false);
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
@@ -542,7 +538,7 @@ async fn test_ibgp_next_hop_resolves_through_kernel_routes() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 255, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 255, 0, 1)),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 0],
@@ -635,7 +631,7 @@ async fn announce(
     let mut attrs = vec![
         attr_origin_igp(),
         attr_as_path_2byte(as_path),
-        attr_next_hop(nh.parse().unwrap()),
+        attr_nh(nh.parse().unwrap()),
     ];
     attrs.extend(local_pref.map(attr_local_pref));
     let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
@@ -789,7 +785,7 @@ async fn test_new_nh_does_not_withdraw_route() {
 
 /// Announces 10.0.0.0/24 and 2001:db9::/32 with these next hops.
 async fn announce_both(peer: &mut FakePeer, ipv4_nh: &str, ipv6_nh: &str) {
-    let ipv4 = attr_next_hop(ipv4_nh.parse().unwrap());
+    let ipv4 = attr_nh(ipv4_nh.parse().unwrap());
     let ipv6 = attr_mp_reach_ipv6(ipv6_nh.parse().unwrap(), &[32, 0x20, 0x01, 0x0d, 0xb9]);
     let ipv4_nlri: &[u8] = &[24, 10, 0, 0];
     for (nh, nlri) in [(ipv4, ipv4_nlri), (ipv6, &[])] {

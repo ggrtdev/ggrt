@@ -322,7 +322,7 @@ impl<B: Kernel> KribTask<B> {
 
     /// Resolves next hops, then writes the next batch to the kernel.
     async fn write_next(&mut self) {
-        self.rib.resolve_next_hops();
+        self.rib.resolve_nhs();
         self.send_nh_changes();
         let RouteInstall::On { metric, .. } = self.route_install else {
             return;
@@ -459,7 +459,7 @@ impl FailedInstalls {
                         .route_nhs(prefix)
                         .iter()
                         .flatten()
-                        .map(|next_hop| next_hop.gateway.addr)
+                        .map(|nh| nh.gateway.addr)
                         .collect::<Vec<_>>(),
                     %err,
                     "failed to install routes"
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_link_local_next_hop() {
+    async fn test_link_local_nh() {
         let cases = [("interface up", 3, Some(3)), ("no such interface", 9, None)];
         for (name, key, expected) in cases {
             let kernel = MemoryKernel::new();
@@ -907,7 +907,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_recursive_route_follows_its_next_hop() {
+    async fn test_recursive_route_follows_its_nh() {
         let kernel = connected_kernel();
         let (mut task, _client) = new_task_with_client(&kernel).await;
         task.handle_op(KribOp::BestRouteChange(vec![KribChange::Set(
@@ -991,11 +991,11 @@ mod tests {
         kernel.add_other_route(other_route("172.16.0.0/12", 0, "192.0.2.250"), false);
         let mut task = new_task(&kernel).await;
         task.read_routes().await;
-        let looping = |prefix: &str, next_hop: &str| {
+        let looping = |prefix: &str, nh: &str| {
             KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix: net(prefix),
-                nhs: BTreeMap::from([(NextHop::Recursive(next_hop.parse().unwrap()), Weight::ONE)]),
+                nhs: BTreeMap::from([(NextHop::Recursive(nh.parse().unwrap()), Weight::ONE)]),
             })
         };
         task.handle_op(KribOp::BestRouteChange(vec![
@@ -1035,8 +1035,8 @@ mod tests {
             ours: true,
             ..other_route("10.0.0.0/24", metric, gateway)
         };
-        let mut extra_next_hop = ours(20, "192.0.2.1");
-        extra_next_hop.nhs.push(FibNextHop {
+        let mut extra_nh = ours(20, "192.0.2.1");
+        extra_nh.nhs.push(FibNextHop {
             via: Via::Gateway(Gateway {
                 addr: "192.0.2.9".parse().unwrap(),
                 ifindex: iface_index(2),
@@ -1059,7 +1059,7 @@ mod tests {
             ),
             (
                 "our route with another next hop added",
-                KernelEvent::RouteAdded(extra_next_hop),
+                KernelEvent::RouteAdded(extra_nh),
                 true,
             ),
             (
@@ -1773,7 +1773,7 @@ mod tests {
     /// Next hops resolve through a stale route while no protocol has one for its
     /// prefix, until it is deleted.
     #[tokio::test]
-    async fn test_next_hops_resolve_through_stale_routes() {
+    async fn test_nhs_resolve_through_stale_routes() {
         let nh = NextHop::Recursive("10.255.0.5".parse().unwrap());
         let via_nh = |prefix: &str| {
             KribChange::Set(ProtocolRoute {

@@ -509,7 +509,7 @@ impl KribClient {
     }
 
     /// Every next hop in use, in no order. None if krib has stopped.
-    pub async fn next_hops(&self) -> Option<Vec<NextHopInfo>> {
+    pub async fn nhs(&self) -> Option<Vec<NextHopInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::ListNextHops(reply_tx)).ok()?;
         reply_rx.await.ok()

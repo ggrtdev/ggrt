@@ -419,10 +419,7 @@ mod tests {
         KribChange::Set(ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix: prefix.parse().unwrap(),
-            nhs: nhs
-                .into_iter()
-                .map(|next_hop| (next_hop, Weight::ONE))
-                .collect(),
+            nhs: nhs.into_iter().map(|nh| (nh, Weight::ONE)).collect(),
         })
     }
 
@@ -467,16 +464,11 @@ mod tests {
     /// The gateway and interface of each kernel next hop of the selected
     /// route for `prefix`.
     fn resolved(rib: &mut Rib, prefix: &str) -> Vec<(String, u32)> {
-        rib.resolve_next_hops();
+        rib.resolve_nhs();
         rib.route_nhs(&prefix.parse().unwrap())
             .into_iter()
             .flatten()
-            .map(|next_hop| {
-                (
-                    next_hop.gateway.addr.to_string(),
-                    next_hop.gateway.ifindex.get(),
-                )
-            })
+            .map(|nh| (nh.gateway.addr.to_string(), nh.gateway.ifindex.get()))
             .collect()
     }
 
@@ -729,12 +721,12 @@ mod tests {
         rib.apply(
             (0..length)
                 .map(|index| {
-                    let next_hop = if index + 1 < length {
+                    let nh = if index + 1 < length {
                         recursive(&addr(index + 1, 1))
                     } else {
                         recursive("192.0.2.7")
                     };
-                    set(&format!("{}/24", addr(index, 0)), vec![next_hop])
+                    set(&format!("{}/24", addr(index, 0)), vec![nh])
                 })
                 .collect(),
         );
@@ -770,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_loop_keeps_other_next_hops() {
+    fn test_resolve_loop_keeps_other_nhs() {
         let mut rib = rib(vec![fib_route("192.168.1.0/24", None, 1)]);
         rib.apply(vec![
             set(
@@ -808,15 +800,15 @@ mod tests {
 
         // The loop goes once the longest route leads out of it, and is back
         // once it doesn't.
-        for (next_hop, expected) in [
+        for (nh, expected) in [
             ("192.0.2.7", vec![("192.0.2.7".to_string(), 1)]),
             ("10.0.0.1", vec![]),
         ] {
             rib.apply(vec![
-                set("10.0.0.0/31", vec![recursive(next_hop)]),
+                set("10.0.0.0/31", vec![recursive(nh)]),
                 set("10.0.0.0/30", vec![recursive("10.0.0.1")]),
             ]);
-            assert_eq!(resolved(&mut rib, "10.0.0.0/30"), expected, "{}", next_hop);
+            assert_eq!(resolved(&mut rib, "10.0.0.0/30"), expected, "{}", nh);
         }
     }
 
@@ -893,7 +885,7 @@ mod tests {
         ];
         let mut rib = rib(vec![fib_route("192.0.2.0/24", None, 1)]);
         rib.apply(vec![set("10.254.0.0/16", vec![recursive("10.255.0.1")])]);
-        for (name, gateways, next_hops, expected) in cases {
+        for (name, gateways, nhs, expected) in cases {
             // Replaces the route of the last case.
             rib.kernel_route_replaced(FibRoute {
                 nhs: gateways
@@ -912,16 +904,16 @@ mod tests {
             rib.apply(vec![KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix: "20.0.0.0/24".parse().unwrap(),
-                nhs: next_hops
+                nhs: nhs
                     .iter()
                     .map(|(addr, share)| (recursive(addr), weight(*share)))
                     .collect(),
             })]);
-            rib.resolve_next_hops();
+            rib.resolve_nhs();
             let nhs = rib.route_nhs(&"20.0.0.0/24".parse().unwrap()).unwrap();
             let written: Vec<(String, u16)> = nhs
                 .iter()
-                .map(|next_hop| (next_hop.gateway.addr.to_string(), next_hop.weight.get()))
+                .map(|nh| (nh.gateway.addr.to_string(), nh.weight.get()))
                 .collect();
             let expected: Vec<(String, u16)> = expected
                 .iter()
@@ -943,7 +935,7 @@ mod tests {
             weight: weight(2),
         });
         rib.kernel_route_replaced(other_weights);
-        rib.resolve_next_hops();
+        rib.resolve_nhs();
         rib.take_group_writes(usize::MAX);
         let mut to_write = rib.take_changed_prefixes(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());

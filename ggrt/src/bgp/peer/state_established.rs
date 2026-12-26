@@ -16,11 +16,11 @@ use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError, PeerOp, QueuedMessage};
 use crate::bgp::log::{debug, error, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
+use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
-use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::telemetry::Unit;
 use std::time::{Duration, Instant};
 
@@ -404,13 +404,13 @@ mod tests {
     use crate::bgp::peer::BgpOpenParams;
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
     use crate::bgp::server::ops::ServerOp;
+    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_notification::{
         CeaseSubcode, MessageHeaderError, OpenMessageError, UpdateMessageError,
     };
     use crate::bgp::wire::msg_update::UpdateMessage;
     use crate::bgp::wire::msg_update_types::Nlri;
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::net::{IpNetwork, Ipv4Net};
     use std::future;

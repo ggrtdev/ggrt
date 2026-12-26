@@ -240,67 +240,65 @@ impl DefinedSets {
 
         // Build community sets
         for community_set in &config.community_sets {
-            let mut communities = Vec::new();
-            for community_str in &community_set.communities {
-                let value = parse_community(community_str).map_err(|e| {
+            let mut comms = Vec::new();
+            for comm_str in &community_set.communities {
+                let value = parse_comm(comm_str).map_err(|e| {
                     format!(
                         "community-set '{}': invalid community '{}': {}",
-                        community_set.name, community_str, e
+                        community_set.name, comm_str, e
                     )
                 })?;
-                communities.push(value);
+                comms.push(value);
             }
             sets.community_sets.insert(
                 community_set.name.clone(),
                 CommunitySet {
                     name: community_set.name.clone(),
-                    communities,
+                    communities: comms,
                 },
             );
         }
 
         // Build extended community sets
         for ext_community_set in &config.ext_community_sets {
-            let mut ext_communities = Vec::new();
-            for ext_community_str in &ext_community_set.ext_communities {
+            let mut ext_comms = Vec::new();
+            for ext_comm_str in &ext_community_set.ext_communities {
                 let value =
-                    crate::bgp::wire::ext_community::parse_extended_community(ext_community_str)
-                        .map_err(|e| {
-                            format!(
-                                "ext-community-set '{}': invalid extended community '{}': {}",
-                                ext_community_set.name, ext_community_str, e
-                            )
-                        })?;
-                ext_communities.push(value);
+                    crate::bgp::wire::comm_ext::parse_ext_comm(ext_comm_str).map_err(|e| {
+                        format!(
+                            "ext-community-set '{}': invalid extended community '{}': {}",
+                            ext_community_set.name, ext_comm_str, e
+                        )
+                    })?;
+                ext_comms.push(value);
             }
             sets.ext_community_sets.insert(
                 ext_community_set.name.clone(),
                 ExtCommunitySet {
                     name: ext_community_set.name.clone(),
-                    ext_communities,
+                    ext_communities: ext_comms,
                 },
             );
         }
 
         // Build large community sets
         for large_community_set in &config.large_community_sets {
-            let mut large_communities = Vec::new();
-            for large_community_str in &large_community_set.large_communities {
-                let value =
-                    crate::bgp::wire::large_community::parse_large_community(large_community_str)
-                        .map_err(|e| {
+            let mut large_comms = Vec::new();
+            for large_comm_str in &large_community_set.large_communities {
+                let value = crate::bgp::wire::comm_large::parse_large_comm(large_comm_str)
+                    .map_err(|e| {
                         format!(
                             "large-community-set '{}': invalid large community '{}': {}",
-                            large_community_set.name, large_community_str, e
+                            large_community_set.name, large_comm_str, e
                         )
                     })?;
-                large_communities.push(value);
+                large_comms.push(value);
             }
             sets.large_community_sets.insert(
                 large_community_set.name.clone(),
                 LargeCommunitySet {
                     name: large_community_set.name.clone(),
-                    large_communities,
+                    large_communities: large_comms,
                 },
             );
         }
@@ -351,7 +349,7 @@ impl DefinedSets {
 }
 
 /// Parse community string in format "65000:100" or decimal
-fn parse_community(s: &str) -> Result<u32, String> {
+fn parse_comm(s: &str) -> Result<u32, String> {
     // Try decimal format first
     if let Ok(val) = s.parse::<u32>() {
         return Ok(val);
@@ -427,17 +425,17 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn test_parse_community() {
+    fn test_parse_comm() {
         // Decimal format
-        assert_eq!(parse_community("65536").unwrap(), 65536);
+        assert_eq!(parse_comm("65536").unwrap(), 65536);
 
         // AS:NN format
-        assert_eq!(parse_community("65000:100").unwrap(), (65000 << 16) | 100);
+        assert_eq!(parse_comm("65000:100").unwrap(), (65000 << 16) | 100);
 
         // Invalid formats
-        assert!(parse_community("invalid").is_err());
-        assert!(parse_community("65000:").is_err());
-        assert!(parse_community(":100").is_err());
+        assert!(parse_comm("invalid").is_err());
+        assert!(parse_comm("65000:").is_err());
+        assert!(parse_comm(":100").is_err());
     }
 
     #[test]

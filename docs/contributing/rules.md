@@ -11,14 +11,30 @@ write tests is in [Testing](testing.md).
 - Components communicate via messages. No shared state.
 - No duplicate structs.
 
+## Layout
+
+- A directory is a subsystem, like `bgp` or `bgp/wire`. Start flat, and add
+  subdirectories only when a protocol gets as big as BGP. Don't nest deeper.
+- Split a big file into siblings with the same prefix, not into a new directory.
+  The group comes first, so that related files sort together: `comm.rs`,
+  `comm_ext.rs` and `comm_large.rs`, not `ext_comm.rs` and `large_comm.rs`.
+- Dependencies go one way: protocols use `krib`, and everything can use `conf`,
+  `net` and `telemetry`. Protocols never import each other.
+
 ## Naming
 
 - A name says what the value is. A counter of sessions is `session_num`, not
   `session`.
 - Give special values a name. Write `if self.had_session()`, not
   `if self.session_num == 0`.
-- Spell out type names: `NextHopGroup`, not `NhGroup`. Variables and functions
-  can use `nh`, `iface` and `idx`.
+- Use short names for files, modules, functions and variables, and always the
+  same short form: `nh` (next hop), `comm` (community), `attr`, `msg`, `stmt`,
+  `iface`, `idx`, `dest`, `stats`, `rd` (route distinguisher), `ls`
+  (BGP-LS), `mp` (multiprotocol).
+- Don't repeat the directory in a file name: `bgp/wire/ls.rs`, not
+  `bgp/wire/bgpls.rs`.
+- Spell out type names: `NextHopGroup`, not `NhGroup`. Also spell out what users
+  see: config keywords, ggsh commands, metrics, log keys and proto fields.
 - No single-letter variable names like `s = server()`.
 - Use a newtype for ids, not a bare `u32`, and an enum instead of several fields
   of which only one is set.

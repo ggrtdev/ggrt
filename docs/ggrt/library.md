@@ -78,3 +78,4 @@ A `telemetry` block in `Config` emits the same [metrics](metrics.md) as the daem
 ## Features
 
 The `bgp` cargo feature is on by default. `default-features = false` builds only the shared networking code.
+Add `features = ["bgp"]` to it to get BGP without ggsh and jemalloc.

@@ -419,7 +419,7 @@ async fn test_get_peer_stalled_peer_does_not_block_server() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_empty(),
-                &attr_next_hop(Ipv4Addr::new(127, 0, 0, 3)),
+                &attr_nh(Ipv4Addr::new(127, 0, 0, 3)),
                 &attr_local_pref(100),
                 &attr_large,
             ],
@@ -449,7 +449,7 @@ async fn test_get_peer_stalled_peer_does_not_block_server() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 3)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 3)),
             &attr_local_pref(100),
         ],
         &[24, 192, 0, 2],
@@ -1113,10 +1113,10 @@ async fn test_get_server_info() {
 }
 
 #[tokio::test]
-async fn test_extended_community_roundtrip() {
+async fn test_ext_comm_roundtrip() {
     use ggrt::bgp::grpc::proto::extended_community::Community;
-    use ggrt::bgp::grpc::proto_community::u64_to_proto_extcomm;
-    use ggrt::bgp::wire::ext_community::*;
+    use ggrt::bgp::grpc::proto_comm::u64_to_proto_extcomm;
+    use ggrt::bgp::wire::comm_ext::*;
 
     let server = start_test_server(bgp_config(
         64512,
@@ -1913,7 +1913,7 @@ async fn test_commit_policy_change_takes_effect() {
             apply_policy_to_common_families(policy_server, &policy_peer, "import", "blocked").await;
         }
 
-        for (prefix, next_hop) in [
+        for (prefix, nh) in [
             ("10.0.0.0/24", "192.168.1.1"),
             ("10.1.0.0/24", "192.168.1.2"),
         ] {
@@ -1921,7 +1921,7 @@ async fn test_commit_policy_change_takes_effect() {
                 &server2,
                 RouteParams::Ip(Box::new(IpRouteParams {
                     prefix: prefix.to_string(),
-                    next_hop: next_hop.to_string(),
+                    next_hop: nh.to_string(),
                     ..Default::default()
                 })),
             )
@@ -2068,7 +2068,7 @@ fn tunnel_update(first_as: u16) -> Vec<u8> {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![first_as]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
             &build_attr_bytes(
                 attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                 attr_type_code::TUNNEL_ENCAPSULATION,
@@ -2130,14 +2130,12 @@ async fn test_commit_export_setting_resends_routes() {
         TestCase {
             desc: "next-hop-self",
             change: |peer| peer.next_hop_self = true,
-            applied: |update| {
-                update.next_hop() == Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)))
-            },
+            applied: |update| update.nh() == Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1))),
         },
         TestCase {
             desc: "send-rpki-community",
             change: |peer| peer.send_rpki_community = true,
-            applied: |update| update.extended_communities().is_some(),
+            applied: |update| update.ext_comms().is_some(),
         },
         TestCase {
             desc: "tunnel-encap-send off",
@@ -2562,7 +2560,7 @@ async fn test_added_routes_survive_restart() {
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
 /// directly from `ggrt::conf::lang_bgp` types to mirror what the
-/// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
+/// `apply_set_*` functions in `src/sh/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {
     let server = start_test_server(test_config(65001, 1)).await;

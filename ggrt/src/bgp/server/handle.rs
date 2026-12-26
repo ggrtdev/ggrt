@@ -21,7 +21,7 @@ use crate::bgp::policy::DefinedSetType;
 use crate::bgp::rpki::manager::RpkiCacheState;
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Route, RouteKey};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig};
 use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 use crate::net::IpNetwork;

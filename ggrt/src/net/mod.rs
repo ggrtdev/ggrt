@@ -22,8 +22,9 @@ use std::os::unix::io::AsRawFd;
 mod bsd;
 #[cfg(target_os = "linux")]
 mod linux;
-pub mod prefix;
+mod prefix_map;
 mod special;
+mod trie;
 mod utils;
 
 #[cfg(target_os = "freebsd")]
@@ -44,7 +45,10 @@ pub const TTL_MAX: u8 = 255;
 /// A TTL that reaches only the next hop.
 pub const TTL_ONE_HOP: u8 = 1;
 
+pub use prefix_map::PrefixMap;
 pub use special::is_martian;
+pub use trie::Prefix;
+pub(crate) use trie::PrefixTrie;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;
@@ -99,15 +103,6 @@ impl IpNetwork {
                 (net_addr & mask) == (p_addr & mask)
             }
             _ => false, // IPv4 vs IPv6 mismatch
-        }
-    }
-
-    /// Get the AFI/SAFI for this network (assumes Unicast)
-    pub fn afi_safi(&self) -> crate::conf::bgp::AfiSafi {
-        use crate::conf::bgp::{Afi, AfiSafi, Safi};
-        match self {
-            IpNetwork::V4(_) => AfiSafi::new(Afi::Ipv4, Safi::Unicast),
-            IpNetwork::V6(_) => AfiSafi::new(Afi::Ipv6, Safi::Unicast),
         }
     }
 }

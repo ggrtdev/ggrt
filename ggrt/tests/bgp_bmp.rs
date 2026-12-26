@@ -249,7 +249,7 @@ async fn test_peer_up_down() {
                 peer_addr: server2.addr,
                 peer_as: server2.asn,
                 peer_bgp_id: u32::from(server2.client.router_id),
-                reason: ggrt::bgp::types::PeerDownReason::PeerDeConfigured,
+                reason: ggrt::bgp::peer::PeerDownReason::PeerDeConfigured,
             }),
         ])
         .await;
@@ -434,7 +434,7 @@ async fn test_bmp_termination_on_remove() {
 
 #[tokio::test]
 async fn test_bmp_statistics() {
-    use ggrt::bgp::bmp::msg_statistics::StatType;
+    use ggrt::bgp::bmp::msg_stats::StatType;
 
     let mut bmp_server = FakeBmpServer::new().await;
     let server1 = start_test_server(test_config(65001, 1)).await;
@@ -574,7 +574,7 @@ fn same_attr_updates(count: u32, per_update: usize) -> (Vec<u8>, Vec<u8>) {
     let attrs = [
         attr_origin_igp(),
         as_path,
-        attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
     ];
     let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
     let chunks: Vec<Vec<u8>> = prefixes

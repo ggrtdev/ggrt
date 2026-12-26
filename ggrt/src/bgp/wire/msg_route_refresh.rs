@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::mp::{Afi, Safi};
 use super::msg::{Message, MessageType};
 use super::msg_notification::{BgpError, MessageHeaderError, RouteRefreshMessageError};
-use super::multiprotocol::{Afi, Safi};
 use super::utils::ParserError;
 
 /// RFC 7313: ROUTE-REFRESH message subtypes
@@ -143,8 +143,8 @@ impl Message for RouteRefreshMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg::Message;
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
 
     #[test]
     fn test_route_refresh_serialize() {

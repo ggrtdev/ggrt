@@ -725,7 +725,7 @@ async fn test_rr_strips_nontransitive_attrs_from_ebgp() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 3)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 3)),
             // Bogus non-transitive attrs that should be stripped on eBGP receive
             &build_attr_bytes(
                 attr_flags::OPTIONAL,

@@ -29,10 +29,9 @@ pub mod rib_out;
 mod stale;
 mod types;
 
-use crate::bgp::wire::bgpls_nlri::LsNlri;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
-use crate::net::prefix::PrefixMap;
-use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use crate::bgp::wire::ls_nlri::LsNlri;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixMap};
 use std::collections::HashMap;
 
 // Re-exports

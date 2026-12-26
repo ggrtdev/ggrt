@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::bgpls_attr::LsAttr;
-use super::bgpls_nlri::LsNlri;
+use super::ls_attr::LsAttr;
+use super::ls_nlri::LsNlri;
+use super::mp::{Afi, Safi};
 use super::msg_notification::{BgpError, UpdateMessageError};
-use super::multiprotocol::{Afi, Safi};
-use super::tunnel_encap::TunnelEncap;
+use super::tunnel::TunnelEncap;
 use super::utils::ParserError;
 use crate::net::IpNetwork;
 use std::fmt;
@@ -87,21 +87,21 @@ pub fn malformed_attr_action(attr_type_code: u8, is_ebgp: bool) -> PathAttrError
 }
 
 // Re-export community functions and constants
-pub use super::community::{asn, from_asn_value, value};
-pub use super::community::{NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
+pub use super::comm::{asn, from_asn_value, value};
+pub use super::comm::{NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
 
 // Re-export extended community functions and constants
-pub use super::ext_community::{
-    ext_subtype, ext_type, ext_value, format_extended_community, from_four_octet_as, from_ipv4,
-    from_two_octet_as, parse_extended_community,
+pub use super::comm_ext::{
+    ext_subtype, ext_type, ext_value, format_ext_comm, from_four_octet_as, from_ipv4,
+    from_two_octet_as, parse_ext_comm,
 };
-pub use super::ext_community::{
+pub use super::comm_ext::{
     SUBTYPE_ROUTE_ORIGIN, SUBTYPE_ROUTE_TARGET, TYPE_EVPN, TYPE_FOUR_OCTET_AS, TYPE_IPV4_ADDRESS,
     TYPE_TRANSITIVE_OPAQUE, TYPE_TWO_OCTET_AS,
 };
 
 // Re-export large community
-pub use super::large_community::{parse_large_community, LargeCommunity};
+pub use super::comm_large::{parse_large_comm, LargeCommunity};
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]
 pub struct PathAttrFlag(pub u8);
@@ -537,4 +537,48 @@ impl AsPath {
 pub struct Aggregator {
     pub asn: u32,
     pub ip_addr: Ipv4Addr, // IPv4 only (RFC 4271)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_as_path_leftmost_as() {
+        let test_cases = vec![
+            (vec![], None),
+            (
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![100, 200],
+                }],
+                Some(100),
+            ),
+            (
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSet,
+                    asn_list: vec![300, 400],
+                }],
+                Some(300),
+            ),
+            (
+                vec![
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSequence,
+                        asn_list: vec![500],
+                    },
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSequence,
+                        asn_list: vec![600],
+                    },
+                ],
+                Some(500),
+            ),
+        ];
+
+        for (segments, expected) in test_cases {
+            let as_path = AsPath { segments };
+            assert_eq!(as_path.leftmost_as(), expected);
+        }
+    }
 }

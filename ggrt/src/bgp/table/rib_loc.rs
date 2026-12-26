@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::table::{Destination, Path, PerFamily, Route, RouteKey, RouteTable};
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::mp::AfiSafi;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -117,11 +117,11 @@ mod tests {
     use crate::bgp::table::ImportDecision;
     use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RoutePath, RouteSource};
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::bgpls_nlri::LsNlri;
+    use crate::bgp::wire::ls_nlri::LsNlri;
+    use crate::bgp::wire::mp::Afi;
+    use crate::bgp::wire::mp::Safi;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
-    use crate::bgp::wire::multiprotocol::Afi;
-    use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -354,14 +354,14 @@ mod tests {
     fn test_add_and_remove_local_route() {
         let mut loc_rib = Rib::default();
         let prefix = create_test_prefix();
-        let next_hop = Ipv4Addr::new(192, 0, 2, 1);
+        let nh = Ipv4Addr::new(192, 0, 2, 1);
 
         let key = RouteKey::Prefix(prefix);
         loc_rib
             .add_local_route(
                 key.clone(),
                 PathAttrs {
-                    next_hop: NextHopAddr::Ipv4(next_hop),
+                    next_hop: NextHopAddr::Ipv4(nh),
                     origin: Origin::IGP,
                     as_path: ThinVec::new(),
                     source: RouteSource::Local,
@@ -396,13 +396,13 @@ mod tests {
     fn test_add_local_route_with_custom_local_pref() {
         let mut loc_rib = Rib::default();
         let prefix = create_test_prefix();
-        let next_hop = Ipv4Addr::new(192, 0, 2, 1);
+        let nh = Ipv4Addr::new(192, 0, 2, 1);
 
         loc_rib
             .add_local_route(
                 RouteKey::Prefix(prefix),
                 PathAttrs {
-                    next_hop: NextHopAddr::Ipv4(next_hop),
+                    next_hop: NextHopAddr::Ipv4(nh),
                     origin: Origin::IGP,
                     as_path: ThinVec::new(),
                     source: RouteSource::Local,
@@ -939,7 +939,7 @@ mod tests {
     }
 
     fn test_ls_nlri(router_id: u8) -> LsNlri {
-        use crate::bgp::wire::bgpls_nlri::{
+        use crate::bgp::wire::ls_nlri::{
             build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
         };
 
