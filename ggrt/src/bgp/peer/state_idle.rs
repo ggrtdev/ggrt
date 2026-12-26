@@ -18,6 +18,9 @@ use crate::bgp::log::debug;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Idle hold time when we don't reconnect on our own.
+const NO_AUTO_RECONNECT: Duration = Duration::from_secs(86400 * 365);
+
 impl Peer {
     /// Handle Idle state - wait for ManualStart or AutomaticStart.
     /// Returns true if shutdown requested.
@@ -33,13 +36,9 @@ impl Peer {
     /// RFC 4271 8.1.2: Event 7 (AutomaticStart_with_DampPeerOscillations_and_PassiveTcpEstablishment)
     /// and Event 13 (IdleHoldTimer_Expires) apply to passive peers.
     async fn handle_idle_state_passive(&mut self) -> bool {
-        let idle_hold_time = self.get_idle_hold_time();
-        let auto_reconnect = idle_hold_time.is_some() && !self.manually_stopped;
-        let idle_hold_deadline = if auto_reconnect {
-            Instant::now() + idle_hold_time.unwrap()
-        } else {
-            Instant::now() + Duration::from_secs(86400 * 365) // Far future if not auto-reconnecting
-        };
+        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.manually_stopped);
+        let auto_reconnect = idle_hold_time.is_some();
+        let idle_hold_deadline = Instant::now() + idle_hold_time.unwrap_or(NO_AUTO_RECONNECT);
 
         loop {
             tokio::select! {
@@ -94,13 +93,9 @@ impl Peer {
 
     /// Non-passive mode: wait for ManualStart, AutomaticStart, or auto-reconnect timer.
     async fn handle_idle_state_active(&mut self) -> bool {
-        let idle_hold_time = self.get_idle_hold_time();
-        let auto_reconnect = idle_hold_time.is_some() && !self.manually_stopped;
-        let idle_hold_deadline = if auto_reconnect {
-            Instant::now() + idle_hold_time.unwrap()
-        } else {
-            Instant::now() + Duration::from_secs(86400 * 365) // Far future if not auto-reconnecting
-        };
+        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.manually_stopped);
+        let auto_reconnect = idle_hold_time.is_some();
+        let idle_hold_deadline = Instant::now() + idle_hold_time.unwrap_or(NO_AUTO_RECONNECT);
 
         loop {
             tokio::select! {
