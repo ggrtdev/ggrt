@@ -972,7 +972,7 @@ fn families_from_peer_config(peer: &PeerConfig) -> Vec<FamilyBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conf::bgp::BgpConfig;
+    use crate::conf::bgp::{BgpConfig, HoldTime};
     use std::env;
     use std::fs::File;
     use std::io::Write;
@@ -981,7 +981,7 @@ mod tests {
     fn test_per_family_max_prefix_round_trip() {
         let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         let mut peer = PeerConfig {
             addr: Some(Ipv4Addr::new(10, 0, 0, 1).into()),
             asn: Some(65002),

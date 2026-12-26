@@ -20,6 +20,7 @@ pub use utils::*;
 use ggrt::bgp::wire::msg::{Message, BGP_MARKER};
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_open::OpenMessage;
+use ggrt::conf::bgp::HoldTime;
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -54,8 +55,12 @@ async fn test_open_unacceptable_hold_time() {
     for hold_time in test_cases {
         let (_server, mut peer) = setup_server_and_fake_peer().await;
 
-        let msg =
-            OpenMessage::new(65002, hold_time, u32::from(Ipv4Addr::new(2, 2, 2, 2))).serialize();
+        let msg = build_raw_open(
+            65002,
+            hold_time,
+            u32::from(Ipv4Addr::new(2, 2, 2, 2)),
+            RawOpenOptions::default(),
+        );
 
         peer.send_raw(&msg).await;
 
@@ -95,7 +100,7 @@ async fn test_open_bgp_identifier_validation() {
         let mut peer = FakePeer::connect(None, &server).await;
         peer.read_open().await;
 
-        peer.send_raw(&OpenMessage::new(peer_asn, 300, bgp_id).serialize())
+        peer.send_raw(&OpenMessage::new(peer_asn, HoldTime::default(), bgp_id).serialize())
             .await;
 
         if reject {

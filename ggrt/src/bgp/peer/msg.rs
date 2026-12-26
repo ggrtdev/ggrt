@@ -28,7 +28,7 @@ use crate::bgp::wire::msg_open_types::{
 };
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
-use crate::conf::bgp::LlgrConfig;
+use crate::conf::bgp::{HoldTime, LlgrConfig};
 use crate::telemetry::Unit;
 use std::io;
 use std::mem;
@@ -217,7 +217,7 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
 /// Create an OPEN message with all capabilities
 fn create_open_message(
     asn: u32,
-    hold_time: u16,
+    hold_time: HoldTime,
     router_id: Ipv4Addr,
     config: &PeerConfig,
     llgr: &Option<LlgrConfig>,
@@ -447,7 +447,7 @@ impl Peer {
         // RFC 4271 Section 8.2.2: restart the HoldTimer with the negotiated value
         self.fsm.timers.reset_hold_timer();
 
-        info!(peer_ip = %self.addr, hold_time = hold_time, "timers initialized");
+        info!(peer_ip = %self.addr, %hold_time, "timers initialized");
 
         // Notify server that handshake is complete
         let _ = self.server_tx.send(ServerOp::PeerHandshakeComplete {
@@ -555,7 +555,7 @@ impl Peer {
         match message {
             BgpMessage::Open(open_msg) => {
                 self.statistics.open_received += 1;
-                info!(peer_ip = %self.addr, asn = open_msg.asn, hold_time = open_msg.hold_time, "received OPEN from peer");
+                info!(peer_ip = %self.addr, asn = open_msg.asn, hold_time = %open_msg.hold_time, "received OPEN from peer");
             }
             BgpMessage::Update(_) => {
                 self.statistics.update_received += 1;
@@ -789,7 +789,14 @@ mod tests {
             restarting: false,
             preserved_afi_safis: AfiSafiMask::NONE,
         };
-        create_open_message(asn, 180, router_id, config, llgr, restart_flags)
+        create_open_message(
+            asn,
+            HoldTime::default(),
+            router_id,
+            config,
+            llgr,
+            restart_flags,
+        )
     }
 
     fn test_path() -> Path {
@@ -885,8 +892,14 @@ mod tests {
                 preserved_afi_safis,
             };
             let router_id = Ipv4Addr::new(1, 1, 1, 1);
-            let open_msg =
-                create_open_message(65001, 180, router_id, &config, &llgr, restart_flags);
+            let open_msg = create_open_message(
+                65001,
+                HoldTime::default(),
+                router_id,
+                &config,
+                &llgr,
+                restart_flags,
+            );
             let capabilities = extract_capabilities(&open_msg);
             let capability = capabilities.graceful_restart.unwrap();
             assert_eq!(capability.restart_state, restarting, "{:?}", restart_flags);
@@ -1140,7 +1153,7 @@ mod tests {
         let open_msg = OpenMessage {
             version: 4,
             asn: 65001,
-            hold_time: 180,
+            hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(1, 1, 1, 1)),
             optional_params_len: 0,
             optional_params: vec![
@@ -1188,7 +1201,7 @@ mod tests {
         let open_msg = OpenMessage {
             version: 4,
             asn: 65002,
-            hold_time: 180,
+            hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(2, 2, 2, 2)),
             optional_params_len: 0,
             optional_params: vec![OptionalParam::from_capabilities(vec![llgr_cap])],

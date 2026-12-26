@@ -44,6 +44,7 @@ pub use crate::conf::lang_bgp_telemetry::*;
 pub use crate::conf::lang_bgp_tunnel::*;
 
 use crate::conf::bgp::PeerAddr;
+use crate::conf::bgp_timer::HoldTime;
 use crate::conf::lang::{
     expect_open_brace, expect_word, finish_statement, parse_err, parse_items, skip_newlines, stmts,
     stmts_mut, take_word, write_block, Item, ParseError, Token,
@@ -287,7 +288,7 @@ pub enum Setting {
     RouterId(Ipv4Addr),
     ListenAddr(String),
     LogLevel(String),
-    HoldTime(u16),
+    HoldTime(HoldTime),
     ConnectRetry(u64),
     ClusterId(Ipv4Addr),
     SysName(String),
@@ -1108,7 +1109,7 @@ service bgp {
             .any(|setting| setting == &Setting::LogLevel("debug".to_string())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(90)));
+            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(90).unwrap())));
         assert!(body
             .settings()
             .any(|setting| setting == &Setting::ConnectRetry(10)));
@@ -1199,7 +1200,11 @@ service bgp {
                 Some("2001:db8::1"),
                 Setting::LocalAddr("2001:db8::1".parse().unwrap()),
             ),
-            ("hold-time", Some("90"), Setting::HoldTime(90)),
+            (
+                "hold-time",
+                Some("90"),
+                Setting::HoldTime(HoldTime::new(90).unwrap()),
+            ),
             ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
             ("passive", Some("false"), Setting::Passive(false)),
             ("rr-client", Some("true"), Setting::RrClient(true)),

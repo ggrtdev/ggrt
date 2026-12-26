@@ -412,6 +412,7 @@ mod tests {
     use crate::bgp::wire::msg_update::UpdateMessage;
     use crate::bgp::wire::msg_update_types::Nlri;
     use crate::bgp::wire::DEFAULT_FORMAT;
+    use crate::conf::bgp::HoldTime;
     use crate::net::{IpNetwork, Ipv4Net};
     use std::future;
     use std::net::Ipv4Addr;
@@ -573,7 +574,9 @@ mod tests {
 
         for (hold_time, should_restart) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -617,7 +620,9 @@ mod tests {
 
         for (hold_time, should_reset) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -667,7 +672,9 @@ mod tests {
 
         for (hold_time, should_reset) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -904,10 +911,10 @@ mod tests {
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
                 peer_asn: 65001,
-                peer_hold_time: 180,
+                peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
                 local_asn: 65000,
-                local_hold_time: 180,
+                local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),
             FsmEvent::BgpHeaderErr(NotificationMessage::new(
@@ -1092,7 +1099,9 @@ mod tests {
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
         let (tcp_rx, tcp_tx) = client.into_split();
         peer.conn = Some(PeerConn::new(tcp_tx, tcp_rx));
-        peer.fsm.timers.set_negotiated_hold_time(3);
+        peer.fsm
+            .timers
+            .set_negotiated_hold_time(HoldTime::new(3).unwrap());
         // No KEEPALIVEs from us, so the remote end reads only UPDATEs.
         peer.fsm.timers.keepalive_time = Duration::from_secs(3600);
         peer.fsm.timers.start_hold_timer();

@@ -404,7 +404,7 @@ pub(super) mod tests {
     };
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
-    use crate::conf::bgp::PeerConfig;
+    use crate::conf::bgp::{HoldTime, PeerConfig};
     use crate::krib::KribClient;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -438,7 +438,7 @@ pub(super) mod tests {
         let local_config = LocalConfig {
             asn: 65000,
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-            hold_time: 180,
+            hold_time: HoldTime::default(),
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             llgr: None,
             connect_retry_secs: 120,
@@ -639,10 +639,10 @@ pub(super) mod tests {
 
         peer.process_event(&FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
             peer_asn: 65001,
-            peer_hold_time: 0, // Peer wants no hold timer
+            peer_hold_time: HoldTime::new(0).unwrap(), // Peer wants no hold timer
             peer_bgp_id: 0x02020202,
             local_asn: 65000,
-            local_hold_time: 180,
+            local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }))
         .await

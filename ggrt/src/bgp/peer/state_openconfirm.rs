@@ -127,6 +127,7 @@ mod tests {
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
+    use crate::conf::bgp::HoldTime;
     use std::collections::{HashMap, HashSet};
     use std::future::pending;
     use tokio::sync::mpsc;
@@ -261,7 +262,9 @@ mod tests {
 
         for (hold_time, should_restart) in test_cases {
             let mut peer = create_test_peer_with_state(BgpState::OpenConfirm).await;
-            peer.fsm.timers.set_negotiated_hold_time(hold_time);
+            peer.fsm
+                .timers
+                .set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             if hold_time > 0 {
                 peer.fsm.timers.start_hold_timer();
                 peer.fsm.timers.start_keepalive_timer();
@@ -522,10 +525,10 @@ mod tests {
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
                 peer_asn: 65001,
-                peer_hold_time: 180,
+                peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
                 local_asn: 65000,
-                local_hold_time: 180,
+                local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),
             FsmEvent::BgpUpdateReceived,

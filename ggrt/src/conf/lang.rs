@@ -702,6 +702,7 @@ fn parse_root(tokens: &[Token], pos: &mut usize) -> Result<Root, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::bgp::HoldTime;
     use crate::conf::lang_bgp::{BgpLsBlock, BgpLsStmt, BgpStmt, Setting};
 
     #[test]
@@ -794,7 +795,7 @@ mod tests {
             ),
             // A new line goes last.
             (
-                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(30))),
+                |body| push_stmt(&mut body.items, BgpStmt::Setting(Setting::HoldTime(HoldTime::new(30).unwrap()))),
                 "service bgp {\n  # our AS\n  asn 1 # public\n  router-id 1.1.1.1\n  hold-time 30\n}",
             ),
             // A new block goes last, after a blank line.

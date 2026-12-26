@@ -40,6 +40,7 @@ use ggrt::bgp::wire::msg_keepalive::KeepaliveMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
 use ggrt::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, Origin};
+use ggrt::conf::bgp::HoldTime;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -53,7 +54,7 @@ pub async fn bgp_handshake(
     local_asn: u16,
     local_router_id: Ipv4Addr,
     peer_asn: u16,
-    hold_time: u16,
+    hold_time: HoldTime,
 ) -> io::Result<()> {
     // Send OPEN with Four-Octet ASN capability (RFC 6793)
     let open = OpenMessage::with_four_octet_asn_capability(

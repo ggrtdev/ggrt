@@ -1062,7 +1062,7 @@ async fn test_get_config() {
     let reparsed = BgpConfig::from_conf_str(&text).unwrap();
     assert_eq!(reparsed.asn, 65042);
     assert_eq!(reparsed.router_id, Ipv4Addr::new(10, 0, 0, 1));
-    assert_eq!(reparsed.hold_time_secs, 90);
+    assert_eq!(reparsed.hold_time_secs.get(), 90);
     assert_eq!(reparsed.peers.len(), 1);
     let saved = reparsed.peers.first().unwrap();
     assert_eq!(saved.addr, Some(Ipv4Addr::new(10, 0, 0, 5).into()));

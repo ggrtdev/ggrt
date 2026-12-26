@@ -323,6 +323,7 @@ mod tests {
     use crate::bgp::wire::msg_notification::{
         CeaseSubcode, MessageHeaderError, OpenMessageError, UpdateMessageError,
     };
+    use crate::conf::bgp::HoldTime;
 
     #[tokio::test]
     async fn test_bgp_message_errors_in_connect_active() {
@@ -508,10 +509,10 @@ mod tests {
 
         peer.process_event(&FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
             peer_asn: 65001,
-            peer_hold_time: 180,
+            peer_hold_time: HoldTime::default(),
             peer_bgp_id: 0x02020202,
             local_asn: 65000,
-            local_hold_time: 180,
+            local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }))
         .await
@@ -589,10 +590,10 @@ mod tests {
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenReceived(BgpOpenParams {
                 peer_asn: 65001,
-                peer_hold_time: 180,
+                peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
                 local_asn: 65000,
-                local_hold_time: 180,
+                local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),
             FsmEvent::BgpUpdateMsgErr(NotificationMessage::new(

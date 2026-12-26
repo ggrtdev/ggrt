@@ -15,6 +15,7 @@
 pub use crate::conf::bgp_afi::*;
 pub use crate::conf::bgp_peer::*;
 pub use crate::conf::bgp_policy::*;
+pub use crate::conf::bgp_timer::*;
 
 use crate::conf::bgp_peer::{
     default_enhanced_rr_stale_ttl, default_selection_deferral_time, llgr_block, llgr_config,
@@ -204,8 +205,8 @@ pub struct BgpConfig {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
     pub router_id: Ipv4Addr,
-    #[serde(default = "default_hold_time")]
-    pub hold_time_secs: u16,
+    #[serde(default)]
+    pub hold_time_secs: HoldTime,
     #[serde(default = "default_connect_retry_time")]
     pub connect_retry_secs: u64,
     #[serde(default)]
@@ -260,13 +261,6 @@ fn default_listen_addr() -> String {
     "0.0.0.0:179".to_string()
 }
 
-/// RFC 4271 Section 4.2: Hold Time is 0 or at least 3 seconds.
-pub const MIN_HOLD_TIME_SECS: u16 = 3;
-
-fn default_hold_time() -> u16 {
-    180
-}
-
 fn default_connect_retry_time() -> u64 {
     30
 }
@@ -291,8 +285,8 @@ impl BgpConfig {
         self
     }
 
-    pub fn with_hold_time(mut self, secs: u16) -> Self {
-        self.hold_time_secs = secs;
+    pub fn with_hold_time(mut self, hold_time: HoldTime) -> Self {
+        self.hold_time_secs = hold_time;
         self
     }
 
@@ -499,12 +493,6 @@ impl BgpConfig {
         if !has_router_id {
             return Err("missing required field 'router-id'".to_string());
         }
-        if (1..MIN_HOLD_TIME_SECS).contains(&config.hold_time_secs) {
-            return Err(format!(
-                "hold-time must be 0 or at least {}, got {}",
-                MIN_HOLD_TIME_SECS, config.hold_time_secs
-            ));
-        }
         // RFC 6286 2.2: a zero BGP Identifier is rejected by every peer
         if config.router_id.is_unspecified() {
             return Err("router-id must not be 0.0.0.0".to_string());
@@ -581,7 +569,7 @@ impl Default for BgpConfig {
             asn: 65000,
             listen_addr: "0.0.0.0:179".to_string(),
             router_id: Ipv4Addr::new(1, 1, 1, 1),
-            hold_time_secs: default_hold_time(),
+            hold_time_secs: HoldTime::default(),
             connect_retry_secs: default_connect_retry_time(),
             peers: Vec::new(),
             bmp_servers: Vec::new(),
@@ -626,7 +614,7 @@ impl BgpConfig {
         if self.log_level != default_log_level() {
             settings.push(Setting::LogLevel(self.log_level.clone()));
         }
-        if self.hold_time_secs != default_hold_time() {
+        if self.hold_time_secs != HoldTime::default() {
             settings.push(Setting::HoldTime(self.hold_time_secs));
         }
         if self.connect_retry_secs != default_connect_retry_time() {
@@ -1046,7 +1034,7 @@ service bgp {
         // they survive to_conf_str -> from_conf_str unchanged.
         let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
-            .with_hold_time(90);
+            .with_hold_time(HoldTime::new(90).unwrap());
         config.sys_name = Some("test-router".to_string());
         config.sys_descr = Some("test-build".to_string());
         config.enhanced_rr_stale_ttl = Some(120);
@@ -1234,7 +1222,7 @@ service bgp {
         assert_eq!(config.asn, 65100);
         assert_eq!(config.listen_addr, "192.168.1.1:179");
         assert_eq!(config.router_id, Ipv4Addr::new(192, 168, 1, 1));
-        assert_eq!(config.hold_time_secs, 180);
+        assert_eq!(config.hold_time_secs.get(), 180);
     }
 
     #[test]
@@ -1379,7 +1367,7 @@ service bgp {
         assert_eq!(config.router_id, Ipv4Addr::new(1, 1, 1, 1));
         assert_eq!(config.listen_addr, "127.0.0.1:179");
         assert_eq!(config.log_level, "debug");
-        assert_eq!(config.hold_time_secs, 90);
+        assert_eq!(config.hold_time_secs.get(), 90);
         assert_eq!(config.connect_retry_secs, 10);
     }
 
@@ -1400,7 +1388,7 @@ service bgp {
             );
             let parsed = BgpConfig::from_conf_str(&input)
                 .ok()
-                .map(|config| config.hold_time_secs);
+                .map(|config| config.hold_time_secs.get());
             assert_eq!(parsed, expected, "hold-time {hold_time}");
         }
     }
@@ -1416,7 +1404,7 @@ service bgp {
         assert_eq!(config.asn, 65001);
         assert_eq!(config.router_id, Ipv4Addr::new(2, 2, 2, 2));
         assert_eq!(config.listen_addr, "0.0.0.0:179");
-        assert_eq!(config.hold_time_secs, 180);
+        assert_eq!(config.hold_time_secs.get(), 180);
     }
 
     #[test]

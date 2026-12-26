@@ -819,7 +819,7 @@ where
 mod tests {
     use super::*;
     use crate::cmd_configure::tests::setup_bgp;
-    use ggrt::conf::bgp::TransportType;
+    use ggrt::conf::bgp::{HoldTime, TransportType};
 
     #[test]
     fn test_apply_set_top() {
@@ -838,7 +838,7 @@ mod tests {
             .any(|setting| setting == &Setting::RouterId("1.2.3.4".parse().unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(120)));
+            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(120).unwrap())));
     }
 
     #[test]

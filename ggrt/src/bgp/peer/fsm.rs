@@ -14,6 +14,7 @@
 
 //! This module implements the BGP FSM.
 
+use crate::conf::bgp::HoldTime;
 use std::time::{Duration, Instant};
 
 use super::BgpOpenParams;
@@ -247,11 +248,11 @@ impl FsmTimers {
 
     /// Update negotiated hold time (from received OPEN message). Zero stops
     /// the Hold and Keepalive timers (RFC 4271 Section 4.2).
-    pub fn set_negotiated_hold_time(&mut self, hold_time: u16) {
-        self.hold_time = Duration::from_secs(hold_time as u64);
+    pub fn set_negotiated_hold_time(&mut self, hold_time: HoldTime) {
+        self.hold_time = Duration::from_secs(hold_time.get().into());
         // Keepalive timer should be at most 1/3 of hold time
-        self.keepalive_time = Duration::from_secs((hold_time as u64) / 3);
-        if hold_time == 0 {
+        self.keepalive_time = Duration::from_secs((hold_time.get() / 3).into());
+        if hold_time.is_zero() {
             self.stop_hold_timer();
             self.stop_keepalive_timer();
         }
@@ -576,10 +577,10 @@ mod tests {
         // OpenSent -> OpenConfirm
         fsm.handle_event(&FsmEvent::BgpOpenReceived(BgpOpenParams {
             peer_asn: 65001,
-            peer_hold_time: 180,
+            peer_hold_time: HoldTime::default(),
             peer_bgp_id: 0x02020202,
             local_asn: 65000,
-            local_hold_time: 180,
+            local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }));
         assert_eq!(fsm.state(), BgpState::OpenConfirm);
@@ -660,10 +661,10 @@ mod tests {
                 BgpState::Connect,
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
                     peer_asn: 65001,
-                    peer_hold_time: 180,
+                    peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
                     local_asn: 65000,
-                    local_hold_time: 180,
+                    local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
                 BgpState::OpenConfirm,
@@ -711,10 +712,10 @@ mod tests {
                 BgpState::OpenSent,
                 FsmEvent::BgpOpenReceived(BgpOpenParams {
                     peer_asn: 65001,
-                    peer_hold_time: 180,
+                    peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
                     local_asn: 65000,
-                    local_hold_time: 180,
+                    local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
                 BgpState::OpenConfirm,
@@ -859,10 +860,10 @@ mod tests {
                 BgpState::Established,
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
                     peer_asn: 65001,
-                    peer_hold_time: 180,
+                    peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
                     local_asn: 65000,
-                    local_hold_time: 180,
+                    local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
             ),
@@ -906,7 +907,7 @@ mod tests {
             let mut timers = FsmTimers::default();
             timers.start_hold_timer();
             timers.start_keepalive_timer();
-            timers.set_negotiated_hold_time(hold_time);
+            timers.set_negotiated_hold_time(HoldTime::new(hold_time).unwrap());
             timers.reset_hold_timer();
             timers.reset_keepalive_timer();
 
@@ -1000,10 +1001,10 @@ mod tests {
             (
                 FsmEvent::BgpOpenReceived(BgpOpenParams {
                     peer_asn: 65001,
-                    peer_hold_time: 180,
+                    peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
                     local_asn: 65000,
-                    local_hold_time: 180,
+                    local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
                 19,
@@ -1011,10 +1012,10 @@ mod tests {
             (
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
                     peer_asn: 65001,
-                    peer_hold_time: 180,
+                    peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
                     local_asn: 65000,
-                    local_hold_time: 180,
+                    local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
                 20,

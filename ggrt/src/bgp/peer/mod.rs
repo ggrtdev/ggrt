@@ -22,7 +22,7 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::utils::ParserError;
-use crate::conf::bgp::{LlgrConfig, PeerConfig};
+use crate::conf::bgp::{HoldTime, LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
 use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::HashSet;
@@ -65,10 +65,10 @@ pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgpOpenParams {
     pub peer_asn: u32,
-    pub peer_hold_time: u16,
+    pub peer_hold_time: HoldTime,
     pub peer_bgp_id: u32,
     pub local_asn: u32,
-    pub local_hold_time: u16,
+    pub local_hold_time: HoldTime,
     pub peer_capabilities: PeerCapabilities,
 }
 
@@ -77,7 +77,7 @@ pub struct BgpOpenParams {
 pub struct LocalConfig {
     pub asn: u32,
     pub bgp_id: std::net::Ipv4Addr,
-    pub hold_time: u16,
+    pub hold_time: HoldTime,
     pub cluster_id: std::net::Ipv4Addr,
     /// Resolved LLGR config (server + peer merged). None = disabled.
     pub llgr: Option<LlgrConfig>,
@@ -740,7 +740,7 @@ pub mod test_helpers {
         let local_config = LocalConfig {
             asn: 65000,
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
-            hold_time: 180,
+            hold_time: HoldTime::default(),
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             llgr: None,
             connect_retry_secs: 120,

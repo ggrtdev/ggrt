@@ -15,6 +15,7 @@
 use super::msg::{Message, MessageType};
 use super::msg_notification::{BgpError, OpenMessageError};
 use super::utils::ParserError;
+use crate::conf::bgp::HoldTime;
 
 // Re-export public types
 pub use super::msg_open_types::OptionalParam;
@@ -117,15 +118,12 @@ fn validate_version(version: u8) -> Result<(), ParserError> {
 
 /// Validate Hold Time (RFC 4271 Section 6.2)
 /// MUST reject Hold Time values of one or two seconds
-fn validate_hold_time(hold_time: u16) -> Result<(), ParserError> {
-    if hold_time == 1 || hold_time == 2 {
-        // RFC 4271: No specific data field requirement for UnacceptableHoldTime
-        return Err(ParserError::BgpError {
-            error: BgpError::OpenMessageError(OpenMessageError::UnacceptedHoldTime),
-            data: Vec::new(),
-        });
-    }
-    Ok(())
+fn validate_hold_time(secs: u16) -> Result<HoldTime, ParserError> {
+    // RFC 4271: No specific data field requirement for UnacceptableHoldTime
+    HoldTime::new(secs).ok_or(ParserError::BgpError {
+        error: BgpError::OpenMessageError(OpenMessageError::UnacceptedHoldTime),
+        data: Vec::new(),
+    })
 }
 
 /// Validate BGP Identifier (RFC 6286 Section 2.1)
@@ -143,7 +141,7 @@ fn validate_bgp_identifier(bgp_identifier: u32) -> Result<(), ParserError> {
 pub struct OpenMessage {
     pub version: u8,
     pub asn: u32,
-    pub hold_time: u16,
+    pub hold_time: HoldTime,
     pub bgp_identifier: u32,
     pub optional_params_len: u8,
     pub optional_params: Vec<OptionalParam>,
@@ -159,7 +157,7 @@ impl OpenMessage {
     ///
     /// # Returns
     /// A new OpenMessage with version 4 and no optional parameters
-    pub fn new(asn: u32, hold_time: u16, bgp_identifier: u32) -> Self {
+    pub fn new(asn: u32, hold_time: HoldTime, bgp_identifier: u32) -> Self {
         OpenMessage {
             version: BGP_VERSION,
             asn,
@@ -179,7 +177,11 @@ impl OpenMessage {
     ///
     /// # Returns
     /// A new OpenMessage with version 4 and Four-Octet ASN capability
-    pub fn with_four_octet_asn_capability(asn: u32, hold_time: u16, bgp_identifier: u32) -> Self {
+    pub fn with_four_octet_asn_capability(
+        asn: u32,
+        hold_time: HoldTime,
+        bgp_identifier: u32,
+    ) -> Self {
         let optional_params = vec![OptionalParam::from_capabilities(vec![
             Capability::new_four_octet_asn(asn),
         ])];
@@ -209,7 +211,7 @@ impl OpenMessage {
 
         let version = bytes[0];
         let asn_2byte = u16::from_be_bytes([bytes[1], bytes[2]]);
-        let hold_time = u16::from_be_bytes([bytes[3], bytes[4]]);
+        let hold_time_secs = u16::from_be_bytes([bytes[3], bytes[4]]);
         let bgp_identifier = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
 
         let optional_params_len = bytes[9];
@@ -224,7 +226,7 @@ impl OpenMessage {
 
         // RFC 4271 Section 6.2: Validate OPEN message fields
         validate_version(version)?;
-        validate_hold_time(hold_time)?;
+        let hold_time = validate_hold_time(hold_time_secs)?;
         validate_bgp_identifier(bgp_identifier)?;
 
         let optional_params = match optional_params_len {
@@ -281,7 +283,7 @@ impl Message for OpenMessage {
         bytes.extend_from_slice(&asn_2byte);
 
         // Hold time
-        bytes.extend_from_slice(&self.hold_time.to_be_bytes());
+        bytes.extend_from_slice(&self.hold_time.get().to_be_bytes());
 
         // BGP identifier
         bytes.extend_from_slice(&self.bgp_identifier.to_be_bytes());
@@ -342,7 +344,7 @@ mod tests {
         let open_message = OpenMessage::from_bytes(message.to_vec()).unwrap();
         assert_eq!(open_message.version, BGP_VERSION);
         assert_eq!(open_message.asn, 1234);
-        assert_eq!(open_message.hold_time, 10);
+        assert_eq!(open_message.hold_time.get(), 10);
         assert_eq!(open_message.bgp_identifier, 168430090);
         assert_eq!(open_message.optional_params_len, 0);
     }
@@ -364,7 +366,7 @@ mod tests {
         let open_message = OpenMessage::from_bytes(message.to_vec()).unwrap();
         assert_eq!(open_message.version, BGP_VERSION);
         assert_eq!(open_message.asn, 1234);
-        assert_eq!(open_message.hold_time, 10);
+        assert_eq!(open_message.hold_time.get(), 10);
         assert_eq!(open_message.bgp_identifier, 168430090);
         assert_eq!(open_message.optional_params_len, 8);
         assert_eq!(
@@ -422,7 +424,7 @@ mod tests {
         let open_message = OpenMessage::from_bytes(message.to_vec()).unwrap();
         assert_eq!(open_message.version, BGP_VERSION);
         assert_eq!(open_message.asn, 9999);
-        assert_eq!(open_message.hold_time, 16);
+        assert_eq!(open_message.hold_time.get(), 16);
         assert_eq!(open_message.bgp_identifier, 168430090);
         assert_eq!(open_message.optional_params_len, 17);
         assert_eq!(
@@ -608,7 +610,7 @@ mod tests {
     #[test]
     fn test_open_message_encode_decode() {
         // Create an OpenMessage using new()
-        let open_msg = OpenMessage::new(65001, 180, 0x01010101);
+        let open_msg = OpenMessage::new(65001, HoldTime::default(), 0x01010101);
 
         // Encode to bytes
         let bytes = open_msg.to_bytes();
@@ -619,7 +621,7 @@ mod tests {
         let parsed = OpenMessage::from_bytes(bytes).unwrap();
         assert_eq!(parsed.version, BGP_VERSION);
         assert_eq!(parsed.asn, 65001);
-        assert_eq!(parsed.hold_time, 180);
+        assert_eq!(parsed.hold_time, open_msg.hold_time);
         assert_eq!(parsed.bgp_identifier, 0x01010101);
         assert_eq!(parsed.optional_params_len, 0);
     }
@@ -627,7 +629,7 @@ mod tests {
     #[test]
     fn test_open_message_serialize() {
         // Create an OpenMessage using new()
-        let open_msg = OpenMessage::new(65001, 180, 0x01010101);
+        let open_msg = OpenMessage::new(65001, HoldTime::default(), 0x01010101);
 
         // Serialize to complete BGP message with header
         let message = open_msg.serialize();

@@ -14,6 +14,7 @@
 
 use crate::bgp_handshake;
 use ggrt::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat};
+use ggrt::conf::bgp::HoldTime;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -42,7 +43,14 @@ pub async fn run_receiver(
     let (mut stream, _peer_addr) = listener.accept().await?;
 
     // Perform BGP handshake
-    bgp_handshake(&mut stream, local_asn, local_router_id, peer_asn, 180).await?;
+    bgp_handshake(
+        &mut stream,
+        local_asn,
+        local_router_id,
+        peer_asn,
+        HoldTime::new(180).unwrap(),
+    )
+    .await?;
 
     // Read incoming BGP messages and count routes
     let mut stats = ReceiverStats {

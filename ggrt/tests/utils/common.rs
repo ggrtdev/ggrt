@@ -29,7 +29,7 @@ use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_comm, u64_to_proto_ext
 use ggrt::bgp::grpc::{BgpClient, BgpGrpcService};
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::Server;
-use ggrt::conf::bgp::BgpConfig;
+use ggrt::conf::bgp::{BgpConfig, HoldTime};
 use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};
 use ggrt::conf::testutil::TempDir;
 use ggrt::krib::{self, MemoryKernel, RouteInstall};
@@ -64,7 +64,7 @@ pub fn bgp_config(
 ) -> BgpConfig {
     BgpConfig::new(asn, router_id)
         .with_listen_addr(listen_addr.parse().unwrap())
-        .with_hold_time(hold_time_secs)
+        .with_hold_time(HoldTime::new(hold_time_secs).unwrap())
 }
 
 /// Extract the IP prefix string from a Route's key. Panics if not an IP route.

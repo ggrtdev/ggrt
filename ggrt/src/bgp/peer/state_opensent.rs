@@ -145,6 +145,7 @@ mod tests {
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::{BgpOpenParams, PeerCapabilities};
     use crate::bgp::wire::msg_notification::{MessageHeaderError, OpenMessageError};
+    use crate::conf::bgp::HoldTime;
 
     #[tokio::test]
     async fn test_opensent_tcp_connection_fails() {
@@ -180,10 +181,10 @@ mod tests {
 
             peer.process_event(&FsmEvent::BgpOpenReceived(BgpOpenParams {
                 peer_asn: 65001,
-                peer_hold_time: peer_hold,
+                peer_hold_time: HoldTime::new(peer_hold).unwrap(),
                 peer_bgp_id: 0x02020202,
                 local_asn: 65000,
-                local_hold_time: local_hold,
+                local_hold_time: HoldTime::new(local_hold).unwrap(),
                 peer_capabilities: PeerCapabilities::default(),
             }))
             .await
