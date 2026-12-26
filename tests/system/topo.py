@@ -8,7 +8,8 @@ import signal
 import socket
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
 from typing import IO, Any
@@ -93,16 +94,41 @@ def peer_conf(
     )
 
 
+@dataclass
+class LinkEnd:
+    """A router's end of a link. The addresses are link-local on a link that
+    has no others."""
+
+    iface: str
+    addr: str
+    addr_v6: str
+
+
 class Router:
     """A daemon and its ggsh, in network namespace `netns` if it has one."""
 
     def __init__(self, name: str, tmp_path: Path, netns: str | None = None) -> None:
         self.name = name
         self.netns = netns
+        self.links: list[LinkEnd] = []
         self.conf_path = tmp_path / f"{name}.conf"
         self.sock_path = tmp_path / f"{name}.sock"
         self.log_path = tmp_path / f"{name}.log"
         self.proc: subprocess.Popen[str] | None = None
+
+    # Its end of the first link.
+
+    @property
+    def iface(self) -> str:
+        return self.links[0].iface
+
+    @property
+    def addr(self) -> str:
+        return self.links[0].addr
+
+    @property
+    def addr_v6(self) -> str:
+        return self.links[0].addr_v6
 
     def _args(self, args: Iterable[str | Path]) -> list[str]:
         prefix = ["ip", "netns", "exec", self.netns] if self.netns else []
@@ -202,14 +228,6 @@ class Router:
         objects: list[dict[str, Any]] = json.loads(self.ip(f"-j {cmd}") or "[]")
         return objects
 
-    def link_local(self, iface: str) -> str | None:
-        """The usable link-local address of `iface`, if it has one."""
-        for link in self.ip_json(f"-6 addr show dev {iface} scope link"):
-            for addr in link.get("addr_info", []):
-                if not addr.get("tentative"):
-                    return str(addr["local"])
-        return None
-
     def our_routes(self, family: int = 4) -> list[dict[str, Any]]:
         return self.ip_json(f"-{family} route show proto {OUR_PROTO}")
 
@@ -250,7 +268,7 @@ class Topo:
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
         self.routers: list[Router] = []
-        self.ifindexes = count(100)
+        self.link_nums = count()
 
     def router(self, name: str) -> Router:
         netns = netns_name(name)
@@ -260,36 +278,32 @@ class Topo:
         router.ip("link set lo up")
         return router
 
-    def link(
-        self,
-        left: Router,
-        right: Router,
-        left_addrs: Sequence[str] = (),
-        right_addrs: Sequence[str] = (),
-    ) -> None:
-        """Link two routers. Each one's interface is `to-<other>`. An
-        interface with a link-local address in its list gets no other one."""
-        ends = [
-            (left, f"to-{right.name}", left_addrs),
-            (right, f"to-{left.name}", right_addrs),
-        ]
+    def add_link(self, left: Router, right: Router, link_local_only: bool = False) -> None:
+        """Link two routers, and add each one's end to its `links`. The first
+        link is 10.200.0.0/24 and 2001:db8:200::/64, the second 10.200.1.0/24
+        and 2001:db8:201::/64. With `link_local_only` it is just fe80::/64.
+        `left` is .1 and ::1, `right` is .2 and ::2."""
+        num = next(self.link_nums)
+        left_iface, right_iface = f"to-{right.name}", f"to-{left.name}"
         # If both ends have the same index, the kernel reports link up as much as
         # a second late.
-        ifindex = str(next(self.ifindexes))
         subprocess.run(
-            ["ip", "link", "add", ends[0][1], "index", ifindex,
+            ["ip", "link", "add", left_iface, "index", str(100 + num),
              "netns", netns_name(left.name), "type", "veth",
-             "peer", "name", ends[1][1], "netns", netns_name(right.name)],
+             "peer", "name", right_iface, "netns", netns_name(right.name)],
             check=True,
         )
-        for router, iface, addrs in ends:
-            if any(addr.startswith("fe80:") for addr in addrs):
+        for host, router, iface in [(1, left, left_iface), (2, right, right_iface)]:
+            if link_local_only:
+                addr = addr_v6 = f"fe80::{host}"
                 router.ip(f"link set {iface} addrgenmode none")
-            for addr in addrs:
-                nodad = "nodad" if ":" in addr else ""
-                router.ip(f"addr add {addr} dev {iface} {nodad}")
-        for router, iface, _ in ends:
-            router.ip(f"link set {iface} up")
+            else:
+                addr, addr_v6 = f"10.200.{num}.{host}", f"2001:db8:{200 + num}::{host}"
+                router.ip(f"addr add {addr}/24 dev {iface}")
+            router.ip(f"addr add {addr_v6}/64 dev {iface} nodad")
+            router.links.append(LinkEnd(iface, addr, addr_v6))
+        left.ip(f"link set {left_iface} up")
+        right.ip(f"link set {right_iface} up")
 
     def close(self) -> None:
         close_routers(self.routers)
