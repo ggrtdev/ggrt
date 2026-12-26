@@ -851,14 +851,14 @@ pub fn afi_safi_entry_mut(
     afi: Afi,
     safi: Safi,
 ) -> &mut AfiSafiConfig {
-    if let Some(idx) = afi_safis
+    let found = afi_safis
         .iter()
-        .position(|c| c.afi == afi && c.safi == safi)
-    {
-        return &mut afi_safis[idx];
-    }
-    afi_safis.push(AfiSafiConfig::new(afi, safi));
-    afi_safis.last_mut().unwrap()
+        .position(|c| c.afi == afi && c.safi == safi);
+    let idx = found.unwrap_or_else(|| {
+        afi_safis.push(AfiSafiConfig::new(afi, safi));
+        afi_safis.len() - 1
+    });
+    &mut afi_safis[idx]
 }
 
 fn max_prefix_to_lang(setting: &MaxPrefixSetting) -> (u32, MaxPrefixActionKind) {

@@ -134,7 +134,10 @@ impl Peer {
     /// Monitors both ConnectRetryTimer and DelayOpenTimer.
     /// Returns true if shutdown requested.
     async fn handle_connect_delay_open_wait(&mut self) -> bool {
-        let conn = self.conn.as_mut().expect("connection should exist");
+        let Some(conn) = self.conn.as_mut() else {
+            self.try_process_event(&FsmEvent::TcpConnectionFails).await;
+            return false;
+        };
         let pending_rx = self.conn_pending.as_mut().map(|p| &mut p.conn_mut().msg_rx);
         let mut timer_interval = tokio::time::interval(Duration::from_millis(100));
 
