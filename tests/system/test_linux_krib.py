@@ -259,6 +259,57 @@ def test_recursive_next_hop(topo: Topo) -> None:
     poll_installed("198.51.100.1", onlink=True)
 
 
+def test_dead_ecmp_gateway(topo: Topo) -> None:
+    """r2 reaches the next hop of r1's iBGP routes, 10.255.0.1, by an ECMP route:
+
+    gateway           r2's address
+    10.200.0.1, r1    10.200.0.2
+    10.200.1.1, r3    10.200.1.2
+
+    When r2 loses 10.200.1.2, its link to r3 stays up, but the kernel marks
+    the gateway 10.200.1.1 dead and refuses routes through it. r2 must move its
+    route to r1 alone, and install a new route the same way. Once 10.200.1.2 is
+    back, r2 must use both gateways again.
+    """
+    r1, r2 = linked_pair(topo)
+    r3 = topo.router("r3")
+    topo.add_link(r3, r2)
+    to_r3 = r2.links[1]
+    r2.ip(
+        f"route add 10.255.0.1/32 nexthop via {r1.addr} dev {r2.iface}"
+        f" nexthop via {r3.addr} dev {to_r3.iface}"
+    )
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop 10.255.0.1",
+        peer_conf("r2", r2.addr),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr),
+    ))
+
+    def installed(prefix: str, via_r3: bool) -> bool:
+        """Whether r2 has the route via r1, and via r3 only if `via_r3`."""
+        return (
+            r2.has_our_route(prefix, r1.addr, r2.iface)
+            and r2.has_our_route(prefix, r3.addr, to_r3.iface) == via_r3
+        )
+
+    poll_until(lambda: installed(PREFIX, via_r3=True), "route not installed via both gateways")
+    r2.ip(f"addr del {to_r3.addr}/24 dev {to_r3.iface}")
+    poll_until(lambda: installed(PREFIX, via_r3=False), "route not moved off the dead gateway")
+    r1.configure("bgp", "originate 10.98.0.0/24 nexthop 10.255.0.1")
+    poll_until(
+        lambda: installed("10.98.0.0/24", via_r3=False),
+        "new route not installed via the live gateway",
+    )
+    r2.ip(f"addr add {to_r3.addr}/24 dev {to_r3.iface}")
+    for prefix in [PREFIX, "10.98.0.0/24"]:
+        poll_until(
+            lambda: installed(prefix, via_r3=True), f"{prefix} not back on both gateways"
+        )
+
+
 def test_remove_one_of_two_addresses(topo: Topo) -> None:
     """r2 must keep its routes via r1 when it loses one of its two addresses:
 
