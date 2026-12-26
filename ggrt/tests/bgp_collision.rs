@@ -491,7 +491,7 @@ async fn test_active_active_stable_after_convergence() {
             start_test_server(config1).await,
             start_test_server(config2).await,
         ],
-        common::PeerConfig::default(),
+        PeerConfig::default(),
     )
     .await;
 
