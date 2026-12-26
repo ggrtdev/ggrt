@@ -26,7 +26,9 @@ How to write tests for ggrt. For the commands that run them, see
 
 ## BGP integration tests
 
-Helpers are in `ggrt/tests/utils/common.rs`. Each test file starts with
+Helpers are in `ggrt/tests/utils`: `common.rs` (servers, routes and polling),
+`topo.rs` (groups of peered servers), `fake_peer.rs` (`FakePeer`) and
+`raw_msg.rs` (raw message builders). Each test file starts with
 `mod utils; pub use utils::*;`.
 
 ### Server setup

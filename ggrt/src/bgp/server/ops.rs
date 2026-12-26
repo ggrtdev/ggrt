@@ -15,8 +15,9 @@
 use super::metrics::MetricsSnapshot;
 use super::{AdminState, BgpServer, BmpPeerStats, ConnectionInfo};
 use crate::bgp::log::info;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, PendingRoute};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp};
 use crate::bgp::rpki::vrp::Vrp;
+use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::telemetry::MetricRecord;
 use std::net::IpAddr;

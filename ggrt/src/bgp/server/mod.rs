@@ -544,8 +544,8 @@ impl Drop for ServerThread {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
-    use crate::bgp::peer::{PeerCapabilities, PendingRoute};
-    use crate::bgp::table::RoutePath;
+    use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::table::{PendingRoute, RoutePath};
     use crate::bgp::test_helpers::create_test_path;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
     use crate::conf::testutil::TempDir;

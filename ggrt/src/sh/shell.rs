@@ -25,6 +25,7 @@ use tonic::transport::Channel;
 
 use crate::cmd_bgp;
 use crate::cmd_configure;
+use crate::cmd_configure_edit;
 use crate::cmd_krib;
 use crate::cmd_rpki;
 use crate::cmd_show;
@@ -218,7 +219,7 @@ impl Shell {
             Command::ShowCandidate => cmd_configure::show_candidate(self)?,
 
             edit => {
-                cmd_configure::apply_edit(self, edit, args)?;
+                cmd_configure_edit::apply_edit(self, edit, args)?;
                 if let Some(candidate) = self.candidate.as_mut() {
                     candidate.edits.push((edit, args.to_vec()));
                 }
