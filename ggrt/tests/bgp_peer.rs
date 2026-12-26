@@ -2445,7 +2445,7 @@ async fn test_graceful_session_shutdown_receiver() {
     // Send a route WITH GRACEFUL_SHUTDOWN community
     let nlri_with_gshut = &[24u8, 10, 1, 0]; // 10.1.0.0/24
     let update_gshut =
-        build_ebgp_update_with_comms(65002, nh, &[comm::GRACEFUL_SHUTDOWN], nlri_with_gshut);
+        build_ebgp_update_with_comms(65002, nh, &[comm::GRACEFUL_SHUTDOWN.0], nlri_with_gshut);
     peer.send_raw(&update_gshut).await;
 
     // Send a route WITHOUT GRACEFUL_SHUTDOWN community
@@ -2465,7 +2465,7 @@ async fn test_graceful_session_shutdown_receiver() {
                     peer_addr: peer.addr.clone(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(0),
-                    communities: vec![comm::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN.0],
                     ..Default::default()
                 },
             ),
@@ -2524,7 +2524,7 @@ async fn test_graceful_session_shutdown_initiator() {
                 "10.0.0.0/24",
                 PathParams {
                     local_pref: Some(0),
-                    communities: vec![comm::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN.0],
                     ..PathParams::from_peer(&server1)
                 },
             )],
@@ -2587,7 +2587,7 @@ async fn test_dynamic_graceful_shutdown_toggle() {
         .set_peer_graceful_shutdown(server2.addr.to_string(), true)
         .await
         .unwrap();
-    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN], 0)])]).await;
+    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN.0], 0)])]).await;
 
     server1
         .client

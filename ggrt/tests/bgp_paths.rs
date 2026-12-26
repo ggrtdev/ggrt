@@ -36,12 +36,12 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     self, add_route_request,
-    extended_community::{Community, TwoOctetAsSpecific},
+    extended_community::{Community as ProtoExtCommunity, TwoOctetAsSpecific},
     tunnel_encap_sub_tlv::SubTlv,
     AddIpRouteRequest, AddRouteRequest, AsPathSegment, BgpState, ExtendedCommunity,
     ListRoutesRequest, Origin, SessionConfig, UnknownAttribute,
 };
-use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::comm::{self, Community};
 use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
@@ -1258,9 +1258,9 @@ async fn test_normal_comm_propagation() {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
     let comms = vec![
-        comm::from_asn_value(65001, 100),
-        comm::from_asn_value(65001, 200),
-        comm::from_asn_value(65001, 300),
+        Community::new(65001, 100).0,
+        Community::new(65001, 200).0,
+        Community::new(65001, 300).0,
     ];
 
     announce_route(
@@ -1297,7 +1297,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.1.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_ADVERTISE],
+            communities: vec![comm::NO_ADVERTISE.0],
             ..Default::default()
         })),
     )
@@ -1308,7 +1308,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.2.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_EXPORT],
+            communities: vec![comm::NO_EXPORT.0],
             ..Default::default()
         })),
     )
@@ -1319,7 +1319,7 @@ async fn test_well_known_comms() {
         RouteParams::Ip(Box::new(IpRouteParams {
             prefix: "10.3.0.0/24".to_string(),
             next_hop: "192.168.1.1".to_string(),
-            communities: vec![comm::NO_EXPORT_SUBCONFED],
+            communities: vec![comm::NO_EXPORT_SUBCONFED.0],
             ..Default::default()
         })),
     )
@@ -1385,7 +1385,7 @@ async fn test_ext_comms_filtering() {
             65002,
             vec![as_sequence(vec![65001])],
             vec![ExtendedCommunity {
-                community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                     is_transitive: true,
                     sub_type: SUBTYPE_ROUTE_TARGET as u32,
                     asn: 65001,
@@ -1400,7 +1400,7 @@ async fn test_ext_comms_filtering() {
             vec![],
             vec![
                 ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: true,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -1408,7 +1408,7 @@ async fn test_ext_comms_filtering() {
                     })),
                 },
                 ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: false,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -2373,7 +2373,7 @@ async fn test_best_path_selection() {
             s1_as_path: vec![],
             s1_local_pref: Some(200),
             s1_med: None,
-            s1_communities: vec![comm::LLGR_STALE],
+            s1_communities: vec![comm::LLGR_STALE.0],
             s1_originator_id: None,
             s1_cluster_list: vec![],
             s2_next_hop: "192.168.2.9",

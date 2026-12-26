@@ -798,7 +798,7 @@ mod tests {
     use super::*;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::comm;
+    use crate::bgp::wire::comm::{self, Community};
     use crate::bgp::wire::mp::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -826,7 +826,11 @@ mod tests {
         announce_with(octet, remote_path_id, vec![])
     }
 
-    fn announce_with(octet: u8, remote_path_id: Option<PathId>, comms: Vec<u32>) -> PendingRoute {
+    fn announce_with(
+        octet: u8,
+        remote_path_id: Option<PathId>,
+        comms: Vec<Community>,
+    ) -> PendingRoute {
         PendingRoute::Announce(RoutePath {
             key: key(octet),
             path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {

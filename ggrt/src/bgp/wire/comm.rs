@@ -12,110 +12,102 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Helper functions for BGP community values.
-/// RFC 1997: community = (ASN << 16) | value
-/// Create a community value from ASN and local value (ASN:value format).
-pub const fn from_asn_value(asn: u16, value: u16) -> u32 {
-    ((asn as u32) << 16) | (value as u32)
-}
+use std::fmt;
+use std::str::FromStr;
 
-/// Extract ASN from a community value (high 16 bits).
-pub const fn asn(comm: u32) -> u16 {
-    (comm >> 16) as u16
-}
+/// A community (RFC 1997): the ASN in the high 16 bits, a local value in the
+/// low 16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Community(pub u32);
 
-/// Extract local value from a community value (low 16 bits).
-pub const fn value(comm: u32) -> u16 {
-    comm as u16
-}
-
-/// Parse an `AA:NN` or decimal community.
-pub fn parse_comm(value: &str) -> Result<u32, String> {
-    if let Ok(number) = value.parse::<u32>() {
-        return Ok(number);
+impl Community {
+    pub const fn new(asn: u16, value: u16) -> Self {
+        Community((asn as u32) << 16 | value as u32)
     }
-    let Some((high, low)) = value.split_once(':') else {
-        return Err(format!(
-            "invalid community format '{}' (expected '65000:100' or decimal)",
-            value
-        ));
-    };
-    let high: u16 = high
-        .parse()
-        .map_err(|_| format!("invalid high part '{}' in community", high))?;
-    let low: u16 = low
-        .parse()
-        .map_err(|_| format!("invalid low part '{}' in community", low))?;
-    Ok(u32::from(high) << 16 | u32::from(low))
+
+    pub const fn asn(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    pub const fn value(self) -> u16 {
+        self.0 as u16
+    }
 }
 
-/// The `AA:NN` form of a community.
-pub fn format_comm(comm: u32) -> String {
-    format!("{}:{}", asn(comm), value(comm))
+/// Writes `AA:NN`.
+impl fmt::Display for Community {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.asn(), self.value())
+    }
 }
 
-pub const NO_EXPORT: u32 = 0xFFFFFF01;
-pub const NO_ADVERTISE: u32 = 0xFFFFFF02;
-pub const NO_EXPORT_SUBCONFED: u32 = 0xFFFFFF03;
+/// Parses `AA:NN` or a decimal number.
+impl FromStr for Community {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if let Ok(number) = text.parse::<u32>() {
+            return Ok(Community(number));
+        }
+        let Some((high, low)) = text.split_once(':') else {
+            return Err(format!(
+                "invalid community format '{}' (expected '65000:100' or decimal)",
+                text
+            ));
+        };
+        let high: u16 = high
+            .parse()
+            .map_err(|_| format!("invalid high part '{}' in community", high))?;
+        let low: u16 = low
+            .parse()
+            .map_err(|_| format!("invalid low part '{}' in community", low))?;
+        Ok(Community::new(high, low))
+    }
+}
+
+pub const NO_EXPORT: Community = Community(0xFFFFFF01);
+pub const NO_ADVERTISE: Community = Community(0xFFFFFF02);
+pub const NO_EXPORT_SUBCONFED: Community = Community(0xFFFFFF03);
 /// RFC 8326: well-known community for graceful BGP session shutdown
-pub const GRACEFUL_SHUTDOWN: u32 = 0xFFFF0000;
+pub const GRACEFUL_SHUTDOWN: Community = Community(0xFFFF0000);
 /// RFC 9494: route was retained during Long-Lived Graceful Restart
-pub const LLGR_STALE: u32 = 0xFFFF0006;
+pub const LLGR_STALE: Community = Community(0xFFFF0006);
 /// RFC 9494: do not retain this route during Long-Lived Graceful Restart
-pub const NO_LLGR: u32 = 0xFFFF0007;
+pub const NO_LLGR: Community = Community(0xFFFF0007);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_comm_from_asn_value() {
-        assert_eq!(from_asn_value(1, 100), 0x00010064);
-        assert_eq!(from_asn_value(65001, 200), 0xFDE900C8);
-        assert_eq!(from_asn_value(0, 1), 0x00000001);
-        assert_eq!(from_asn_value(65535, 65535), 0xFFFFFFFF);
-    }
-
-    #[test]
-    fn test_comm_asn() {
-        assert_eq!(asn(0x00010064), 1);
-        assert_eq!(asn(0xFDE900C8), 65001);
-        assert_eq!(asn(NO_EXPORT), 0xFFFF);
-        assert_eq!(asn(NO_ADVERTISE), 0xFFFF);
-    }
-
-    #[test]
-    fn test_comm_value() {
-        assert_eq!(value(0x00010064), 100);
-        assert_eq!(value(0xFDE900C8), 200);
-        assert_eq!(value(NO_EXPORT), 0xFF01);
-        assert_eq!(value(NO_ADVERTISE), 0xFF02);
-    }
-
-    #[test]
-    fn test_comm_roundtrip() {
-        let test_cases = [(1, 100), (65001, 200), (0, 1), (65535, 65535)];
-        for (test_asn, test_value) in test_cases {
-            let comm = from_asn_value(test_asn, test_value);
-            assert_eq!(asn(comm), test_asn);
-            assert_eq!(value(comm), test_value);
+    fn test_comm_parts() {
+        // (community, number, ASN, value)
+        let cases = [
+            (Community::new(1, 100), 0x00010064, 1, 100),
+            (Community::new(65001, 200), 0xFDE900C8, 65001, 200),
+            (Community::new(0, 1), 0x00000001, 0, 1),
+            (Community::new(65535, 65535), 0xFFFFFFFF, 65535, 65535),
+            (NO_EXPORT, 0xFFFFFF01, 0xFFFF, 0xFF01),
+        ];
+        for (comm, number, asn, value) in cases {
+            assert_eq!((comm.0, comm.asn(), comm.value()), (number, asn, value));
         }
     }
 
     #[test]
     fn test_parse_comm() {
         let cases = [
-            ("65536", Some(65536)),
-            ("65000:100", Some((65000 << 16) | 100)),
+            ("65536", Some(Community(65536))),
+            ("65000:100", Some(Community::new(65000, 100))),
             ("invalid", None),
             ("65000:", None),
             (":100", None),
             ("65536:1", None),
             ("1:2:3", None),
         ];
-        for (text, expected) in cases {
-            assert_eq!(parse_comm(text).ok(), expected, "{}", text);
+        for (text, want) in cases {
+            assert_eq!(text.parse().ok(), want, "{text}");
         }
-        assert_eq!(format_comm((65000 << 16) | 100), "65000:100");
+        assert_eq!(Community::new(65000, 100).to_string(), "65000:100");
     }
 }

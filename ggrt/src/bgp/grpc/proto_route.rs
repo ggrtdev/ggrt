@@ -24,6 +24,7 @@ use super::proto_tunnel::tunnel_to_proto;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::server::parse_prefix_and_nexthop;
 use crate::bgp::table::{PathAttrs, Route, RouteKey, RouteSource};
+use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
@@ -108,7 +109,7 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
                     }
                 })
                 .collect(),
-            communities: path.comms().to_vec(),
+            communities: path.comms().iter().map(|comm| comm.0).collect(),
             extended_communities: path
                 .ext_comms()
                 .iter()
@@ -223,7 +224,7 @@ pub(super) fn ip_route_from_proto(
         med: ip.med,
         atomic_aggregate: ip.atomic_aggregate,
         aggregator: None,
-        communities: ip.communities.into(),
+        communities: ip.communities.into_iter().map(Community).collect(),
         extended_communities: ext_comms.into(),
         large_communities: large_comms,
         unknown_attrs: ThinVec::new(),

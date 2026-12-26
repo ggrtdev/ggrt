@@ -15,7 +15,7 @@
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
-use crate::bgp::wire::comm::LLGR_STALE;
+use crate::bgp::wire::comm::{Community, LLGR_STALE};
 use crate::bgp::wire::ls_attr::LsAttr;
 use crate::bgp::wire::merge_as_paths;
 use crate::bgp::wire::mp::AfiSafi;
@@ -48,7 +48,7 @@ pub struct PathAttrs {
     pub med: Option<u32>,
     pub atomic_aggregate: bool,
     pub aggregator: Option<Aggregator>,
-    pub communities: ThinVec<u32>,
+    pub communities: ThinVec<Community>,
     pub extended_communities: ThinVec<u64>,
     pub large_communities: ThinVec<LargeCommunity>,
     pub unknown_attrs: ThinVec<PathAttribute>,
@@ -190,7 +190,7 @@ impl Path {
         self.attrs.aggregator.clone()
     }
 
-    pub fn comms(&self) -> &[u32] {
+    pub fn comms(&self) -> &[Community] {
         &self.attrs.communities
     }
 

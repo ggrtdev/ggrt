@@ -23,7 +23,7 @@ use crate::bgp::table::{
     split_withdrawals, AdjRibOut, Interned, Path, PathAttrs, RouteDelta, RouteKey, RoutePath,
     Withdrawal,
 };
-use crate::bgp::wire::comm;
+use crate::bgp::wire::comm::{self, Community};
 use crate::bgp::wire::ls_nlri::LsNlri;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
@@ -185,7 +185,7 @@ fn should_export_to_peer(path: &Path, ctx: &PeerExportContext) -> bool {
 
 /// Check if a route should be filtered based on well-known communities
 /// RFC 1997 Section 3: Well-known communities
-fn should_filter_by_comm(comms: &[u32], local_asn: u32, peer_asn: u32) -> bool {
+fn should_filter_by_comm(comms: &[Community], local_asn: u32, peer_asn: u32) -> bool {
     if comms.contains(&NO_ADVERTISE) {
         return true;
     }
@@ -829,18 +829,14 @@ pub(crate) mod tests {
 
     #[test]
     fn test_should_filter_by_comm_no_advertise() {
-        use crate::bgp::wire::msg_update_types::NO_ADVERTISE;
-
-        let comms = vec![NO_ADVERTISE, 65001];
+        let comms = vec![NO_ADVERTISE, Community(65001)];
         assert!(should_filter_by_comm(&comms, 65000, 65001));
         assert!(should_filter_by_comm(&comms, 65000, 65000));
     }
 
     #[test]
     fn test_should_filter_by_comm_no_export_ebgp() {
-        use crate::bgp::wire::msg_update_types::NO_EXPORT;
-
-        let comms = vec![NO_EXPORT, 65001];
+        let comms = vec![NO_EXPORT, Community(65001)];
         assert!(
             should_filter_by_comm(&comms, 65000, 65001),
             "NO_EXPORT should filter for eBGP"
@@ -853,8 +849,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_should_filter_by_comm_no_export_subconfed_ebgp() {
-        use crate::bgp::wire::msg_update_types::NO_EXPORT_SUBCONFED;
-
         let comms = vec![NO_EXPORT_SUBCONFED];
         assert!(
             should_filter_by_comm(&comms, 65000, 65001),
@@ -868,7 +862,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_should_filter_by_comm_regular() {
-        let comms = vec![65001, 65002];
+        let comms = vec![Community(65001), Community(65002)];
         assert!(
             !should_filter_by_comm(&comms, 65000, 65001),
             "Regular communities should not filter"

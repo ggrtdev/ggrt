@@ -25,7 +25,7 @@ use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
-use crate::bgp::wire::comm::{format_comm, parse_comm};
+use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::{format_ext_comm, parse_ext_comm};
 use crate::bgp::wire::comm_large::parse_large_comm;
 use crate::bgp::wire::ls::{LsAttrTlvType, LsTlv};
@@ -532,7 +532,7 @@ impl OriginateRoute {
             .parse()
             .map_err(|_| format!("invalid nexthop '{}'", self.nexthop))?;
         let nh = nh_addr(addr, self.link_local)?;
-        let comms = parse_all("community", &self.communities, parse_comm)?;
+        let comms = parse_all("community", &self.communities, Community::from_str)?;
         let ext_comms = parse_all("ext-community", &self.ext_communities, parse_ext_comm)?;
         let large_comms = parse_all("large-community", &self.large_communities, parse_large_comm)?;
         let mut attrs = PathAttrs {
@@ -619,7 +619,7 @@ impl OriginateRoute {
             local_pref: attrs.local_pref,
             atomic_aggregate: attrs.atomic_aggregate,
             aggregator: attrs.aggregator.as_ref().map(|agg| (agg.asn, agg.ip_addr)),
-            communities: attrs.communities.iter().copied().map(format_comm).collect(),
+            communities: attrs.communities.iter().map(Community::to_string).collect(),
             ext_communities: attrs
                 .extended_communities
                 .iter()
@@ -982,6 +982,7 @@ fn round_trip_ext_comm(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::wire::comm::NO_EXPORT;
     use crate::bgp::wire::comm_ext::from_encapsulation;
     use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::rd::RouteDistinguisher;
@@ -1138,7 +1139,7 @@ mod tests {
                 asn: 65001,
                 ip_addr: Ipv4Addr::new(1, 1, 1, 1),
             }),
-            communities: thin_vec![65000 << 16 | 100, 0xFFFFFF01],
+            communities: thin_vec![Community::new(65000, 100), NO_EXPORT],
             extended_communities: thin_vec![
                 parse_ext_comm("rt:65000:1").unwrap(),
                 0x4304_0000_0000_0001,

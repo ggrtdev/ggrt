@@ -236,7 +236,11 @@ fuzz_target!(|data: &[u8]| {
     }
     differ(
         "communities",
-        ggrt.comms().unwrap_or_default(),
+        ggrt.comms()
+            .unwrap_or_default()
+            .iter()
+            .map(|comm| comm.0)
+            .collect::<Vec<_>>(),
         kit_communities,
         body,
     );

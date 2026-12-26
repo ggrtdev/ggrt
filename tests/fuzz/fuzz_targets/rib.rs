@@ -28,6 +28,7 @@ use ggrt::bgp::table::{
     ImportDecision, Path, PathAttrs, PendingRoute, Rib, RouteKey, RoutePath, RouteSource,
     DEFAULT_LOCAL_PREF,
 };
+use ggrt::bgp::wire::comm::{Community, LLGR_STALE};
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
 };
@@ -41,8 +42,7 @@ use std::sync::Arc;
 use thin_vec::ThinVec;
 
 const PEERS: u8 = 6;
-const LLGR_STALE: u32 = 0xffff_0006;
-const REJECT: u32 = 0xfffe_0001;
+const REJECT: Community = Community(0xfffe_0001);
 
 #[derive(Arbitrary, Debug)]
 enum Op {

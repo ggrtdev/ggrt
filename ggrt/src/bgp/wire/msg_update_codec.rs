@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::comm::Community;
 use super::ls_attr::parse_ls_attr;
 use super::mp::{Afi, AfiSafi, Safi};
 use super::msg::MessageFormat;
@@ -223,7 +224,7 @@ pub(super) fn read_attr_nh(bytes: &[u8]) -> Result<Ipv4Addr, WrongLength> {
     exact::<4>(bytes).map(Ipv4Addr::from)
 }
 
-pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<u32>, ParserError> {
+pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<Community>, ParserError> {
     // Length must be multiple of 4 (each community is 4 octets)
     if !bytes.len().is_multiple_of(4) {
         return Err(ParserError::BgpError {
@@ -236,7 +237,7 @@ pub(super) fn read_attr_comms(bytes: &[u8]) -> Result<Vec<u32>, ParserError> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|chunk| u32::from_be_bytes(*chunk))
+        .map(|chunk| Community(u32::from_be_bytes(*chunk)))
         .collect();
 
     Ok(comms)
@@ -820,7 +821,7 @@ pub(super) fn write_path_attribute(attr: &PathAttribute, use_4byte_asn: bool) ->
         PathAttrValue::Communities(comms) => {
             let mut comm_bytes = Vec::new();
             for &comm in comms {
-                comm_bytes.extend_from_slice(&comm.to_be_bytes());
+                comm_bytes.extend_from_slice(&comm.0.to_be_bytes());
             }
             comm_bytes
         }
@@ -941,6 +942,7 @@ pub(super) fn write_path_attributes(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::bgp::wire::comm::{NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
     use crate::bgp::wire::ls::LsTlv;
     use crate::bgp::wire::ls_attr::{build_ls_attr, LinkAttrTlv, LsAttr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::msg_update_types::{
@@ -992,7 +994,7 @@ pub(crate) mod tests {
             attr,
             PathAttribute {
                 flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Communities(vec![0x00010064, 0xFFFFFF01]),
+                value: PathAttrValue::Communities(vec![Community(0x00010064), NO_EXPORT]),
             }
         );
         assert_eq!(offset, 11);
@@ -1002,7 +1004,7 @@ pub(crate) mod tests {
     fn test_write_path_attribute_comms() {
         let attr = PathAttribute {
             flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-            value: PathAttrValue::Communities(vec![0x00010064, 0xFFFFFF01]),
+            value: PathAttrValue::Communities(vec![Community(0x00010064), NO_EXPORT]),
         };
 
         let bytes = write_path_attribute(&attr, false);
@@ -1011,7 +1013,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_comms_roundtrip() {
-        let original_comms = vec![0x00010064, 0xFFFFFF01, 0xFFFFFF02];
+        let original_comms = vec![Community(0x00010064), NO_EXPORT, NO_ADVERTISE];
         let attr = PathAttribute {
             flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
             value: PathAttrValue::Communities(original_comms.clone()),
@@ -1072,9 +1074,9 @@ pub(crate) mod tests {
 
         if let PathAttrValue::Communities(comms) = attr.value {
             assert_eq!(comms.len(), 3);
-            assert_eq!(comms[0], 0xFFFFFF01); // NO_EXPORT
-            assert_eq!(comms[1], 0xFFFFFF02); // NO_ADVERTISE
-            assert_eq!(comms[2], 0xFFFFFF03); // NO_EXPORT_SUBCONFED
+            assert_eq!(comms[0], NO_EXPORT);
+            assert_eq!(comms[1], NO_ADVERTISE);
+            assert_eq!(comms[2], NO_EXPORT_SUBCONFED);
         } else {
             panic!("Expected Communities attribute");
         }

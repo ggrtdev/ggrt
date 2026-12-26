@@ -446,6 +446,7 @@ impl UpdateMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::wire::comm::Community;
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
@@ -606,7 +607,7 @@ mod tests {
                     asn_list: vec![65001, 65002, 65003],
                 }]
             });
-            path.update_attrs(|attrs| attrs.communities = (0..20).collect());
+            path.update_attrs(|attrs| attrs.communities = (0..20).map(Community).collect());
             let prefixes: Vec<IpNetwork> = (0..v4_count)
                 .map(ipv4)
                 .chain((0..v6_count).map(ipv6))

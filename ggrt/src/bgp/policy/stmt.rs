@@ -21,7 +21,7 @@ use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
-use crate::bgp::wire::comm::{format_comm, parse_comm};
+use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::is_encapsulation;
 use crate::bgp::wire::comm_large::parse_large_comm;
 use crate::bgp::wire::ls_nlri::LsProtocolId;
@@ -54,9 +54,9 @@ pub enum RouteType {
 /// Community modification operation
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommunityOp {
-    Add(Vec<u32>),
-    Remove(Vec<u32>),
-    Replace(Vec<u32>),
+    Add(Vec<Community>),
+    Remove(Vec<Community>),
+    Replace(Vec<Community>),
 }
 
 /// Extended Community modification operation
@@ -202,7 +202,7 @@ impl Statement {
                     });
                 }
                 Condition::Community(comm) => {
-                    conditions.community = Some(format_comm(*comm));
+                    conditions.community = Some(comm.to_string());
                 }
                 Condition::RouteType(rt) => {
                     conditions.route_type = Some(match rt {
@@ -291,19 +291,19 @@ impl Statement {
                     CommunityOp::Add(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "add".to_string(),
-                            communities: comms.iter().map(|comm| format_comm(*comm)).collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                     CommunityOp::Remove(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "remove".to_string(),
-                            communities: comms.iter().map(|comm| format_comm(*comm)).collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                     CommunityOp::Replace(comms) => {
                         actions.community.push(CommunityActionConfig {
                             operation: "replace".to_string(),
-                            communities: comms.iter().map(|comm| format_comm(*comm)).collect(),
+                            communities: comms.iter().map(|comm| comm.to_string()).collect(),
                         });
                     }
                 },
@@ -571,7 +571,7 @@ pub enum Condition {
     NeighborSet(Arc<NeighborSet>, MatchOptionConfig),
     AsPath(u32),
     AsPathSet(Arc<AsPathSet>, MatchOptionConfig),
-    Community(u32),
+    Community(Community),
     CommunitySet(Arc<CommunitySet>, MatchOptionConfig),
     ExtCommunitySet(Arc<ExtCommunitySet>, MatchOptionConfig),
     LargeCommunitySet(Arc<LargeCommunitySet>, MatchOptionConfig),
@@ -898,7 +898,7 @@ fn add_conditions(
     }
 
     if let Some(ref comm_str) = cond.community {
-        let comm = parse_comm(comm_str)?;
+        let comm = comm_str.parse()?;
         stmt = stmt.when(Condition::Community(comm));
     }
 
@@ -1012,7 +1012,7 @@ fn add_actions(
         let comms = comm_action
             .communities
             .iter()
-            .map(|s| parse_comm(s))
+            .map(|text| text.parse())
             .collect::<Result<Vec<_>, _>>()?;
 
         let action = match comm_action.operation.as_str() {

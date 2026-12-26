@@ -21,7 +21,7 @@ use std::net::Ipv4Addr;
 
 use ggrt::bgp::grpc::proto::{
     add_route_request, defined_set_config,
-    extended_community::{Community, Opaque},
+    extended_community::{Community as ProtoExtCommunity, Opaque},
     ActionsConfig, AddLsRouteRequest, AddRouteRequest, ConditionsConfig, DefinedSetConfig,
     ExtendedCommunity, ExtendedCommunitySetData, ListRoutesRequest, LsAttribute, LsNlri,
     LsNlriType, LsNodeAttribute, LsNodeDescriptor, LsProtocolId, MatchSetRef, ResetType, RibType,
@@ -29,7 +29,7 @@ use ggrt::bgp::grpc::proto::{
 };
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::server::BgpServer;
-use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::comm_ext::{
     from_encapsulation, from_rpki_state_comm, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
 };
@@ -593,8 +593,8 @@ async fn test_import_policy_rpki_validation() {
     // - 10.0.0.0/24: Valid -> accepted with community 65001:1, local-pref 200
     // - 172.16.0.0/24: Invalid -> rejected (absent)
     // - 192.168.1.0/24: NotFound -> accepted with community 65001:2, default local-pref 100
-    let comm_valid = comm::from_asn_value(65001, 1);
-    let comm_not_found = comm::from_asn_value(65001, 2);
+    let comm_valid = Community::new(65001, 1).0;
+    let comm_not_found = Community::new(65001, 2).0;
     let valid_route = expected_route(
         "10.0.0.0/24",
         PathParams {
@@ -639,7 +639,7 @@ fn rpki_state_ext_comm(state: RpkiState) -> ExtendedCommunity {
     let ec = from_rpki_state_comm(state.to_u8());
     let bytes = ec.to_be_bytes();
     ExtendedCommunity {
-        community: Some(Community::Opaque(Opaque {
+        community: Some(ProtoExtCommunity::Opaque(Opaque {
             is_transitive: false,
             value: bytes[2..].to_vec(),
         })),
@@ -1459,6 +1459,7 @@ async fn test_policy_tunnel_encap() {
             (!want_ext.is_empty()).then_some(want_ext),
             "{name}"
         );
+        let want_comms = want_comms.map(|comms| comms.into_iter().map(Community).collect());
         assert_eq!(update.comms(), want_comms, "{name}");
     }
 }

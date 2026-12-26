@@ -87,8 +87,7 @@ pub fn malformed_attr_action(attr_type_code: u8, is_ebgp: bool) -> PathAttrError
 }
 
 // Re-export community functions and constants
-pub use super::comm::{asn, from_asn_value, value};
-pub use super::comm::{NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
+pub use super::comm::{Community, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
 
 // Re-export extended community functions and constants
 pub use super::comm_ext::{
@@ -234,7 +233,7 @@ pub enum PathAttrValue {
     LocalPref(u32),
     AtomicAggregate,
     Aggregator(Aggregator),
-    Communities(Vec<u32>),
+    Communities(Vec<Community>),
     OriginatorId(Ipv4Addr),
     ClusterList(Vec<Ipv4Addr>),
     MpReachNlri(MpReachNlri),

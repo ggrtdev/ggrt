@@ -35,6 +35,7 @@ mod utils;
 pub use route_generator::calculate_expected_best_paths;
 
 use ggrt::bgp::table::{Path, PathAttrs, RouteSource};
+use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat};
 use ggrt::bgp::wire::msg_keepalive::KeepaliveMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
@@ -182,7 +183,7 @@ pub fn create_update_message(
         med,
         atomic_aggregate: false,
         aggregator: None,
-        communities: comms.into(),
+        communities: comms.into_iter().map(Community).collect(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),
@@ -309,7 +310,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
     };
 
     // Convert communities
-    let comms: Vec<u32> = proto_path.communities.clone();
+    let comms = proto_path.communities.clone();
 
     Ok(Path::new(PathAttrs {
         origin,
@@ -320,7 +321,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         med: proto_path.med,
         atomic_aggregate: proto_path.atomic_aggregate,
         aggregator: None,
-        communities: comms.into(),
+        communities: comms.into_iter().map(Community).collect(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),

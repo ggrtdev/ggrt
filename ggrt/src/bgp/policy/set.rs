@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::policy::set_tunnel::TunnelSet;
-use crate::bgp::wire::comm::parse_comm;
+use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_large::{parse_large_comm, LargeCommunity};
 use crate::conf::bgp::{DefinedSetsConfig, PrefixMatchConfig};
 use crate::net::IpNetwork;
@@ -162,7 +162,7 @@ impl PartialEq for AsPathSet {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommunitySet {
     pub name: String,
-    pub communities: Vec<u32>,
+    pub communities: Vec<Community>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,7 +243,7 @@ impl DefinedSets {
         for community_set in &config.community_sets {
             let mut comms = Vec::new();
             for comm_str in &community_set.communities {
-                let value = parse_comm(comm_str).map_err(|e| {
+                let value = comm_str.parse::<Community>().map_err(|e| {
                     format!(
                         "community-set '{}': invalid community '{}': {}",
                         community_set.name, comm_str, e

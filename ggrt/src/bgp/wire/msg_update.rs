@@ -18,6 +18,7 @@ pub use super::msg_update_types::{
     LargeCommunity, NextHopAddr, Origin, PathAttrFlag, PathAttrValue, PathAttribute,
 };
 
+use super::comm::Community;
 use super::comm_ext::is_encapsulation;
 use super::ls_attr::LsAttr;
 use super::ls_nlri::LsNlri;
@@ -406,7 +407,7 @@ impl UpdateMessage {
             .collect()
     }
 
-    pub fn comms(&self) -> Option<Vec<u32>> {
+    pub fn comms(&self) -> Option<Vec<Community>> {
         self.path_attributes.iter().find_map(|attr| {
             if let PathAttrValue::Communities(ref comms) = attr.value {
                 Some(comms.clone())
@@ -776,6 +777,7 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
 pub(crate) mod tests {
     use super::*;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
+    use crate::bgp::wire::comm::NO_EXPORT;
     use crate::bgp::wire::ls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
@@ -1635,7 +1637,7 @@ pub(crate) mod tests {
         let msg = UpdateMessage::from_bytes(body, DEFAULT_FORMAT, &[]).unwrap();
 
         assert_eq!(msg.origin(), Some(Origin::IGP));
-        assert_eq!(msg.comms(), Some(vec![0x00010064, 0xFFFFFF01]));
+        assert_eq!(msg.comms(), Some(vec![Community::new(1, 100), NO_EXPORT]));
 
         // Verify Communities attribute has OPTIONAL | TRANSITIVE flags
         let comm_attr = msg
@@ -1831,7 +1833,7 @@ pub(crate) mod tests {
             attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
             attrs.local_pref = Some(100);
             attrs.med = Some(50);
-            attrs.communities = thin_vec![65001u32];
+            attrs.communities = thin_vec![Community(65001)];
         });
         let mut msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
 
@@ -1845,7 +1847,7 @@ pub(crate) mod tests {
         assert_eq!(msg.origin(), Some(Origin::IGP));
         assert_eq!(msg.local_pref(), Some(100));
         assert_eq!(msg.med(), Some(50));
-        assert_eq!(msg.comms(), Some(vec![65001]));
+        assert_eq!(msg.comms(), Some(vec![Community(65001)]));
     }
 
     #[test]

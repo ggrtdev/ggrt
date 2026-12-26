@@ -17,7 +17,7 @@
 use super::outgoing::PeerExportContext;
 use crate::bgp::log::warn;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
-use crate::bgp::wire::comm;
+use crate::bgp::wire::comm::{self, Community};
 use crate::bgp::wire::comm_ext::{
     from_rpki_state_comm, is_encapsulation, is_rpki_state_comm, is_transitive,
 };
@@ -168,7 +168,7 @@ pub fn build_export_ext_comms(path: &Path, ctx: &PeerExportContext) -> ThinVec<u
 
 /// Build communities for export to peer.
 /// RFC 8326: inject GRACEFUL_SHUTDOWN community when the flag is set on this peer session.
-pub fn build_export_comms(path: &Path, ctx: &PeerExportContext) -> ThinVec<u32> {
+pub fn build_export_comms(path: &Path, ctx: &PeerExportContext) -> ThinVec<Community> {
     let mut comms = path.attrs.communities.clone();
     if ctx.graceful_shutdown && !comms.contains(&comm::GRACEFUL_SHUTDOWN) {
         comms.push(comm::GRACEFUL_SHUTDOWN);
@@ -1798,7 +1798,7 @@ mod tests {
 
     #[test]
     fn test_build_export_comms() {
-        let make_path = |comms: Vec<u32>| {
+        let make_path = |comms: Vec<Community>| {
             Path::new(PathAttrs {
                 origin: Origin::IGP,
                 as_path: ThinVec::new(),
@@ -1823,11 +1823,11 @@ mod tests {
         struct TestCase {
             name: &'static str,
             graceful_shutdown: bool,
-            input_communities: Vec<u32>,
-            expected: Vec<u32>,
+            input_communities: Vec<Community>,
+            expected: Vec<Community>,
         }
 
-        let other_comm = 0x00010064u32; // 1:100
+        let other_comm = Community::new(1, 100);
         let gshut = comm::GRACEFUL_SHUTDOWN;
 
         let test_cases = vec![

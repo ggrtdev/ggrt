@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use ggrt::bgp::table::{rank_paths, AcceptedPath, Path, PathAttrs, RouteSource};
+use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
 use ggrt::net::{IpNetwork, Ipv4Net};
 use rand::rngs::StdRng;
@@ -151,7 +152,7 @@ impl PeerRoute {
             med: self.med,
             atomic_aggregate: false,
             aggregator: None,
-            communities: self.communities.clone().into(),
+            communities: self.communities.iter().copied().map(Community).collect(),
             extended_communities: ThinVec::new(),
             large_communities: ThinVec::new(),
             unknown_attrs: ThinVec::new(),

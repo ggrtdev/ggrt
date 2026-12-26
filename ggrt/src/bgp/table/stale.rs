@@ -40,10 +40,11 @@ pub(crate) fn filter_and_mark_llgr_stale(path: &mut Path) -> bool {
 mod tests {
     use super::*;
     use crate::bgp::test_helpers::*;
+    use crate::bgp::wire::comm::Community;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    fn path_with(comms: Vec<u32>) -> Arc<Path> {
+    fn path_with(comms: Vec<Community>) -> Arc<Path> {
         create_test_path_with(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             Ipv4Addr::new(192, 0, 2, 1),

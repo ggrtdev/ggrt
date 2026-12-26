@@ -18,11 +18,11 @@ pub use utils::*;
 
 use ggrt::bgp::grpc::proto::{
     self as proto,
-    extended_community::{Community, TwoOctetAsSpecific},
+    extended_community::{Community as ProtoExtCommunity, TwoOctetAsSpecific},
     route, AddPathSendMode, BgpState, ExtendedCommunity, ListRoutesRequest, Origin, Route,
     SessionConfig, UnknownAttribute,
 };
-use ggrt::bgp::wire::comm::{self, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
+use ggrt::bgp::wire::comm::{Community, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED};
 use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity as BgpLargeCommunity;
@@ -316,12 +316,12 @@ async fn test_rs_attribute_transparency() {
         // 2.2.4: Standard communities (RFC 1997) preserved
         Case {
             route: IpRouteParams {
-                communities: vec![comm::from_asn_value(65001, 100)],
+                communities: vec![Community::new(65001, 100).0],
                 ..Default::default()
             },
             expected: PathParams {
                 as_path: client1_as_path.clone(),
-                communities: vec![comm::from_asn_value(65001, 100)],
+                communities: vec![Community::new(65001, 100).0],
                 ..Default::default()
             },
         },
@@ -336,7 +336,7 @@ async fn test_rs_attribute_transparency() {
             expected: PathParams {
                 as_path: client1_as_path.clone(),
                 extended_communities: vec![ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: true,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -365,22 +365,16 @@ async fn test_rs_attribute_transparency() {
         // 2.2.4: All community types preserved simultaneously
         Case {
             route: IpRouteParams {
-                communities: vec![
-                    comm::from_asn_value(65001, 100),
-                    comm::from_asn_value(65001, 200),
-                ],
+                communities: vec![Community::new(65001, 100).0, Community::new(65001, 200).0],
                 extended_communities: vec![from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100)],
                 large_communities: vec![BgpLargeCommunity::new(65001, 1, 100)],
                 ..Default::default()
             },
             expected: PathParams {
                 as_path: client1_as_path.clone(),
-                communities: vec![
-                    comm::from_asn_value(65001, 100),
-                    comm::from_asn_value(65001, 200),
-                ],
+                communities: vec![Community::new(65001, 100).0, Community::new(65001, 200).0],
                 extended_communities: vec![ExtendedCommunity {
-                    community: Some(Community::TwoOctetAs(TwoOctetAsSpecific {
+                    community: Some(ProtoExtCommunity::TwoOctetAs(TwoOctetAsSpecific {
                         is_transitive: true,
                         sub_type: SUBTYPE_ROUTE_TARGET as u32,
                         asn: 65001,
@@ -544,15 +538,15 @@ async fn test_rs_well_known_comms_block_propagation() {
     let cases = vec![
         Case {
             name: "NO_EXPORT",
-            community: NO_EXPORT,
+            community: NO_EXPORT.0,
         },
         Case {
             name: "NO_ADVERTISE",
-            community: NO_ADVERTISE,
+            community: NO_ADVERTISE.0,
         },
         Case {
             name: "NO_EXPORT_SUBCONFED",
-            community: NO_EXPORT_SUBCONFED,
+            community: NO_EXPORT_SUBCONFED.0,
         },
     ];
 
