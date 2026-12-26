@@ -19,6 +19,7 @@ use super::ops_mgmt::PolicyInfoResponse;
 use super::Error;
 use super::{BgpServer, PolicyDirection};
 use crate::bgp::policy::{DefinedSetType, Policy};
+use crate::bgp::wire::comm::format_comm;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{
     policy_definition_to_block, AsPathSetConfig, CommunitySetConfig, DefinedSetConfig,
@@ -186,11 +187,7 @@ impl BgpServer {
                 let comms = community_set
                     .communities
                     .iter()
-                    .map(|c| {
-                        let high = (*c >> 16) as u16;
-                        let low = (*c & 0xFFFF) as u16;
-                        format!("{}:{}", high, low)
-                    })
+                    .map(|comm| format_comm(*comm))
                     .collect();
 
                 results.push(DefinedSetConfig::CommunitySet(CommunitySetConfig {

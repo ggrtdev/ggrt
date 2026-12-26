@@ -29,6 +29,31 @@ pub const fn value(comm: u32) -> u16 {
     comm as u16
 }
 
+/// Parse an `AA:NN` or decimal community.
+pub fn parse_comm(value: &str) -> Result<u32, String> {
+    if let Ok(number) = value.parse::<u32>() {
+        return Ok(number);
+    }
+    let Some((high, low)) = value.split_once(':') else {
+        return Err(format!(
+            "invalid community format '{}' (expected '65000:100' or decimal)",
+            value
+        ));
+    };
+    let high: u16 = high
+        .parse()
+        .map_err(|_| format!("invalid high part '{}' in community", high))?;
+    let low: u16 = low
+        .parse()
+        .map_err(|_| format!("invalid low part '{}' in community", low))?;
+    Ok(u32::from(high) << 16 | u32::from(low))
+}
+
+/// The `AA:NN` form of a community.
+pub fn format_comm(comm: u32) -> String {
+    format!("{}:{}", asn(comm), value(comm))
+}
+
 pub const NO_EXPORT: u32 = 0xFFFFFF01;
 pub const NO_ADVERTISE: u32 = 0xFFFFFF02;
 pub const NO_EXPORT_SUBCONFED: u32 = 0xFFFFFF03;
@@ -75,5 +100,22 @@ mod tests {
             assert_eq!(asn(comm), test_asn);
             assert_eq!(value(comm), test_value);
         }
+    }
+
+    #[test]
+    fn test_parse_comm() {
+        let cases = [
+            ("65536", Some(65536)),
+            ("65000:100", Some((65000 << 16) | 100)),
+            ("invalid", None),
+            ("65000:", None),
+            (":100", None),
+            ("65536:1", None),
+            ("1:2:3", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse_comm(text).ok(), expected, "{}", text);
+        }
+        assert_eq!(format_comm((65000 << 16) | 100), "65000:100");
     }
 }

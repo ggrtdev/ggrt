@@ -25,8 +25,9 @@ use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
+use crate::bgp::wire::comm::{format_comm, parse_comm};
 use crate::bgp::wire::comm_ext::{format_ext_comm, parse_ext_comm};
-use crate::bgp::wire::comm_large::LargeCommunity;
+use crate::bgp::wire::comm_large::parse_large_comm;
 use crate::bgp::wire::ls::{LsAttrTlvType, LsTlv};
 use crate::bgp::wire::ls_attr::{
     build_ls_attr, parse_ls_attr, LinkAttrTlv, LsAttrTlv, NodeAttrTlv, PrefixAttrTlv,
@@ -49,6 +50,7 @@ use crate::conf::lang_bgp::{
 use crate::net::IpNetwork;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -505,6 +507,18 @@ fn split_nh(nh: NextHopAddr) -> (IpAddr, Option<Ipv6Addr>) {
     }
 }
 
+/// Parse every value of an `originate` attribute.
+fn parse_all<T, E: Display>(
+    key: &str,
+    values: &[String],
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<Vec<T>, String> {
+    values
+        .iter()
+        .map(|value| parse(value).map_err(|err| format!("invalid {} '{}': {}", key, value, err)))
+        .collect()
+}
+
 impl OriginateRoute {
     /// The prefix and path attributes of this entry.
     pub(crate) fn to_route(
@@ -518,14 +532,9 @@ impl OriginateRoute {
             .parse()
             .map_err(|_| format!("invalid nexthop '{}'", self.nexthop))?;
         let nh = nh_addr(addr, self.link_local)?;
-        let ext_comms = self
-            .ext_communities
-            .iter()
-            .map(|value| {
-                parse_ext_comm(value)
-                    .map_err(|err| format!("invalid ext-community '{}': {}", value, err))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let comms = parse_all("community", &self.communities, parse_comm)?;
+        let ext_comms = parse_all("ext-community", &self.ext_communities, parse_ext_comm)?;
+        let large_comms = parse_all("large-community", &self.large_communities, parse_large_comm)?;
         let mut attrs = PathAttrs {
             origin: match self.origin {
                 RouteOrigin::Igp => Origin::IGP,
@@ -551,13 +560,9 @@ impl OriginateRoute {
             aggregator: self
                 .aggregator
                 .map(|(asn, ip_addr)| Aggregator { asn, ip_addr }),
-            communities: self.communities.clone().into(),
+            communities: comms.into(),
             extended_communities: ext_comms.into(),
-            large_communities: self
-                .large_communities
-                .iter()
-                .map(|&(ga, ld1, ld2)| LargeCommunity::new(ga, ld1, ld2))
-                .collect(),
+            large_communities: large_comms.into(),
             originator_id: self.originator_id,
             cluster_list: self.cluster_list.clone().into(),
             ..PathAttrs::local(nh)
@@ -614,7 +619,7 @@ impl OriginateRoute {
             local_pref: attrs.local_pref,
             atomic_aggregate: attrs.atomic_aggregate,
             aggregator: attrs.aggregator.as_ref().map(|agg| (agg.asn, agg.ip_addr)),
-            communities: attrs.communities.to_vec(),
+            communities: attrs.communities.iter().copied().map(format_comm).collect(),
             ext_communities: attrs
                 .extended_communities
                 .iter()
@@ -623,7 +628,7 @@ impl OriginateRoute {
             large_communities: attrs
                 .large_communities
                 .iter()
-                .map(|lc| (lc.global_admin, lc.local_data_1, lc.local_data_2))
+                .map(ToString::to_string)
                 .collect(),
             originator_id: attrs.originator_id,
             cluster_list: attrs.cluster_list.to_vec(),
@@ -978,6 +983,7 @@ fn round_trip_ext_comm(value: u64) -> String {
 mod tests {
     use super::*;
     use crate::bgp::wire::comm_ext::from_encapsulation;
+    use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
@@ -1212,7 +1218,15 @@ mod tests {
                 ..base.clone()
             },
             OriginateRoute {
+                communities: vec!["1:2".to_string(), "65536:1".to_string()],
+                ..base.clone()
+            },
+            OriginateRoute {
                 ext_communities: vec!["xx:1:2".to_string()],
+                ..base.clone()
+            },
+            OriginateRoute {
+                large_communities: vec!["1:2".to_string()],
                 ..base.clone()
             },
             OriginateRoute {
