@@ -16,6 +16,7 @@ use super::fsm::FsmEvent;
 use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
+use crate::bgp::peer::SessionNum;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message};
@@ -243,7 +244,7 @@ fn create_open_message(
 impl Peer {
     /// Whether the peer had a session with us since we started.
     fn had_session(&self) -> bool {
-        self.session_num > 0
+        self.session_num != SessionNum::NONE
     }
 
     /// On the first session since we started, the peer may hold routes from

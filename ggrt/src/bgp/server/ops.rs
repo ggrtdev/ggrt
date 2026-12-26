@@ -15,7 +15,7 @@
 use super::metrics::MetricsSnapshot;
 use super::{AdminState, BgpServer, BmpPeerStats, ConnectionInfo};
 use crate::bgp::log::info;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::rpki::vrp::Vrp;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
@@ -30,7 +30,7 @@ pub enum ServerOp {
         peer_ip: IpAddr,
         state: BgpState,
         /// The peer task's session number.
-        session_num: u64,
+        session_num: SessionNum,
     },
     PeerHandshakeComplete {
         peer_ip: IpAddr,

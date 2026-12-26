@@ -16,7 +16,7 @@
 
 use super::outgoing_attrs::build_export_attrs;
 use crate::bgp::log::{error, info};
-use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionType};
+use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::{
@@ -81,7 +81,7 @@ pub struct PeerExportContext<'a> {
     pub peer_addr: IpAddr,
     pub peer_tx: &'a mpsc::UnboundedSender<PeerOp>,
     /// Peer session the UPDATEs are for.
-    pub session_num: u64,
+    pub session_num: SessionNum,
     pub local_asn: u32,
     pub peer_asn: u32,
     /// Our addresses for NEXT_HOP, one per family
@@ -636,7 +636,7 @@ pub(crate) mod tests {
         PeerExportContext {
             peer_addr: test_ip(1),
             peer_tx: tx_static,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             local_asn,
             peer_asn,
             local_ipv4: Some(Ipv4Addr::new(1, 1, 1, 1)),
@@ -759,7 +759,7 @@ pub(crate) mod tests {
         let ctx = PeerExportContext {
             peer_addr,
             peer_tx: &tx,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             local_asn: 65000,
             peer_asn: 65001,
             local_ipv4: Some(Ipv4Addr::new(1, 1, 1, 1)),

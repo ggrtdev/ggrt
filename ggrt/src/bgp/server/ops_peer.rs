@@ -19,7 +19,7 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp};
+use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, PeerConfig};
@@ -66,7 +66,7 @@ impl BgpServer {
         &mut self,
         peer_ip: IpAddr,
         state: BgpState,
-        session_num: u64,
+        session_num: SessionNum,
     ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
@@ -536,7 +536,7 @@ mod tests {
             .handle_server_op(ServerOp::PeerStateChanged {
                 peer_ip,
                 state: BgpState::Established,
-                session_num: 7,
+                session_num: SessionNum(7),
             })
             .await;
         add_local_route(&mut server, "10.2.0.0/24").await;
@@ -547,8 +547,10 @@ mod tests {
         let mut ops = Vec::new();
         while let Ok(op) = peer_rx.try_recv() {
             match op {
-                PeerOp::SendUpdate { session_num, .. } => ops.push(("update", session_num)),
-                PeerOp::LocalRibSent { session_num, .. } => ops.push(("loc-rib sent", session_num)),
+                PeerOp::SendUpdate { session_num, .. } => ops.push(("update", session_num.0)),
+                PeerOp::LocalRibSent { session_num, .. } => {
+                    ops.push(("loc-rib sent", session_num.0))
+                }
                 _ => {}
             }
         }

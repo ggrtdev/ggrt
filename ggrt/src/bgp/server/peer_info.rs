@@ -15,7 +15,7 @@
 //! What the server knows about a peer.
 
 use super::{BmpPeerIdentity, ServerOpTimers};
-use crate::bgp::peer::BgpState;
+use crate::bgp::peer::{BgpState, SessionNum};
 use crate::bgp::peer::{PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy};
 use crate::bgp::wire::mp::AfiSafi;
@@ -78,7 +78,7 @@ pub struct ConnectionState {
     /// Wall-clock time the session reached Established. None when it isn't.
     pub established_at: Option<SystemTime>,
     /// The peer task's session number.
-    pub session_num: u64,
+    pub session_num: SessionNum,
 }
 
 impl ConnectionState {

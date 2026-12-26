@@ -415,7 +415,7 @@ mod tests {
     use crate::bgp::peer::outgoing::tests::{
         make_path, make_peer_export_ctx, test_bgp_id, test_ip,
     };
-    use crate::bgp::peer::PeerCapabilities;
+    use crate::bgp::peer::{PeerCapabilities, SessionNum};
     use crate::bgp::policy::AfiSafiPolicies;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
@@ -1755,7 +1755,7 @@ mod tests {
         let ctx = PeerExportContext {
             peer_addr: test_ip(2),
             peer_tx: &tokio::sync::mpsc::unbounded_channel().0,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             local_asn: 65000,
             peer_asn: 65000,
             local_ipv4: Some(Ipv4Addr::new(1, 1, 1, 1)),

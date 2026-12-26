@@ -237,7 +237,7 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::peer::{BgpState, PeerCapabilities};
+    use crate::bgp::peer::{BgpState, PeerCapabilities, SessionNum};
     use crate::bgp::server::ops::ServerOp;
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
@@ -338,7 +338,7 @@ mod tests {
                 .handle_server_op(ServerOp::PeerStateChanged {
                     peer_ip,
                     state: BgpState::Established,
-                    session_num: 1,
+                    session_num: SessionNum(1),
                 })
                 .await;
             assert!(peer_rx.try_recv().is_err(), "{}: sent too early", name);

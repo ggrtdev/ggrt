@@ -197,11 +197,38 @@ impl From<PeerError> for Error {
 /// RFC 4271 8.1.1: Maximum IdleHoldTime for DampPeerOscillations backoff.
 const MAX_IDLE_HOLD_TIME: Duration = Duration::from_secs(120);
 
+/// Counts a peer's sessions since we started, to tell messages for an earlier
+/// session apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionNum(pub(crate) u64);
+
+impl SessionNum {
+    /// Before the first session.
+    pub const NONE: SessionNum = SessionNum(0);
+
+    /// The session after this one.
+    pub fn next(self) -> Self {
+        SessionNum(self.0.wrapping_add(1))
+    }
+}
+
+impl Default for SessionNum {
+    fn default() -> Self {
+        SessionNum::NONE
+    }
+}
+
+impl fmt::Display for SessionNum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Operations that can be sent to a peer task
 pub enum PeerOp {
     /// An UPDATE built for the given session.
     SendUpdate {
-        session_num: u64,
+        session_num: SessionNum,
         update: Vec<u8>,
     },
     SendRouteRefresh {
@@ -237,7 +264,7 @@ pub enum PeerOp {
     SetConfig(Box<PeerConfig>),
     /// Server notifies that loc-rib has been sent for an AFI/SAFI
     LocalRibSent {
-        session_num: u64,
+        session_num: SessionNum,
         afi_safi: crate::bgp::wire::mp::AfiSafi,
     },
 }
@@ -291,7 +318,7 @@ pub struct Peer {
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
-    session_num: u64,
+    session_num: SessionNum,
     /// RFC 4271 9.2.1.1: Last time we sent an UPDATE
     last_update_sent: Option<Instant>,
     /// UPDATEs and ROUTE-REFRESHes, sent in order by the MRAI timer so none
@@ -360,7 +387,7 @@ impl Peer {
             manually_stopped: config.admin_down,
             config,
             established_at: None,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             sent_open: None,
             received_open: None,
             capabilities: PeerCapabilities::default(),
@@ -739,7 +766,7 @@ pub mod test_helpers {
             capabilities_suppressed: false,
             manually_stopped: false,
             established_at: None,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             mrai_interval: Duration::from_secs(0),
             last_update_sent: None,
             send_queue: Vec::new(),

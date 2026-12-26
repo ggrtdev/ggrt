@@ -397,7 +397,7 @@ impl Peer {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::bgp::peer::BgpOpenParams;
+    use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::peer::{
         BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, SessionType,
         ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
@@ -466,7 +466,7 @@ pub(super) mod tests {
             capabilities_suppressed: false,
             manually_stopped: false,
             established_at: None,
-            session_num: 0,
+            session_num: SessionNum::NONE,
             mrai_interval: Duration::from_secs(0),
             last_update_sent: None,
             send_queue: Vec::new(),

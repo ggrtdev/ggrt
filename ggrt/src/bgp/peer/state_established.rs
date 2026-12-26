@@ -223,7 +223,7 @@ impl Peer {
                         PeerOp::SendUpdate { session_num, update } => {
                             // The server resends its routes for this session.
                             if session_num != self.session_num {
-                                debug!(peer_ip = %peer_ip, session_num, current = self.session_num,
+                                debug!(peer_ip = %peer_ip, %session_num, current = %self.session_num,
                                        "dropping UPDATE built for an earlier session");
                                 continue;
                             }
@@ -401,7 +401,7 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
-    use crate::bgp::peer::BgpOpenParams;
+    use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
     use crate::bgp::server::ops::ServerOp;
     use crate::bgp::wire::mp::{Afi, Safi};
@@ -984,7 +984,7 @@ mod tests {
 
         for (name, mrai_interval, last_update_sent, sessions, sent, queued) in tests {
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
-            peer.session_num = 2;
+            peer.session_num = SessionNum(2);
             peer.mrai_interval = mrai_interval;
             peer.last_update_sent = last_update_sent;
             let (peer_tx, peer_rx) = mpsc::unbounded_channel();
@@ -992,7 +992,7 @@ mod tests {
             for session_num in sessions {
                 peer_tx
                     .send(PeerOp::SendUpdate {
-                        session_num,
+                        session_num: SessionNum(session_num),
                         update: vec![0; 19],
                     })
                     .unwrap();
@@ -1191,12 +1191,12 @@ mod tests {
         // No End-of-RIB before the server resends its routes for this session.
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
-        peer.session_num = 2;
+        peer.session_num = SessionNum(2);
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         peer.peer_rx = peer_rx;
         peer_tx
             .send(PeerOp::LocalRibSent {
-                session_num: 1,
+                session_num: SessionNum(1),
                 afi_safi,
             })
             .unwrap();
