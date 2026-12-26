@@ -862,6 +862,7 @@ pub trait Kernel: Send + 'static {
 
 pub enum KernelEvent {
     InterfacesChanged,
+    InterfaceDeleted(InterfaceIndex), // its index may be another link's by now
     RouteAdded(FibRoute),   // by another process
     RouteReplaced(FibRoute), // took the place of one with its prefix and metric
     RouteDeleted(FibRoute),
@@ -939,16 +940,32 @@ to the peer uses. For example, with the routes `172.20.0.20 dev wg0` and
 The session to 172.20.0.30 is on wg1.
 
 If the main table has no route to the peer, we can't tell, and we don't guess. A
-session that is up keeps its interface. A new session has no address for us to
-send as next hop for the other family, and if the peer connected before, its
-link-local next hops stay on the last session's interface. On FreeBSD this is
-always so, since we [don't read its routes yet](future-work.md#freebsd-route-writes).
+session that is up keeps its interface while that exists. A new session has no
+address for us to send as next hop for the other family, and if the peer
+connected before, its link-local next hops stay on the last session's interface
+while that exists. On FreeBSD this is always so, since we
+[don't read its routes yet](future-work.md#freebsd-route-writes).
 
 The interface can change while the session stays up: someone moves our address
 from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
 index. When a link or address changes, krib sends BGP all interfaces. BGP finds
-the one of each session again, and moves the peer's link-local next hops to the new one. While
-no interface matches, BGP keeps the old one.
+the one of each session again, and moves the peer's link-local next hops to the
+new one.
+
+The index alone doesn't tell which link it is. Say eth0 has index 3 and leads to
+Alice at `fe80::2`. Someone moves eth0 to another network namespace, and then
+moves in eth9, which leads to Bob. eth9 can get index 3 too, and Bob can also
+have `fe80::2`. If we kept index 3 for Alice's session, Bob would get Alice's
+packets. So if no interface matches the session, or we can't tell which:
+
+| The old interface | The session's interface |
+|---|---|
+| still exists, for example with our address removed | the old one |
+| was deleted or moved to another network namespace | none, until one matches again |
+
+Without an interface, the peer's link-local next hops can't be used. While the
+peer is down, its stale routes stay on the old interface as long as that exists,
+and follow the same table once it's gone.
 
 ### Next hop tracking
 

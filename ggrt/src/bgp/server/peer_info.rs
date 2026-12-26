@@ -182,7 +182,7 @@ pub struct PeerInfo {
     /// left in adj-rib-in.
     pub last_session: Option<LastSession>,
     /// The interface of the last session. Kept when it drops, for its stale
-    /// routes.
+    /// routes. None once the interface is deleted.
     pub last_iface: Option<InterfaceIndex>,
 }
 
@@ -221,6 +221,14 @@ impl PeerInfo {
         self.conn
             .asn
             .or(self.last_session.map(|session| session.asn))
+    }
+
+    /// Our address on the live session, else on the last established one.
+    pub fn last_known_local_addr(&self) -> Option<IpAddr> {
+        match &self.conn.conn_info {
+            Some(conn_info) => Some(conn_info.local_addr),
+            None => self.last_session?.local_addr,
+        }
     }
 
     /// Get the connection state if the session is Established

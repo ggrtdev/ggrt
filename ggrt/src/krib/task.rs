@@ -277,6 +277,13 @@ impl<B: Kernel> KribTask<B> {
                 self.read_nh_groups().await;
                 true
             }
+            KernelEvent::InterfaceDeleted(index) => {
+                if self.drop_iface(index) {
+                    // As above: its routes are deleted without an event.
+                    self.read_routes().await;
+                }
+                true
+            }
             KernelEvent::RouteAdded(route) => self.rib.kernel_route_added(route),
             KernelEvent::RouteReplaced(route) => self.rib.kernel_route_replaced(route),
             KernelEvent::RouteDeleted(route) => self.rib.kernel_route_deleted(&route),
@@ -306,6 +313,20 @@ impl<B: Kernel> KribTask<B> {
         self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
         self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
         Ok(true)
+    }
+
+    /// Drops a deleted interface, so that clients see it go even if another
+    /// one has its index when we read them again. Returns false if we didn't
+    /// have it.
+    fn drop_iface(&mut self, index: InterfaceIndex) -> bool {
+        let before = self.ifaces.len();
+        self.ifaces.retain(|iface| iface.index != index);
+        if self.ifaces.len() == before {
+            return false;
+        }
+        self.rib.set_up_ifaces(up_ifaces(&self.ifaces));
+        self.send_event(KribEvent::InterfacesChanged(self.ifaces.clone()));
+        true
     }
 
     /// Reads all the kernel's routes.
@@ -902,17 +923,32 @@ mod tests {
         let eth0 = iface(2, "eth0", &["192.0.2.10"]);
         let eth1 = iface(3, "eth1", &["198.51.100.10"]);
         let subnet = connected_route("192.0.2.0/24", 2);
+        let eth0_down = InterfaceInfo {
+            up: false,
+            ..eth0.clone()
+        };
+        // (name, eth0 after the first change, events)
         let cases = [
             (
                 "link down and up",
-                InterfaceInfo {
-                    up: false,
-                    ..eth0.clone()
-                },
+                Some(eth0_down),
+                vec![KernelEvent::InterfacesChanged],
             ),
-            ("last address removed and added", iface(2, "eth0", &[])),
+            (
+                "last address removed and added",
+                Some(iface(2, "eth0", &[])),
+                vec![KernelEvent::InterfacesChanged],
+            ),
+            (
+                "link deleted and created again",
+                None,
+                vec![
+                    KernelEvent::InterfaceDeleted(iface_index(2)),
+                    KernelEvent::InterfacesChanged,
+                ],
+            ),
         ];
-        for (name, broken) in cases {
+        for (name, broken, events) in cases {
             let kernel = connected_kernel();
             kernel.set_ifaces(vec![eth0.clone(), eth1.clone()]);
             kernel.add_other_route(connected_route("198.51.100.0/24", 3), false);
@@ -927,10 +963,13 @@ mod tests {
             // The kernel deletes the routes through eth0.
             kernel.remove_route(&lost);
             kernel.delete_other_route(subnet.prefix, subnet.metric, false);
-            kernel.set_ifaces(vec![broken, eth1.clone()]);
-            task.handle_kernel_event(KernelEvent::InterfacesChanged)
-                .await;
+            kernel.set_ifaces(broken.into_iter().chain([eth1.clone()]).collect());
+            for event in events {
+                task.handle_kernel_event(event).await;
+            }
             write_all(&mut task).await;
+            let peer_route = task.rib.kernel_lookup("192.0.2.1".parse().unwrap());
+            assert_eq!(peer_route, None, "{}", name);
             let kept_route = installed_on("10.0.1.0/24", "198.51.100.1", 3);
             assert_eq!(
                 kernel.routes(),
@@ -952,6 +991,30 @@ mod tests {
                 ]),
                 "{}",
                 name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_iface_index_reused() {
+        let kernel = connected_kernel();
+        let (mut task, client) = new_task_with_client(&kernel).await;
+        let mut events_rx = client.watch();
+        handle_queued_ops(&mut task).await;
+
+        // eth9 has eth0's index before we read the interfaces.
+        let eth9 = iface(2, "eth9", &["203.0.113.1"]);
+        kernel.set_ifaces(vec![eth9.clone()]);
+        for event in [
+            KernelEvent::InterfaceDeleted(iface_index(2)),
+            KernelEvent::InterfacesChanged,
+        ] {
+            task.handle_kernel_event(event).await;
+        }
+        for expected in [vec![], vec![eth9]] {
+            assert_eq!(
+                events_rx.try_recv(),
+                Ok(KribEvent::InterfacesChanged(expected))
             );
         }
     }

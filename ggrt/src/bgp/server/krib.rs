@@ -27,6 +27,7 @@ use crate::krib::{
 use crate::net::IpNetwork;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::time::Duration;
@@ -315,22 +316,18 @@ impl BgpServer {
         self.krib.untrack_nhs(unused);
     }
 
-    /// Handles the event and all others that are waiting, so that a burst
-    /// costs one pass. Interfaces first: a session may have moved off the one
-    /// its next hops went down with.
+    /// Handles the event and all others that are waiting, so that a burst of
+    /// next hop updates costs one pass. Interfaces first: a session may have
+    /// moved off the one its next hops went down with.
     pub(super) async fn handle_krib_event(&mut self, event: KribEvent) {
         let mut updates = Vec::new();
-        let mut new_ifaces = None;
         let mut next = Some(event);
         while let Some(event) = next {
             match event {
                 KribEvent::NextHopUpdates(changed) => updates.extend(changed),
-                KribEvent::InterfacesChanged(ifaces) => new_ifaces = Some(ifaces),
+                KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
             next = self.krib.events_rx.try_recv().ok();
-        }
-        if let Some(ifaces) = new_ifaces {
-            self.handle_iface_changes(&ifaces).await;
         }
         if !updates.is_empty() {
             self.handle_nh_changes(updates).await;
@@ -423,27 +420,49 @@ impl BgpServer {
     /// Finds the interface of each session again: its address may have moved,
     /// or the interface was created again with a new index.
     async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
-        let sessions: Vec<(IpAddr, IpAddr)> = self
-            .peers
-            .iter()
-            .filter_map(|(peer_addr, peer)| {
-                Some((*peer_addr, peer.conn.conn_info.as_ref()?.local_addr))
-            })
-            .collect();
-        for (peer_addr, local_addr) in sessions {
-            let index = match self.matching_ifaces(ifaces, local_addr, peer_addr)[..] {
-                // Our address is gone: keep the interface we had.
-                [] => continue,
-                [iface] => iface.index,
-                // E.g. wg0 and wg1 both have our address. krib knows which one
-                // the route to the peer uses.
-                _ => match self.find_session_iface(local_addr, peer_addr).await {
-                    Some(iface) => iface.index,
-                    // It can't tell: keep the interface we had.
-                    None => continue,
-                },
+        let peers: Vec<IpAddr> = self.peers.keys().copied().collect();
+        for peer_addr in peers {
+            let Some(peer) = self.peers.get(&peer_addr) else {
+                continue;
             };
-            self.set_session_iface(peer_addr, index).await;
+            let last_iface_exists = peer
+                .last_iface
+                .is_some_and(|index| ifaces.iter().any(|iface| iface.index == index));
+            let session_up = peer.conn.conn_info.is_some();
+            // Stale routes stay on the last interface while it exists.
+            if !session_up && last_iface_exists {
+                continue;
+            }
+
+            let found = match peer.last_known_local_addr() {
+                Some(local_addr) => self.match_iface(ifaces, local_addr, peer_addr).await,
+                None => None,
+            };
+            // Our address is gone, or we can't tell: keep the one we had.
+            if found.is_none() && last_iface_exists {
+                continue;
+            }
+            self.set_session_iface(peer_addr, found).await;
+        }
+    }
+
+    /// The one of `ifaces` that the session between `local_addr` and
+    /// `peer_addr` runs on. None if there is none or we can't tell.
+    async fn match_iface(
+        &self,
+        ifaces: &[InterfaceInfo],
+        local_addr: IpAddr,
+        peer_addr: IpAddr,
+    ) -> Option<InterfaceIndex> {
+        match self.matching_ifaces(ifaces, local_addr, peer_addr)[..] {
+            [] => None,
+            [iface] => Some(iface.index),
+            // E.g. wg0 and wg1 both have our address. krib knows which one
+            // the route to the peer uses.
+            _ => self
+                .find_session_iface(local_addr, peer_addr)
+                .await
+                .map(|iface| iface.index),
         }
     }
 
@@ -465,18 +484,23 @@ impl BgpServer {
         matching.collect()
     }
 
-    /// Saves the interface that the peer's session runs on. If it changed,
-    /// moves the peer's routes with a link-local next hop to the new one.
+    /// Saves the interface that the peer's session runs on, None if it was
+    /// deleted. If it changed, moves the peer's routes with a link-local next
+    /// hop to the new one.
     ///
     /// Say the session moves from eth0 to eth1. A route with next hop fe80::2
     /// was installed through fe80::2 on eth0. We install it again through
     /// fe80::2 on eth1.
-    pub(super) async fn set_session_iface(&mut self, peer_ip: IpAddr, iface: InterfaceIndex) {
+    pub(super) async fn set_session_iface(
+        &mut self,
+        peer_ip: IpAddr,
+        iface: Option<InterfaceIndex>,
+    ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
-        let before = peer.last_iface.replace(iface);
-        if before == Some(iface) || !self.krib.installs_routes() {
+        let before = mem::replace(&mut peer.last_iface, iface);
+        if before == iface || !self.krib.installs_routes() {
             return;
         }
         let mut nhs = HashSet::new();
@@ -485,7 +509,7 @@ impl BgpServer {
             if source.peer_ip() != Some(peer_ip) {
                 continue;
             }
-            let krib_nh = forwarding_nh(*source, *nh, Some(iface));
+            let krib_nh = forwarding_nh(*source, *nh, iface);
             if krib_nh != forwarding_nh(*source, *nh, before) {
                 nhs.extend(krib_nh);
                 keys.extend(nh_keys.iter().cloned());
@@ -495,7 +519,10 @@ impl BgpServer {
             return;
         }
         let keys: Vec<RouteKey> = keys.into_iter().collect();
-        info!(%peer_ip, ?iface, "session moved to another interface");
+        match iface {
+            Some(iface) => info!(%peer_ip, ?iface, "session moved to another interface"),
+            None => info!(%peer_ip, "interface of the session is gone"),
+        }
         self.track_nhs(nhs);
         let delta = self.reapply_import_policy(peer_ip, Some(&keys));
         self.apply_delta(delta).await;
@@ -507,6 +534,8 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::server::peer_info::LastSession;
+    use crate::bgp::server::test_helpers::{make_server, peer_info};
     use crate::bgp::table::RoutePath;
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::conf::bgp::{Asn, BgpConfig};
@@ -661,6 +690,52 @@ mod tests {
                 .extend(tracked.map(|tracked| (nh("10.255.0.1"), tracked)));
             let decision = krib.import_decision(None, &key(prefix), &path_via("10.255.0.1"));
             assert_eq!(decision, expected, "{}", name);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stale_routes_iface() {
+        let local_addr: IpAddr = "192.0.2.1".parse().unwrap();
+        let iface = |idx, name: &str, addrs: &[IpAddr]| InterfaceInfo {
+            index: InterfaceIndex::new(idx).unwrap(),
+            name: name.to_string(),
+            addrs: addrs.to_vec(),
+            up: true,
+        };
+        // The last session was on eth0, with index 3.
+        // (name, interfaces after each change, index of the interface)
+        let cases = [
+            (
+                "address removed",
+                vec![vec![iface(3, "eth0", &[])]],
+                Some(3),
+            ),
+            (
+                "deleted, eth9 has its index",
+                vec![vec![], vec![iface(3, "eth9", &[])]],
+                None,
+            ),
+            (
+                "created again",
+                vec![vec![], vec![iface(4, "eth0", &[local_addr])]],
+                Some(4),
+            ),
+        ];
+        for (name, changes, expected) in cases {
+            let (mut server, _dir) = make_server();
+            let mut peer = peer_info();
+            peer.last_session = Some(LastSession {
+                asn: Asn::new(65001).unwrap(),
+                local_addr: Some(local_addr),
+            });
+            peer.last_iface = InterfaceIndex::new(3);
+            server.peers.insert(PEER_IP, peer);
+
+            for ifaces in changes {
+                server.handle_iface_changes(&ifaces).await;
+            }
+            let found = server.session_iface(PEER_IP);
+            assert_eq!(found, expected.and_then(InterfaceIndex::new), "{}", name);
         }
     }
 
