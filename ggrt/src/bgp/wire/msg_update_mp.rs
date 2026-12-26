@@ -14,12 +14,13 @@
 
 //! MP_REACH_NLRI and MP_UNREACH_NLRI attributes (RFC 4760).
 
-use super::ls_nlri::{parse_ls_nlri_list, write_ls_nlri_list, RD_LEN};
+use super::ls_nlri::{parse_ls_nlri_list, write_ls_nlri_list};
 use super::mp::{Afi, AfiSafi, Safi};
 use super::msg::MessageFormat;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{attribute_length_error, optional_attribute_error, write_nlri_list};
 use super::msg_update_types::{MpReachNlri, MpUnreachNlri, NextHopAddr, Nlri};
+use super::rd::RD_LEN;
 use super::reader::{exact, ByteReader};
 use super::utils::{is_valid_unicast_ipv4, parse_nlri_list, parse_nlri_v6_list, ParserError};
 use crate::net::IpNetwork;

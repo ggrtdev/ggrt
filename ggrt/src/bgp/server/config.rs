@@ -984,6 +984,7 @@ mod tests {
     use super::*;
     use crate::bgp::wire::comm_ext::from_encapsulation;
     use crate::bgp::wire::comm_large::LargeCommunity;
+    use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
@@ -1309,7 +1310,7 @@ mod tests {
             ..link_nlri.clone()
         };
         let vpn = LsNlri {
-            route_distinguisher: Some([0; 8]),
+            route_distinguisher: Some(RouteDistinguisher::default()),
             ..link_nlri.clone()
         };
         let with_med = PathAttrs {
