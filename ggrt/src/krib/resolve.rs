@@ -61,7 +61,10 @@ pub enum ResolvedNh {
     /// No route to it can be used.
     Unreachable,
     /// It is in a loop, or needs a next hop that is.
-    Loop,
+    Loop {
+        /// The lowest next hop of the loop itself.
+        lowest: Nh,
+    },
 }
 
 impl ResolvedNh {
@@ -69,7 +72,9 @@ impl ResolvedNh {
     pub fn gateways(&self) -> Option<&Gateways> {
         match self {
             ResolvedNh::Reachable { gateways, .. } => Some(gateways),
-            ResolvedNh::Blackhole { .. } | ResolvedNh::Unreachable | ResolvedNh::Loop => None,
+            ResolvedNh::Blackhole { .. } | ResolvedNh::Unreachable | ResolvedNh::Loop { .. } => {
+                None
+            }
         }
     }
 
@@ -90,7 +95,7 @@ impl ResolvedNh {
             ResolvedNh::Reachable { .. }
             | ResolvedNh::Blackhole { .. }
             | ResolvedNh::Unreachable => NhState::Unreachable,
-            ResolvedNh::Loop => NhState::Loop,
+            ResolvedNh::Loop { lowest } => NhState::Loop { lowest: *lowest },
         }
     }
 }
@@ -126,12 +131,14 @@ impl<'a> Resolver<'a> {
                     }
                     // Resolve it first, then come back to `current`.
                     Err(needed) if seen.insert(needed) => waiting.push(needed),
-                    // We already wait for it: a loop. Every next hop we wait
-                    // for is in it, or needs one that is.
-                    Err(_) => {
+                    // We already wait for it: a loop, from `needed` on. The
+                    // ones before only need it.
+                    Err(needed) => {
+                        let in_loop = waiting.iter().rev().take_while(|nh| **nh != needed);
+                        let lowest = in_loop.copied().fold(needed, Nh::min);
                         let looping = waiting.drain(..);
                         self.answers
-                            .extend(looping.map(|nh| (nh, ResolvedNh::Loop)));
+                            .extend(looping.map(|nh| (nh, ResolvedNh::Loop { lowest })));
                     }
                 }
             }
@@ -219,7 +226,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 ResolvedNh::Unreachable => {}
-                ResolvedNh::Loop => return Ok(ResolvedNh::Loop),
+                ResolvedNh::Loop { .. } => return Ok(resolved.clone()),
             }
         }
         let Some(metric) = metrics.into_iter().min() else {
@@ -657,7 +664,11 @@ mod tests {
             set("172.16.0.0/16", vec![recursive("10.255.0.1")]),
             set("172.18.0.0/16", vec![recursive("172.19.0.1")]),
             set("172.19.0.0/16", vec![recursive("172.18.0.1")]),
+            set("172.17.0.0/16", vec![recursive("172.18.0.1")]),
         ]);
+        let in_loop = NhState::Loop {
+            lowest: recursive("172.18.0.1"),
+        };
         let lookup = |addr: &str, prefix: &str, metric| RouteLookup {
             addr: addr.parse().unwrap(),
             prefix: prefix.parse().unwrap(),
@@ -701,7 +712,17 @@ mod tests {
                 recursive("10.255.9.1"),
                 NhState::Unreachable,
             ),
-            ("in a loop", recursive("172.18.0.1"), NhState::Loop),
+            ("lowest in a loop", recursive("172.18.0.1"), in_loop.clone()),
+            (
+                "highest in a loop",
+                recursive("172.19.0.1"),
+                in_loop.clone(),
+            ),
+            (
+                "reached through a loop, lower than those in it",
+                recursive("172.17.0.1"),
+                in_loop,
+            ),
             (
                 "only a default route",
                 recursive("203.0.113.1"),

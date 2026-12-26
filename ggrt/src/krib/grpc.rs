@@ -263,7 +263,7 @@ fn nh_info_to_proto(info: &NhInfo, iface_names: &IfaceNames) -> proto::NextHopSt
             lookups.first(),
         ),
         Some(ResolvedNh::Unreachable) => (proto::NextHopState::Unreachable, None, None),
-        Some(ResolvedNh::Loop) => (proto::NextHopState::Loop, None, None),
+        Some(ResolvedNh::Loop { .. }) => (proto::NextHopState::Loop, None, None),
     };
     let gateways = info.resolved.as_ref().and_then(ResolvedNh::gateways);
     let gateways = gateways.into_iter().flatten().map(|(gateway, weight)| {
