@@ -488,7 +488,7 @@ mod tests {
     use super::*;
     use crate::bgp::table::RoutePath;
     use crate::bgp::test_helpers::create_test_path_with;
-    use crate::conf::bgp::BgpConfig;
+    use crate::conf::bgp::{Asn, BgpConfig};
     use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
     use std::net::Ipv4Addr;
     use std::sync::Arc;
@@ -645,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_track_nhs() {
-        let config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+        let config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let mut server = BgpServer::from_config(config).unwrap();
         server.set_krib(

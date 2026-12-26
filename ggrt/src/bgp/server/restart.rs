@@ -242,7 +242,7 @@ mod tests {
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
-    use crate::conf::bgp::RestartTime;
+    use crate::conf::bgp::{Asn, RestartTime};
     use crate::krib::{
         self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
         MemoryKernel, RouteInstall, Weight,
@@ -303,7 +303,7 @@ mod tests {
         let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         for (name, graceful_restart, eor_received, deferral_secs, selected) in cases {
-            let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1));
+            let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1));
             config.selection_deferral_secs = deferral_secs;
             config.peers.push(PeerConfig {
                 addr: Some("10.0.0.1".parse().unwrap()),
@@ -316,7 +316,7 @@ mod tests {
 
             let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
             let mut peer = PeerInfo::new(false, peer_tx);
-            peer.conn.asn = Some(65000);
+            peer.conn.asn = Asn::new(65000);
             peer.conn.capabilities = Some(PeerCapabilities {
                 graceful_restart,
                 ..Default::default()

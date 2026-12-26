@@ -21,6 +21,7 @@ use crate::bgp::wire::msg_open_types::{
     AddPathCapability, AddPathMode, ExtendedNextHopCapability, GracefulRestartCapability,
     LlgrCapability,
 };
+use crate::conf::bgp::Asn;
 use std::collections::HashSet;
 
 /// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
@@ -76,7 +77,7 @@ pub struct PeerCapabilities {
     pub enhanced_route_refresh: bool,
     /// Four-Octet ASN capability (RFC 6793)
     /// Contains the peer's 4-byte ASN if advertised
-    pub four_octet_asn: Option<u32>,
+    pub four_octet_asn: Option<Asn>,
     /// Graceful Restart capability (RFC 4724)
     /// Contains what the peer advertised in their OPEN message
     pub graceful_restart: Option<GracefulRestartCapability>,
@@ -254,7 +255,7 @@ mod tests {
             multiprotocol: multiprotocol.into_iter().collect(),
             route_refresh: true,
             enhanced_route_refresh: true,
-            four_octet_asn: Some(65001),
+            four_octet_asn: Asn::new(65001),
             add_path,
             ..Default::default()
         };

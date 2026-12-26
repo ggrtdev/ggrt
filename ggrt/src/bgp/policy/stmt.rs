@@ -29,7 +29,7 @@ use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
 use crate::conf::bgp::{
-    ActionsConfig, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
+    ActionsConfig, Asn, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
     StatementConfig, TunnelEncapActionConfig,
 };
@@ -569,7 +569,7 @@ pub enum Condition {
     PrefixSet(Arc<PrefixSet>, MatchOptionConfig),
     Neighbor(IpAddr),
     NeighborSet(Arc<NeighborSet>, MatchOptionConfig),
-    AsPath(u32),
+    AsPath(Asn),
     AsPathSet(Arc<AsPathSet>, MatchOptionConfig),
     Community(Community),
     CommunitySet(Arc<CommunitySet>, MatchOptionConfig),

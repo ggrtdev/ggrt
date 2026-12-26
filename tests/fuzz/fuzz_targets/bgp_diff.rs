@@ -171,7 +171,10 @@ fuzz_target!(|data: &[u8]| {
                     AsPathSegmentType::AsConfedSequence => 3,
                     AsPathSegmentType::AsConfedSet => 4,
                 };
-                (kind, seg.asn_list.clone())
+                (
+                    kind,
+                    seg.asn_list.iter().map(|asn| asn.get()).collect::<Vec<_>>(),
+                )
             })
             .collect::<Vec<_>>()
     });

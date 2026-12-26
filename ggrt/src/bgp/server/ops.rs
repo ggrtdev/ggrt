@@ -19,7 +19,7 @@ use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, Sessi
 use crate::bgp::rpki::vrp::Vrp;
 use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::StaleTime;
+use crate::conf::bgp::{Asn, StaleTime};
 use crate::telemetry::MetricRecord;
 use std::net::IpAddr;
 use std::time::Instant;
@@ -35,7 +35,7 @@ pub enum ServerOp {
     },
     PeerHandshakeComplete {
         peer_ip: IpAddr,
-        asn: u32,
+        asn: Asn,
     },
     /// Connection info sent when peer establishes
     PeerConnectionInfo {

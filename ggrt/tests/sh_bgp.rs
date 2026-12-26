@@ -15,6 +15,7 @@
 mod utils;
 pub use utils::*;
 
+use ggrt::conf::bgp::Asn;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -241,7 +242,7 @@ async fn show_bgp_routes_encapsulation() {
 async fn running_config_round_trips() {
     let ggrt = Ggrt::new(SEED_WITH_PEER).await;
     let cfg = ggrt.running_config().await;
-    assert_eq!(cfg.asn, 65042);
+    assert_eq!(cfg.asn, Asn::new(65042).unwrap());
 }
 
 /// The daemon serves gRPC on a socket that owner and group can use, and
@@ -341,7 +342,7 @@ commit
         .iter()
         .find(|p| p.ip() == Some("192.0.2.10".parse().unwrap()))
         .expect("peer present");
-    assert_eq!(peer.asn, Some(65100));
+    assert_eq!(peer.asn, Asn::new(65100));
 
     ggrt.ggsh(
         "configure

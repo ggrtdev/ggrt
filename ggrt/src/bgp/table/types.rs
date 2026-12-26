@@ -17,6 +17,7 @@ use crate::bgp::wire::ls_nlri::LsNlri;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::Nlri;
 use crate::bgp::wire::msg_update_types::PathId;
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -125,7 +126,7 @@ pub enum SessionType {
 
 impl SessionType {
     /// The session between our AS and the peer's.
-    pub fn new(local_asn: u32, peer_asn: u32) -> Self {
+    pub fn new(local_asn: Asn, peer_asn: Asn) -> Self {
         if local_asn == peer_asn {
             SessionType::Ibgp
         } else {

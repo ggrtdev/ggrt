@@ -412,7 +412,7 @@ mod tests {
     use crate::bgp::wire::msg_update::UpdateMessage;
     use crate::bgp::wire::msg_update_types::Nlri;
     use crate::bgp::wire::DEFAULT_FORMAT;
-    use crate::conf::bgp::HoldTime;
+    use crate::conf::bgp::{Asn, HoldTime};
     use crate::net::{IpNetwork, Ipv4Net};
     use std::future;
     use std::net::Ipv4Addr;
@@ -910,10 +910,10 @@ mod tests {
             FsmEvent::DelayOpenTimerExpires,
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
-                local_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
                 local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),

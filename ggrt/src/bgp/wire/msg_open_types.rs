@@ -14,7 +14,7 @@
 
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::reader::ByteReader;
-use crate::conf::bgp::{RestartTime, StaleTime};
+use crate::conf::bgp::{Asn, RestartTime, StaleTime};
 use std::collections::HashSet;
 use std::iter;
 
@@ -312,18 +312,18 @@ impl Capability {
     }
 
     /// Create a Four-Octet ASN capability (RFC 6793)
-    pub(crate) fn new_four_octet_asn(asn: u32) -> Self {
+    pub(crate) fn new_four_octet_asn(asn: Asn) -> Self {
         Capability {
             code: BgpCapabiltyCode::FourOctetAsn,
             len: 4,
-            val: asn.to_be_bytes().to_vec(),
+            val: asn.get().to_be_bytes().to_vec(),
         }
     }
 
-    /// Extract the four-octet ASN value if this is a FourOctetAsn capability
-    pub(crate) fn as_four_octet_asn(&self) -> Option<u32> {
+    /// The ASN of a FourOctetAsn capability. None if it is 0.
+    pub(crate) fn as_four_octet_asn(&self) -> Option<Asn> {
         if matches!(self.code, BgpCapabiltyCode::FourOctetAsn) && self.val.len() == 4 {
-            Some(u32::from_be_bytes([
+            Asn::new(u32::from_be_bytes([
                 self.val[0],
                 self.val[1],
                 self.val[2],
@@ -603,8 +603,16 @@ impl OptionalParam {
         }
     }
 
+    /// Whether a Four-Octet ASN capability carries AS 0.
+    pub(crate) fn has_zero_four_octet_asn(params: &[OptionalParam]) -> bool {
+        params
+            .iter()
+            .flat_map(|param| param.capabilities())
+            .any(|cap| matches!(cap.code, BgpCapabiltyCode::FourOctetAsn) && cap.val == [0; 4])
+    }
+
     /// Find and extract the four-octet ASN capability from optional parameters.
-    pub(crate) fn find_four_octet_asn(params: &[OptionalParam]) -> Option<u32> {
+    pub(crate) fn find_four_octet_asn(params: &[OptionalParam]) -> Option<Asn> {
         params
             .iter()
             .flat_map(|p| p.capabilities())
@@ -647,7 +655,7 @@ mod tests {
             (
                 "single cap",
                 vec![OptionalParam::from_capabilities(vec![
-                    Capability::new_four_octet_asn(65536),
+                    Capability::new_four_octet_asn(Asn::new(65536).unwrap()),
                 ])],
                 Some(65536),
             ),
@@ -656,7 +664,7 @@ mod tests {
                 vec![
                     OptionalParam::from_capabilities(vec![Capability::new_route_refresh()]),
                     OptionalParam::from_capabilities(vec![Capability::new_four_octet_asn(
-                        4200000000,
+                        Asn::new(4200000000).unwrap(),
                     )]),
                     OptionalParam::from_capabilities(vec![Capability::new_multiprotocol(&ipv4)]),
                 ],
@@ -667,7 +675,7 @@ mod tests {
                 vec![OptionalParam::from_capabilities(vec![
                     Capability::new_route_refresh(),
                     Capability::new_multiprotocol(&ipv4),
-                    Capability::new_four_octet_asn(4242423914),
+                    Capability::new_four_octet_asn(Asn::new(4242423914).unwrap()),
                 ])],
                 Some(4242423914),
             ),
@@ -683,7 +691,7 @@ mod tests {
 
         for (name, params, expected) in cases {
             assert_eq!(
-                OptionalParam::find_four_octet_asn(&params),
+                OptionalParam::find_four_octet_asn(&params).map(Asn::get),
                 expected,
                 "case: {name}"
             );

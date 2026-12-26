@@ -27,7 +27,7 @@ use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::RestartTime;
+use ggrt::conf::bgp::{Asn, RestartTime};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -2161,7 +2161,7 @@ async fn test_gr_reconnection_accepts_new_connection() {
     // Server should accept the new connection (trigger GR, close old)
     // Read server's OPEN on new connection
     let open = reconnecting_peer.read_open().await;
-    assert_eq!(open.asn as u32, 65001);
+    assert_eq!(open.asn, Asn::new(65001).unwrap());
 
     // Complete handshake on new connection
     reconnecting_peer
@@ -2296,7 +2296,7 @@ async fn test_large_asn_requires_4byte_capability() {
     // Server will send AS_TRANS (23456) in wire format but also capability 65 with real ASN
     let msg = peer.read_open().await;
     // The parsed OPEN contains the real ASN from capability 65
-    assert_eq!(msg.asn, large_asn);
+    assert_eq!(msg.asn, Asn::new(large_asn).unwrap());
 
     // OLD speaker sends OPEN without capability 65 (no optional parameters)
     // This simulates an OLD BGP speaker that doesn't understand 4-byte ASNs
@@ -2840,6 +2840,7 @@ async fn test_bare_open_ignores_peer_capabilities() {
         .unwrap()
         .into_iter()
         .flat_map(|segment| segment.asn_list)
+        .map(u32::from)
         .collect();
     assert_eq!(asns, vec![65001]);
 }

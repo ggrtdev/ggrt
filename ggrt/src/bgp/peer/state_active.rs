@@ -260,7 +260,7 @@ mod tests {
     use super::*;
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::{BgpOpenParams, PeerCapabilities};
-    use crate::conf::bgp::HoldTime;
+    use crate::conf::bgp::{Asn, HoldTime};
 
     #[tokio::test]
     async fn test_manual_stop_active() {
@@ -357,10 +357,10 @@ mod tests {
         assert_eq!(peer.statistics.keepalive_sent, 0);
 
         peer.process_event(&FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-            peer_asn: 65001,
+            peer_asn: Asn::new(65001).unwrap(),
             peer_hold_time: HoldTime::default(),
             peer_bgp_id: 0x02020202,
-            local_asn: 65000,
+            local_asn: Asn::new(65000).unwrap(),
             local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }))
@@ -385,10 +385,10 @@ mod tests {
         peer.fsm.timers.start_delay_open_timer();
 
         peer.process_event(&FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-            peer_asn: 65001,
+            peer_asn: Asn::new(65001).unwrap(),
             peer_hold_time: HoldTime::new(0).unwrap(),
             peer_bgp_id: 0x02020202,
-            local_asn: 65000,
+            local_asn: Asn::new(65000).unwrap(),
             local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }))

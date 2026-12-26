@@ -61,7 +61,7 @@ async fn setup_rs(
             client,
             SessionConfig {
                 rs_client: Some(true),
-                asn: Some(client.asn),
+                asn: Some(client.asn.get()),
                 ..rs_config.clone()
             },
         )

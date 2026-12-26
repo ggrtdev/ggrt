@@ -25,6 +25,7 @@ use crate::bgp::log::info;
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::BmpOp;
+use crate::conf::bgp::Asn;
 use crate::telemetry::{MetricRecord, Unit};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,7 +38,7 @@ const MAX_BATCH_SIZE: usize = 100;
 const MAX_BATCH_TIME: Duration = Duration::from_millis(100);
 
 /// Header of a message about a peer, before import policy and timestamped now.
-fn peer_header(peer_ip: IpAddr, peer_as: u32, peer_bgp_id: u32, use_4byte_asn: bool) -> PeerHeader {
+fn peer_header(peer_ip: IpAddr, peer_as: Asn, peer_bgp_id: u32, use_4byte_asn: bool) -> PeerHeader {
     PeerHeader::new(
         PeerDistinguisher::Global,
         peer_ip,

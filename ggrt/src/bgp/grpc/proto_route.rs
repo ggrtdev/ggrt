@@ -28,6 +28,7 @@ use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use thin_vec::ThinVec;
@@ -67,11 +68,11 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
                     match segment.segment_type {
                         AsPathSegmentType::AsSet => Some(proto::AsPathSegment {
                             segment_type: proto::AsPathSegmentType::AsSet as i32,
-                            asns: segment.asn_list.clone(),
+                            asns: segment.asn_list.iter().map(|asn| asn.get()).collect(),
                         }),
                         AsPathSegmentType::AsSequence => Some(proto::AsPathSegment {
                             segment_type: proto::AsPathSegmentType::AsSequence as i32,
-                            asns: segment.asn_list.clone(),
+                            asns: segment.asn_list.iter().map(|asn| asn.get()).collect(),
                         }),
                         AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet => {
                             None
@@ -129,7 +130,7 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
             local_path_id: path.local_path_id.map(u32::from),
             remote_path_id: path.remote_path_id.map(u32::from),
             aggregator: path.aggregator().map(|agg| proto::Aggregator {
-                asn: agg.asn,
+                asn: agg.asn.get(),
                 ip_addr: agg.ip_addr.to_string(),
             }),
             rpki_validation: match path.rpki_state {
@@ -174,15 +175,21 @@ fn parse_add_ip_route(
     let as_path: Vec<AsPathSegment> = req
         .as_path
         .iter()
-        .map(|seg| AsPathSegment {
-            segment_type: match seg.segment_type {
-                0 => AsPathSegmentType::AsSet,
-                1 => AsPathSegmentType::AsSequence,
-                _ => AsPathSegmentType::AsSequence,
-            },
-            asn_list: seg.asns.to_vec(),
+        .map(|seg| {
+            Ok(AsPathSegment {
+                segment_type: match seg.segment_type {
+                    0 => AsPathSegmentType::AsSet,
+                    1 => AsPathSegmentType::AsSequence,
+                    _ => AsPathSegmentType::AsSequence,
+                },
+                asn_list: seg
+                    .asns
+                    .iter()
+                    .map(|asn| Asn::try_from(*asn))
+                    .collect::<Result<_, _>>()?,
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     Ok((prefix, nh, origin, as_path))
 }
@@ -317,6 +324,10 @@ mod tests {
                 Some("invalid nexthop"),
             ),
             (request(|req| req.origin = 9), Some("Invalid origin")),
+            (
+                request(|req| req.as_path[0].asns.push(0)),
+                Some("AS 0 is reserved"),
+            ),
             (
                 request(|req| req.originator_id = Some("bogus".to_string())),
                 Some("Invalid originator_id"),

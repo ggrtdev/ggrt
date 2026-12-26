@@ -404,7 +404,7 @@ pub(super) mod tests {
     };
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
-    use crate::conf::bgp::{HoldTime, PeerConfig};
+    use crate::conf::bgp::{Asn, HoldTime, PeerConfig};
     use crate::krib::KribClient;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -436,7 +436,7 @@ pub(super) mod tests {
 
         // Create peer directly for testing
         let local_config = LocalConfig {
-            asn: 65000,
+            asn: Asn::new(65000).unwrap(),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             hold_time: HoldTime::default(),
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -452,7 +452,7 @@ pub(super) mod tests {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
-            asn: Some(65001),
+            asn: Asn::new(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
@@ -638,10 +638,10 @@ pub(super) mod tests {
         let mut peer = create_test_peer_with_state(BgpState::Connect).await;
 
         peer.process_event(&FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-            peer_asn: 65001,
+            peer_asn: Asn::new(65001).unwrap(),
             peer_hold_time: HoldTime::new(0).unwrap(), // Peer wants no hold timer
             peer_bgp_id: 0x02020202,
-            local_asn: 65000,
+            local_asn: Asn::new(65000).unwrap(),
             local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }))

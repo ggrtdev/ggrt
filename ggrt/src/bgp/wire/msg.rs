@@ -339,6 +339,7 @@ fn validate_message_type(message_type: u8) -> Result<(), ParserError> {
 mod tests {
     use super::*;
     use crate::bgp::wire::DEFAULT_FORMAT;
+    use crate::conf::bgp::Asn;
     use std::io::Cursor;
 
     const MOCK_OPEN_MESSAGE: &[u8] = &[
@@ -359,7 +360,7 @@ mod tests {
         match read_bgp_message(stream, DEFAULT_FORMAT).await.unwrap() {
             BgpMessage::Open(open_message) => {
                 assert_eq!(open_message.version, 4);
-                assert_eq!(open_message.asn, 1234);
+                assert_eq!(open_message.asn, Asn::new(1234).unwrap());
                 assert_eq!(open_message.hold_time.get(), 10);
                 assert_eq!(open_message.bgp_identifier, 168430090);
                 assert_eq!(open_message.optional_params_len, 0);

@@ -29,11 +29,12 @@ use super::msg_update_codec::{
     format_bytes_hex, read_path_attributes, validate_well_known_mandatory_attributes,
     write_nlri_list, write_path_attributes,
 };
-use super::msg_update_types::{Nlri, AS_TRANS, MAX_2BYTE_ASN};
+use super::msg_update_types::Nlri;
 use super::reader::ByteReader;
 use super::tunnel::TunnelEncap;
 use super::utils::{parse_nlri_list, ParserError};
 use crate::bgp::log::{debug, warn};
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::collections::HashSet;
 
@@ -173,7 +174,7 @@ impl UpdateMessage {
         let has_large_asn = as_path
             .segments
             .iter()
-            .any(|seg| seg.asn_list.iter().any(|&asn| asn > MAX_2BYTE_ASN));
+            .any(|seg| seg.asn_list.iter().any(|asn| asn.as_u16().is_none()));
 
         if !has_large_asn {
             // No large ASNs, keep as-is
@@ -185,17 +186,8 @@ impl UpdateMessage {
         // Create AS_PATH with AS_TRANS substitution
         let mut segments_2byte = Vec::new();
         for seg in &as_path.segments {
-            let asn_list_2byte: Vec<u32> = seg
-                .asn_list
-                .iter()
-                .map(|&asn| {
-                    if asn > MAX_2BYTE_ASN {
-                        AS_TRANS as u32
-                    } else {
-                        asn
-                    }
-                })
-                .collect();
+            let asn_list_2byte: Vec<Asn> =
+                seg.asn_list.iter().map(|asn| asn.with_as_trans()).collect();
             segments_2byte.push(AsPathSegment {
                 segment_type: seg.segment_type,
                 asn_list: asn_list_2byte,
@@ -240,7 +232,7 @@ impl UpdateMessage {
         attr: &PathAttribute,
         agg: &Aggregator,
     ) -> Vec<PathAttribute> {
-        if agg.asn <= MAX_2BYTE_ASN {
+        if agg.asn.as_u16().is_some() {
             // ASN fits in 2 bytes, keep as-is
             return vec![attr.clone()];
         }
@@ -250,7 +242,7 @@ impl UpdateMessage {
             PathAttribute {
                 flags: attr.flags.clone(),
                 value: PathAttrValue::Aggregator(Aggregator {
-                    asn: AS_TRANS as u32,
+                    asn: agg.asn.with_as_trans(),
                     ip_addr: agg.ip_addr,
                 }),
             },
@@ -288,7 +280,7 @@ impl UpdateMessage {
     }
 
     /// Returns the leftmost AS in the AS_PATH attribute.
-    pub fn leftmost_as(&self) -> Option<u32> {
+    pub fn leftmost_as(&self) -> Option<Asn> {
         self.path_attributes.iter().find_map(|attr| {
             if let PathAttrValue::AsPath(ref as_path) = attr.value {
                 as_path.leftmost_as()
@@ -959,7 +951,7 @@ pub(crate) mod tests {
                             segments: vec![
                                 AsPathSegment {
                                     segment_type: AsPathSegmentType::AsSet,
-                                    asn_list: vec![16, 274],
+                                    asn_list: vec![Asn::new(16).unwrap(), Asn::new(274).unwrap()],
                                 }
                             ]
                         }
@@ -1009,7 +1001,7 @@ pub(crate) mod tests {
                             segments: vec![
                                 AsPathSegment {
                                     segment_type: AsPathSegmentType::AsSet,
-                                    asn_list: vec![16, 274],
+                                    asn_list: vec![Asn::new(16).unwrap(), Asn::new(274).unwrap()],
                                 }
                             ]
                         }
@@ -1602,11 +1594,11 @@ pub(crate) mod tests {
         path.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001, 65002],
+                asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
             }]
         });
         let msg = UpdateMessage::new(&path, vec![], DEFAULT_FORMAT);
-        assert_eq!(msg.leftmost_as(), Some(65001));
+        assert_eq!(msg.leftmost_as(), Asn::new(65001));
 
         let msg_empty_path = UpdateMessage::new(&test_path(), vec![], DEFAULT_FORMAT);
         assert_eq!(msg_empty_path.leftmost_as(), None);
@@ -1715,7 +1707,7 @@ pub(crate) mod tests {
         path.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65002],
+                asn_list: vec![Asn::new(65002).unwrap()],
             }];
             attrs.next_hop = nh;
             attrs.local_pref = Some(100);
@@ -1780,7 +1772,7 @@ pub(crate) mod tests {
         path.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001],
+                asn_list: vec![Asn::new(65001).unwrap()],
             }];
             attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
         });
@@ -1792,7 +1784,7 @@ pub(crate) mod tests {
             value: PathAttrValue::As4Path(AsPath {
                 segments: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![4200000001],
+                    asn_list: vec![Asn::new(4200000001).unwrap()],
                 }],
             }),
         });
@@ -1800,7 +1792,7 @@ pub(crate) mod tests {
         msg.path_attributes.push(PathAttribute {
             flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
             value: PathAttrValue::As4Aggregator(Aggregator {
-                asn: 4200000002,
+                asn: Asn::new(4200000002).unwrap(),
                 ip_addr: Ipv4Addr::new(10, 0, 0, 1),
             }),
         });
@@ -1828,7 +1820,7 @@ pub(crate) mod tests {
         path.update_attrs(|attrs| {
             attrs.as_path = thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001, 65002],
+                asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
             }];
             attrs.next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
             attrs.local_pref = Some(100);

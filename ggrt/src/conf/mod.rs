@@ -14,6 +14,7 @@
 
 pub mod bgp;
 mod bgp_afi;
+mod bgp_asn;
 mod bgp_peer;
 mod bgp_policy;
 mod bgp_timer;

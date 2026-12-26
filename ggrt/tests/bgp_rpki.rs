@@ -23,8 +23,8 @@ use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::wire::comm_ext::from_rpki_state_comm;
 use ggrt::conf::bgp::{
-    BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RestartTime, RpkiCacheConfig,
-    TransportType,
+    Asn, BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RestartTime,
+    RpkiCacheConfig, TransportType,
 };
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
@@ -83,7 +83,7 @@ async fn setup_rpki_peer(
     peer_asn: u32,
 ) -> (TestServer, TestServer) {
     let server1 = start_test_server(BgpConfig {
-        asn: 65001,
+        asn: Asn::new(65001).unwrap(),
         listen_addr: "127.0.0.1:0".to_string(),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
         rpki_caches,
@@ -195,7 +195,7 @@ async fn test_rpki_basic_validation_tcp() {
             ))
             .await,
             start_test_server(BgpConfig {
-                asn: 65001,
+                asn: Asn::new(65001).unwrap(),
                 listen_addr: "127.0.0.1:0".to_string(),
                 router_id: Ipv4Addr::new(1, 1, 1, 1),
                 rpki_caches: vec![RpkiCacheConfig {
@@ -234,7 +234,7 @@ async fn test_rpki_basic_validation_ssh() {
             ))
             .await,
             start_test_server(BgpConfig {
-                asn: 65001,
+                asn: Asn::new(65001).unwrap(),
                 listen_addr: "127.0.0.1:0".to_string(),
                 router_id: Ipv4Addr::new(1, 1, 1, 1),
                 rpki_caches: vec![RpkiCacheConfig {
@@ -268,7 +268,7 @@ async fn test_rpki_state_comm_send_and_strip() {
     let mut cache = FakeTcpCache::listen().await;
 
     let validator = start_test_server(BgpConfig {
-        asn: 65001,
+        asn: Asn::new(65001).unwrap(),
         listen_addr: "127.0.0.1:0".to_string(),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
         rpki_caches: vec![RpkiCacheConfig {
@@ -360,7 +360,7 @@ async fn test_rpki_state_comm_send_and_strip() {
 async fn test_rpki_grpc_get_validation() {
     let mut cache = FakeTcpCache::listen().await;
     let server = start_test_server(BgpConfig {
-        asn: 65001,
+        asn: Asn::new(65001).unwrap(),
         listen_addr: "127.0.0.1:0".to_string(),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
         rpki_caches: vec![RpkiCacheConfig {
@@ -961,7 +961,7 @@ async fn test_rpki_cache_tiers() {
             addrs.push(addr);
         }
         let server = start_test_server(BgpConfig {
-            asn: 65001,
+            asn: Asn::new(65001).unwrap(),
             listen_addr: "127.0.0.1:0".to_string(),
             router_id: Ipv4Addr::new(1, 1, 1, 1),
             rpki_caches,

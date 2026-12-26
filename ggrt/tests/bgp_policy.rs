@@ -38,8 +38,8 @@ use ggrt::bgp::wire::tunnel::{
     Encapsulation, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType, IP_IN_IP, VXLAN,
 };
 use ggrt::conf::bgp::{
-    ActionsConfig as ConfActions, Afi, BgpConfig, ExtCommunityActionConfig, RpkiCacheConfig, Safi,
-    StatementConfig as ConfStatement,
+    ActionsConfig as ConfActions, Afi, Asn, BgpConfig, ExtCommunityActionConfig, RpkiCacheConfig,
+    Safi, StatementConfig as ConfStatement,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use utils::rtr::FakeTcpCache;
@@ -467,7 +467,7 @@ async fn test_import_policy_rpki_validation() {
 
     // server2 (AS 65002) -> server1 (AS 65001, with RPKI cache)
     let server1 = start_test_server(BgpConfig {
-        asn: 65001,
+        asn: Asn::new(65001).unwrap(),
         listen_addr: "127.0.0.1:0".to_string(),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
         rpki_caches: vec![RpkiCacheConfig {

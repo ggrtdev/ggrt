@@ -987,7 +987,7 @@ mod tests {
     use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
-    use crate::conf::bgp::TelemetryConfig;
+    use crate::conf::bgp::{Asn, TelemetryConfig};
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
     use thin_vec::thin_vec;
@@ -1073,7 +1073,7 @@ mod tests {
             },
             TestCase {
                 desc: "remote asn",
-                change: |peer| peer.asn = Some(65002),
+                change: |peer| peer.asn = Asn::new(65002),
                 want: SessionEffect::Reset,
             },
             TestCase {
@@ -1082,7 +1082,7 @@ mod tests {
                 want: SessionEffect::Reset,
             },
         ];
-        let old = PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), 65001);
+        let old = PeerConfig::new(Ipv4Addr::new(10, 0, 0, 1).into(), Asn::new(65001).unwrap());
         for tc in cases {
             let mut new = old.clone();
             (tc.change)(&mut new);
@@ -1093,7 +1093,7 @@ mod tests {
     fn seg(segment_type: AsPathSegmentType, asns: &[u32]) -> AsPathSegment {
         AsPathSegment {
             segment_type,
-            asn_list: asns.to_vec(),
+            asn_list: asns.iter().map(|asn| Asn::new(*asn).unwrap()).collect(),
         }
     }
 
@@ -1136,7 +1136,7 @@ mod tests {
             med: Some(50),
             atomic_aggregate: true,
             aggregator: Some(Aggregator {
-                asn: 65001,
+                asn: Asn::new(65001).unwrap(),
                 ip_addr: Ipv4Addr::new(1, 1, 1, 1),
             }),
             communities: thin_vec![Community::new(65000, 100), NO_EXPORT],

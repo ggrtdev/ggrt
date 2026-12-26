@@ -15,6 +15,7 @@
 use ggrt::bgp::table::{rank_paths, AcceptedPath, Path, PathAttrs, RouteSource};
 use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
+use ggrt::conf::bgp::Asn;
 use ggrt::net::{IpNetwork, Ipv4Net};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -130,7 +131,11 @@ impl PeerRoute {
         } else {
             vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: self.as_path.iter().map(|&asn| asn as u32).collect(),
+                asn_list: self
+                    .as_path
+                    .iter()
+                    .map(|asn| Asn::new(u32::from(*asn)).unwrap())
+                    .collect(),
             }]
         };
 

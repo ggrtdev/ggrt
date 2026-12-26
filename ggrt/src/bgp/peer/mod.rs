@@ -22,7 +22,7 @@ use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::utils::ParserError;
-use crate::conf::bgp::{HoldTime, LlgrConfig, PeerConfig};
+use crate::conf::bgp::{Asn, HoldTime, LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
 use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::HashSet;
@@ -48,7 +48,7 @@ pub(crate) fn is_multihop(config: &PeerConfig, session_type: SessionType) -> boo
 /// TTL of what we send to a peer: 255 with GTSM (RFC 5082 Section 3), else
 /// 1, or 255 to a multihop peer. Without `multihop` and a configured AS, the
 /// session type isn't known yet: 255.
-pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
+pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: Asn) -> u8 {
     let multihop = match (config.multihop, config.asn) {
         (Some(multihop), _) => multihop,
         (None, Some(asn)) => is_multihop(config, SessionType::new(local_asn, asn)),
@@ -64,10 +64,10 @@ pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
 /// Parameters from received BGP OPEN message
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgpOpenParams {
-    pub peer_asn: u32,
+    pub peer_asn: Asn,
     pub peer_hold_time: HoldTime,
     pub peer_bgp_id: u32,
-    pub local_asn: u32,
+    pub local_asn: Asn,
     pub local_hold_time: HoldTime,
     pub peer_capabilities: PeerCapabilities,
 }
@@ -75,7 +75,7 @@ pub struct BgpOpenParams {
 /// Local router configuration passed to each peer
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
-    pub asn: u32,
+    pub asn: Asn,
     pub bgp_id: std::net::Ipv4Addr,
     pub hold_time: HoldTime,
     pub cluster_id: std::net::Ipv4Addr,
@@ -289,7 +289,7 @@ pub struct Peer {
     pub addr: IpAddr,
     pub port: u16,
     pub fsm: Fsm,
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     /// Peer's BGP Router ID from OPEN message
     pub bgp_id: Option<std::net::Ipv4Addr>,
     pub session_type: Option<SessionType>,
@@ -738,7 +738,7 @@ pub mod test_helpers {
 
         // Create peer directly for testing
         let local_config = LocalConfig {
-            asn: 65000,
+            asn: Asn::new(65000).unwrap(),
             bgp_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
             hold_time: HoldTime::default(),
             cluster_id: std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -752,7 +752,7 @@ pub mod test_helpers {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
-            asn: Some(65001),
+            asn: Asn::new(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
@@ -830,12 +830,12 @@ mod tests {
         for (multihop, asn, ttl_min, expected) in cases {
             let peer = PeerConfig {
                 multihop,
-                asn,
+                asn: asn.and_then(Asn::new),
                 ttl_min,
                 ..Default::default()
             };
             assert_eq!(
-                outgoing_ttl(&peer, 65001),
+                outgoing_ttl(&peer, Asn::new(65001).unwrap()),
                 expected,
                 "{:?} {:?} {:?}",
                 multihop,

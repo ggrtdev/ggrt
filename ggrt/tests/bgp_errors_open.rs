@@ -20,7 +20,8 @@ pub use utils::*;
 use ggrt::bgp::wire::msg::{Message, BGP_MARKER};
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_open::OpenMessage;
-use ggrt::conf::bgp::HoldTime;
+use ggrt::bgp::wire::msg_update_types::AS_TRANS;
+use ggrt::conf::bgp::{Asn, HoldTime};
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -80,6 +81,41 @@ async fn test_open_unacceptable_hold_time() {
     }
 }
 
+/// RFC 7607 Section 2: AS 0 as the peer AS, in My AS or the Four-Octet ASN
+/// capability, is answered with Bad Peer AS.
+#[tokio::test]
+async fn test_open_as_zero() {
+    let cases = [
+        ("My AS", 0, None),
+        (
+            "capability",
+            65002,
+            Some(vec![build_capability_4byte_asn(0)]),
+        ),
+        (
+            "AS_TRANS and capability",
+            AS_TRANS,
+            Some(vec![build_capability_4byte_asn(0)]),
+        ),
+    ];
+    for (name, asn, capabilities) in cases {
+        let (_server, mut peer) = setup_server_and_fake_peer().await;
+        let options = RawOpenOptions {
+            capabilities,
+            ..Default::default()
+        };
+        peer.send_raw(&build_raw_open(asn, 180, 0x02020202, options))
+            .await;
+
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::OpenMessageError(OpenMessageError::BadPeerAs),
+            "{name}"
+        );
+    }
+}
+
 /// RFC 6286: the BGP Identifier is any non-zero 4-octet value, unique per
 /// AS. Reject zero (2.1) and our own identifier from an internal peer (2.2);
 /// accept everything else, including non-unicast values and our own
@@ -100,8 +136,10 @@ async fn test_open_bgp_identifier_validation() {
         let mut peer = FakePeer::connect(None, &server).await;
         peer.read_open().await;
 
-        peer.send_raw(&OpenMessage::new(peer_asn, HoldTime::default(), bgp_id).serialize())
-            .await;
+        peer.send_raw(
+            &OpenMessage::new(Asn::new(peer_asn).unwrap(), HoldTime::default(), bgp_id).serialize(),
+        )
+        .await;
 
         if reject {
             let notif = peer.read_notification().await;

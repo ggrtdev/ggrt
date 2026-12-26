@@ -22,7 +22,7 @@ use ggrt::bgp::grpc::proto::{
     ConditionsConfig, DefinedSetConfig, DefinedSetInfo, MatchSetRef, NeighborSetData, PolicyInfo,
     PrefixMatch, PrefixSetData, StatementConfig, StatementInfo,
 };
-use ggrt::conf::bgp::{Afi, MatchSetRefConfig, PeerConfig as ConfPeerConfig, Safi};
+use ggrt::conf::bgp::{Afi, Asn, MatchSetRefConfig, PeerConfig as ConfPeerConfig, Safi};
 use std::fs;
 use std::net::Ipv4Addr;
 
@@ -772,7 +772,7 @@ async fn test_saved_names_load_back() {
     let client = &server1.client;
     let peer = ConfPeerConfig {
         name: "my peer".to_string(),
-        ..ConfPeerConfig::new(Ipv4Addr::new(10, 0, 0, 9).into(), 65009)
+        ..ConfPeerConfig::new(Ipv4Addr::new(10, 0, 0, 9).into(), Asn::new(65009).unwrap())
     };
     server1.bgp.add_peer(peer).await.unwrap();
     client

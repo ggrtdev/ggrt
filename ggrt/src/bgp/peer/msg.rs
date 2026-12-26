@@ -27,8 +27,7 @@ use crate::bgp::wire::msg_open_types::{
     AddPathMode, BgpCapabiltyCode, Capability, GracefulRestartFamily, LlgrEntry, OptionalParam,
 };
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
-use crate::conf::bgp::{HoldTime, LlgrConfig};
+use crate::conf::bgp::{Asn, HoldTime, LlgrConfig};
 use crate::telemetry::Unit;
 use std::io;
 use std::mem;
@@ -70,7 +69,7 @@ fn extended_next_hop_families() -> [AfiSafi; 1] {
 
 /// Build optional parameters for OPEN message.
 fn build_optional_params(
-    asn: u32,
+    asn: Asn,
     config: &PeerConfig,
     llgr: &Option<LlgrConfig>,
     restart_flags: RestartFlags,
@@ -167,10 +166,8 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
             BgpCapabiltyCode::RouteRefresh => {
                 capabilities.route_refresh = true;
             }
-            BgpCapabiltyCode::FourOctetAsn if cap.val.len() == 4 => {
-                // RFC 6793: 4-byte ASN value
-                let asn = u32::from_be_bytes([cap.val[0], cap.val[1], cap.val[2], cap.val[3]]);
-                capabilities.four_octet_asn = Some(asn);
+            BgpCapabiltyCode::FourOctetAsn => {
+                capabilities.four_octet_asn = cap.as_four_octet_asn();
             }
             BgpCapabiltyCode::GracefulRestart => {
                 // RFC 4724: Parse Graceful Restart capability
@@ -216,7 +213,7 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
 
 /// Create an OPEN message with all capabilities
 fn create_open_message(
-    asn: u32,
+    asn: Asn,
     hold_time: HoldTime,
     router_id: Ipv4Addr,
     config: &PeerConfig,
@@ -352,8 +349,8 @@ impl Peer {
         if let Some(expected_asn) = self.config.asn {
             if peer_asn != expected_asn {
                 warn!(peer_ip = %self.addr,
-                      expected_asn = expected_asn,
-                      received_asn = peer_asn,
+                      %expected_asn,
+                      received_asn = %peer_asn,
                       "rejecting session: peer ASN mismatch");
 
                 let notif = NotificationMessage::new(
@@ -409,10 +406,10 @@ impl Peer {
         // RFC 6793 Section 4.2.1: Peering between NEW and OLD speakers is only
         // possible if the NEW speaker has a two-octet AS number
         let local_asn = self.local_config.asn;
-        if local_asn > MAX_2BYTE_ASN && self.capabilities.four_octet_asn.is_none() {
+        if local_asn.as_u16().is_none() && self.capabilities.four_octet_asn.is_none() {
             // We have a large ASN but peer doesn't support 4-byte ASNs
             // This violates RFC 6793 - the session cannot function correctly
-            warn!(local_asn = local_asn,
+            warn!(%local_asn,
                   peer_ip = %self.addr,
                   "rejecting session: peer does not support 4-byte ASNs but local ASN exceeds 65535");
 
@@ -555,7 +552,7 @@ impl Peer {
         match message {
             BgpMessage::Open(open_msg) => {
                 self.statistics.open_received += 1;
-                info!(peer_ip = %self.addr, asn = open_msg.asn, hold_time = %open_msg.hold_time, "received OPEN from peer");
+                info!(peer_ip = %self.addr, asn = %open_msg.asn, hold_time = %open_msg.hold_time, "received OPEN from peer");
             }
             BgpMessage::Update(_) => {
                 self.statistics.update_received += 1;
@@ -783,7 +780,7 @@ mod tests {
     use thin_vec::{thin_vec, ThinVec};
 
     /// Our OPEN when we haven't restarted.
-    fn open_message(asn: u32, config: &PeerConfig, llgr: &Option<LlgrConfig>) -> OpenMessage {
+    fn open_message(asn: Asn, config: &PeerConfig, llgr: &Option<LlgrConfig>) -> OpenMessage {
         let router_id = Ipv4Addr::new(1, 1, 1, 1);
         let restart_flags = RestartFlags {
             restarting: false,
@@ -804,7 +801,7 @@ mod tests {
             origin: Origin::IGP,
             as_path: thin_vec![AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
-                asn_list: vec![65001],
+                asn_list: vec![Asn::new(65001).unwrap()],
             }],
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
             source: RouteSource::Local,
@@ -833,7 +830,7 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg = open_message(65001, &config, &None);
+        let open_msg = open_message(Asn::new(65001).unwrap(), &config, &None);
         let capabilities = extract_capabilities(&open_msg);
 
         // Check multiprotocol capabilities
@@ -849,7 +846,7 @@ mod tests {
         assert!(capabilities.route_refresh);
 
         // Check four-octet ASN capability
-        assert_eq!(capabilities.four_octet_asn, Some(65001));
+        assert_eq!(capabilities.four_octet_asn, Asn::new(65001));
 
         // Check graceful restart capability (enabled by default)
         assert!(capabilities.graceful_restart.is_some());
@@ -893,7 +890,7 @@ mod tests {
             };
             let router_id = Ipv4Addr::new(1, 1, 1, 1);
             let open_msg = create_open_message(
-                65001,
+                Asn::new(65001).unwrap(),
                 HoldTime::default(),
                 router_id,
                 &config,
@@ -937,7 +934,7 @@ mod tests {
                 ],
                 ..PeerConfig::default()
             };
-            let open_msg = open_message(65001, &config, &None);
+            let open_msg = open_message(Asn::new(65001).unwrap(), &config, &None);
             let caps = extract_capabilities(&open_msg);
             let add_path = caps
                 .add_path
@@ -1092,7 +1089,7 @@ mod tests {
         // GR is enabled by default
         assert!(config.graceful_restart.enabled);
 
-        let open_msg = open_message(65001, &config, &llgr);
+        let open_msg = open_message(Asn::new(65001).unwrap(), &config, &llgr);
 
         // Find LLGR capability (code 71) in OPEN
         let has_llgr = open_msg
@@ -1121,13 +1118,17 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg = open_message(4242423930, &config, &None);
+        let open_msg = open_message(Asn::new(4242423930).unwrap(), &config, &None);
 
         // Serialize and reparse.
         let bytes = open_msg.to_bytes();
         let parsed = OpenMessage::from_bytes(bytes).expect("encoded OPEN must reparse");
 
-        assert_eq!(parsed.asn, 4242423930, "AS4 must survive roundtrip");
+        assert_eq!(
+            parsed.asn,
+            Asn::new(4242423930).unwrap(),
+            "AS4 must survive roundtrip"
+        );
         assert_eq!(parsed.hold_time, open_msg.hold_time);
         assert_eq!(parsed.bgp_identifier, open_msg.bgp_identifier);
         assert_eq!(parsed.optional_params, open_msg.optional_params);
@@ -1143,7 +1144,7 @@ mod tests {
         assert!(caps.route_refresh);
         assert!(caps.enhanced_route_refresh);
         assert!(caps.graceful_restart.is_some());
-        assert_eq!(caps.four_octet_asn, Some(4242423930));
+        assert_eq!(caps.four_octet_asn, Asn::new(4242423930));
     }
 
     /// RFC 5492: "a BGP speaker MUST be prepared to receive an OPEN message
@@ -1152,7 +1153,7 @@ mod tests {
     fn test_extract_capabilities_split_params() {
         let open_msg = OpenMessage {
             version: 4,
-            asn: 65001,
+            asn: Asn::new(65001).unwrap(),
             hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(1, 1, 1, 1)),
             optional_params_len: 0,
@@ -1161,7 +1162,9 @@ mod tests {
                     &AfiSafi::new(Afi::Ipv4, Safi::Unicast),
                 )]),
                 OptionalParam::from_capabilities(vec![Capability::new_route_refresh()]),
-                OptionalParam::from_capabilities(vec![Capability::new_four_octet_asn(65001)]),
+                OptionalParam::from_capabilities(vec![Capability::new_four_octet_asn(
+                    Asn::new(65001).unwrap(),
+                )]),
                 OptionalParam::from_capabilities(vec![Capability::new_add_path(&[(
                     AfiSafi::new(Afi::Ipv4, Safi::Unicast),
                     AddPathMode::Both,
@@ -1178,7 +1181,7 @@ mod tests {
             .multiprotocol
             .contains(&AfiSafi::new(Afi::Ipv4, Safi::Unicast)));
         assert!(caps.route_refresh);
-        assert_eq!(caps.four_octet_asn, Some(65001));
+        assert_eq!(caps.four_octet_asn, Asn::new(65001));
         assert_eq!(
             caps.add_path.unwrap().entries,
             vec![
@@ -1200,7 +1203,7 @@ mod tests {
         }]);
         let open_msg = OpenMessage {
             version: 4,
-            asn: 65002,
+            asn: Asn::new(65002).unwrap(),
             hold_time: HoldTime::default(),
             bgp_identifier: u32::from(Ipv4Addr::new(2, 2, 2, 2)),
             optional_params_len: 0,
@@ -1220,7 +1223,7 @@ mod tests {
         // Empty afi_safis: implicit IPv4 Unicast default only.
         let config = PeerConfig::default();
         assert!(config.afi_safis.is_empty());
-        let open_msg = open_message(65001, &config, &None);
+        let open_msg = open_message(Asn::new(65001).unwrap(), &config, &None);
         let caps = extract_capabilities(&open_msg);
         assert_eq!(caps.multiprotocol.len(), 1);
         assert!(caps.multiprotocol.contains(&ipv4_unicast));
@@ -1234,7 +1237,7 @@ mod tests {
             ],
             ..PeerConfig::default()
         };
-        let open_msg = open_message(65001, &config, &None);
+        let open_msg = open_message(Asn::new(65001).unwrap(), &config, &None);
         let caps = extract_capabilities(&open_msg);
         assert_eq!(caps.multiprotocol.len(), 3);
         assert!(caps.multiprotocol.contains(&ipv4_unicast));
@@ -1265,7 +1268,7 @@ mod tests {
                 afi_safis,
                 ..PeerConfig::default()
             };
-            let open_msg = open_message(65001, &config, &None);
+            let open_msg = open_message(Asn::new(65001).unwrap(), &config, &None);
             let advertised = open_msg
                 .optional_params
                 .iter()

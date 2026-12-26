@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::conf::bgp::Asn;
 use std::net::IpAddr;
 use std::time::SystemTime;
 
@@ -122,7 +123,7 @@ pub struct PeerHeader {
     pub peer_distinguisher: PeerDistinguisher,
     pub peer_flags: u8,
     pub peer_addr: IpAddr,
-    pub peer_as: u32,
+    pub peer_as: Asn,
     pub peer_bgp_id: u32,
     pub timestamp_seconds: u32,
     pub timestamp_microseconds: u32,
@@ -136,7 +137,7 @@ impl PeerHeader {
     pub fn new(
         peer_distinguisher: PeerDistinguisher,
         peer_addr: IpAddr,
-        peer_as: u32,
+        peer_as: Asn,
         peer_bgp_id: u32,
         post_policy: bool,
         use_4byte_asn: bool,
@@ -174,7 +175,7 @@ impl PeerHeader {
         bytes.extend_from_slice(&encode_ip_addr(self.peer_addr));
 
         // Peer AS (4 bytes)
-        bytes.extend_from_slice(&self.peer_as.to_be_bytes());
+        bytes.extend_from_slice(&self.peer_as.get().to_be_bytes());
 
         // Peer BGP ID (4 bytes)
         bytes.extend_from_slice(&self.peer_bgp_id.to_be_bytes());
@@ -209,7 +210,7 @@ pub(super) fn test_peer_header() -> PeerHeader {
     PeerHeader::new(
         PeerDistinguisher::Global,
         "192.0.2.1".parse().unwrap(),
-        65001,
+        Asn::new(65001).unwrap(),
         0x01010101,
         false,
         true,
@@ -274,7 +275,7 @@ mod tests {
             let header = PeerHeader::new(
                 dist,
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                65001,
+                Asn::new(65001).unwrap(),
                 0x01010101,
                 false,
                 false,
@@ -296,7 +297,7 @@ mod tests {
         let header_with_time = PeerHeader::new(
             PeerDistinguisher::Global,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
+            Asn::new(65001).unwrap(),
             0x01010101,
             false,
             false,
@@ -308,7 +309,7 @@ mod tests {
         let header_without_time = PeerHeader::new(
             PeerDistinguisher::Global,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
+            Asn::new(65001).unwrap(),
             0x01010101,
             false,
             false,
@@ -381,7 +382,7 @@ mod tests {
             let header = PeerHeader::new(
                 PeerDistinguisher::Global,
                 addr,
-                65001,
+                Asn::new(65001).unwrap(),
                 0x01010101,
                 post_policy,
                 use_4byte_asn,

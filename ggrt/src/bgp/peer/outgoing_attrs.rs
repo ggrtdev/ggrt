@@ -23,6 +23,7 @@ use crate::bgp::wire::comm_ext::{
 };
 use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathAttribute};
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
 use thin_vec::{thin_vec, ThinVec};
@@ -65,7 +66,7 @@ pub fn build_export_as_path(path: &Path, ctx: &PeerExportContext) -> ThinVec<AsP
 
 /// Prepend local ASN to AS_PATH for eBGP export
 /// RFC 4271: Prepend to existing AS_SEQUENCE or create new segment
-fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: u32) -> ThinVec<AsPathSegment> {
+fn prepend_local_asn(as_path: &[AsPathSegment], local_asn: Asn) -> ThinVec<AsPathSegment> {
     let mut new_segments = ThinVec::new();
 
     if let Some(first) = as_path.first() {
@@ -436,8 +437,8 @@ mod tests {
             name: &'static str,
             path_as_path: Vec<AsPathSegment>,
             path_source: RouteSource,
-            local_asn: u32,
-            peer_asn: u32,
+            local_asn: Asn,
+            peer_asn: Asn,
             rs_client: bool,
             expected_as_path: Vec<Vec<u32>>, // List of ASN sequences
         }
@@ -447,8 +448,8 @@ mod tests {
                 name: "local route to eBGP: prepend local ASN",
                 path_as_path: vec![],
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_as_path: vec![vec![65000]],
             },
@@ -456,8 +457,8 @@ mod tests {
                 name: "local route to iBGP: empty AS_PATH",
                 path_as_path: vec![],
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 expected_as_path: vec![],
             },
@@ -465,11 +466,11 @@ mod tests {
                 name: "learned route to eBGP: prepend local ASN",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 }],
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_as_path: vec![vec![65000, 65001, 65002]],
             },
@@ -477,11 +478,11 @@ mod tests {
                 name: "learned route to iBGP: preserve AS_PATH",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65003],
+                    asn_list: vec![Asn::new(65003).unwrap()],
                 }],
                 path_source: ibgp_source(test_ip(2), test_bgp_id(2)),
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 expected_as_path: vec![vec![65003]],
             },
@@ -489,11 +490,11 @@ mod tests {
                 name: "RS client: preserve AS_PATH (no prepending)",
                 path_as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 }],
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65003,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65003).unwrap(),
                 rs_client: true,
                 expected_as_path: vec![vec![65001, 65002]],
             },
@@ -501,8 +502,8 @@ mod tests {
                 name: "RS client with local route: preserve AS_PATH",
                 path_as_path: vec![],
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 expected_as_path: vec![],
             },
@@ -524,9 +525,10 @@ mod tests {
             );
             let result = build_export_as_path(&path, &ctx);
 
-            // Convert result to Vec<Vec<u32>> for easier comparison
-            let result_asns: Vec<Vec<u32>> =
-                result.iter().map(|seg| seg.asn_list.clone()).collect();
+            let result_asns: Vec<Vec<u32>> = result
+                .iter()
+                .map(|seg| seg.asn_list.iter().map(|asn| asn.get()).collect())
+                .collect();
 
             assert_eq!(
                 result_asns, test_case.expected_as_path,
@@ -544,24 +546,48 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65003, 65004, 65005],
+                    asn_list: vec![
+                        Asn::new(65003).unwrap(),
+                        Asn::new(65004).unwrap(),
+                        Asn::new(65005).unwrap(),
+                    ],
                 },
             ],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
         );
 
         // Export to eBGP peer should prepend local ASN and preserve AS_SET
-        let ctx = make_peer_export_ctx(65000, 65100, false, false, false);
+        let ctx = make_peer_export_ctx(
+            Asn::new(65000).unwrap(),
+            Asn::new(65100).unwrap(),
+            false,
+            false,
+            false,
+        );
         let result = build_export_as_path(&path_with_as_set, &ctx);
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
-        assert_eq!(result[0].asn_list, vec![65000, 65001, 65002]);
+        assert_eq!(
+            result[0].asn_list,
+            vec![
+                Asn::new(65000).unwrap(),
+                Asn::new(65001).unwrap(),
+                Asn::new(65002).unwrap()
+            ]
+        );
         assert_eq!(result[1].segment_type, AsPathSegmentType::AsSet);
-        assert_eq!(result[1].asn_list, vec![65003, 65004, 65005]);
+        assert_eq!(
+            result[1].asn_list,
+            vec![
+                Asn::new(65003).unwrap(),
+                Asn::new(65004).unwrap(),
+                Asn::new(65005).unwrap()
+            ]
+        );
     }
 
     #[test]
@@ -572,26 +598,35 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65003],
+                    asn_list: vec![Asn::new(65003).unwrap()],
                 },
             ],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
         );
 
         // Export to eBGP should create new AS_SEQUENCE segment for local ASN
-        let ctx = make_peer_export_ctx(65000, 65100, false, false, false);
+        let ctx = make_peer_export_ctx(
+            Asn::new(65000).unwrap(),
+            Asn::new(65100).unwrap(),
+            false,
+            false,
+            false,
+        );
         let result = build_export_as_path(&path_starting_with_as_set, &ctx);
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
-        assert_eq!(result[0].asn_list, vec![65000]);
+        assert_eq!(result[0].asn_list, vec![Asn::new(65000).unwrap()]);
         assert_eq!(result[1].segment_type, AsPathSegmentType::AsSet);
-        assert_eq!(result[1].asn_list, vec![65001, 65002]);
+        assert_eq!(
+            result[1].asn_list,
+            vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()]
+        );
         assert_eq!(result[2].segment_type, AsPathSegmentType::AsSequence);
-        assert_eq!(result[2].asn_list, vec![65003]);
+        assert_eq!(result[2].asn_list, vec![Asn::new(65003).unwrap()]);
     }
 
     #[test]
@@ -602,24 +637,44 @@ mod tests {
             vec![
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
                 },
                 AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65003, 65004, 65005],
+                    asn_list: vec![
+                        Asn::new(65003).unwrap(),
+                        Asn::new(65004).unwrap(),
+                        Asn::new(65005).unwrap(),
+                    ],
                 },
             ],
             NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
         );
 
         // Export to iBGP peer should preserve AS_PATH unchanged
-        let ctx = make_peer_export_ctx(65000, 65000, false, false, false);
+        let ctx = make_peer_export_ctx(
+            Asn::new(65000).unwrap(),
+            Asn::new(65000).unwrap(),
+            false,
+            false,
+            false,
+        );
         let result = build_export_as_path(&path_with_as_set, &ctx);
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].segment_type, AsPathSegmentType::AsSequence);
-        assert_eq!(result[0].asn_list, vec![65001, 65002]);
+        assert_eq!(
+            result[0].asn_list,
+            vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()]
+        );
         assert_eq!(result[1].segment_type, AsPathSegmentType::AsSet);
-        assert_eq!(result[1].asn_list, vec![65003, 65004, 65005]);
+        assert_eq!(
+            result[1].asn_list,
+            vec![
+                Asn::new(65003).unwrap(),
+                Asn::new(65004).unwrap(),
+                Asn::new(65005).unwrap()
+            ]
+        );
     }
 
     #[test]
@@ -683,8 +738,8 @@ mod tests {
             name: &'static str,
             path_next_hop: NextHopAddr,
             path_source: RouteSource,
-            local_asn: u32,
-            peer_asn: u32,
+            local_asn: Asn,
+            peer_asn: Asn,
             rs_client: bool,
             next_hop_self: bool,
             expected: NextHopAddr,
@@ -695,8 +750,8 @@ mod tests {
                 name: "iBGP: local route with unspecified NH -> set to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -705,8 +760,8 @@ mod tests {
                 name: "iBGP: local route with explicit NH -> preserve",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
@@ -715,8 +770,8 @@ mod tests {
                 name: "iBGP: learned route -> preserve NH",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1)),
                 path_source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 2, 1)),
@@ -725,8 +780,8 @@ mod tests {
                 name: "eBGP: local route with unspecified NH -> set to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -735,8 +790,8 @@ mod tests {
                 name: "eBGP: local route with explicit NH -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -745,8 +800,8 @@ mod tests {
                 name: "eBGP: learned route -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -755,8 +810,8 @@ mod tests {
                 name: "RS client: preserve original NH",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 next_hop_self: false,
                 expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 3, 1)),
@@ -765,8 +820,8 @@ mod tests {
                 name: "iBGP + next_hop_self: learned route -> rewrite to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 9, 1)),
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -780,8 +835,8 @@ mod tests {
                     rr_client: true,
                     multihop: true,
                 },
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 expected: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 4, 1)),
@@ -790,8 +845,8 @@ mod tests {
                 name: "iBGP + next_hop_self: local route with unspecified NH -> set to local",
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
                 path_source: RouteSource::Local,
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 expected: NextHopAddr::Ipv4(router_id),
@@ -835,7 +890,7 @@ mod tests {
         struct TestCase {
             name: &'static str,
             path_source: RouteSource,
-            peer_asn: u32,
+            peer_asn: Asn,
             next_hop_self: bool,
             expected: NextHopAddr,
         }
@@ -844,14 +899,14 @@ mod tests {
             TestCase {
                 name: "eBGP -> local",
                 path_source: RouteSource::Local,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 expected: local,
             },
             TestCase {
                 name: "next_hop_self: eBGP-learned -> local",
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: true,
                 expected: local,
             },
@@ -863,7 +918,7 @@ mod tests {
                     rr_client: true,
                     multihop: true,
                 },
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: true,
                 expected: path_nh,
             },
@@ -872,7 +927,7 @@ mod tests {
         for test_case in test_cases {
             let path = make_path(test_case.path_source, vec![], path_nh);
             let ctx = make_peer_export_ctx(
-                65000,
+                Asn::new(65000).unwrap(),
                 test_case.peer_asn,
                 false,
                 test_case.next_hop_self,
@@ -896,7 +951,7 @@ mod tests {
             prefix: &'static str,
             path_source: RouteSource,
             path_next_hop: NextHopAddr,
-            peer_asn: u32,
+            peer_asn: Asn,
             rs_client: bool,
             next_hop_self: bool,
             local_next_hop: &'static str,
@@ -911,7 +966,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 local_next_hop: "2001:db8::1",
@@ -923,7 +978,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 local_next_hop: "1.1.1.1",
@@ -935,7 +990,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v4_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 local_next_hop: "2001:db8::1",
@@ -947,7 +1002,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v4_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: true,
                 local_next_hop: "2001:db8::1",
@@ -959,7 +1014,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "2001:db8::1",
@@ -971,7 +1026,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "2001:db8::1",
@@ -983,7 +1038,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "2001:db8::1",
@@ -995,7 +1050,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "1.1.1.1",
@@ -1007,7 +1062,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "1.1.1.1",
@@ -1019,7 +1074,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ibgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "1.1.1.1",
@@ -1031,7 +1086,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: RouteSource::Local,
                 path_next_hop: NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 next_hop_self: false,
                 local_next_hop: "2001:db8::1",
@@ -1043,7 +1098,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 next_hop_self: false,
                 local_next_hop: "1.1.1.1",
@@ -1055,7 +1110,7 @@ mod tests {
                 prefix: "10.0.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 next_hop_self: false,
                 local_next_hop: "1.1.1.1",
@@ -1069,7 +1124,7 @@ mod tests {
             let prefix = RouteKey::Prefix(test_case.prefix.parse().unwrap());
             let path = make_path(test_case.path_source, vec![], test_case.path_next_hop);
             let mut ctx = make_peer_export_ctx(
-                65000,
+                Asn::new(65000).unwrap(),
                 test_case.peer_asn,
                 test_case.rs_client,
                 test_case.next_hop_self,
@@ -1107,7 +1162,7 @@ mod tests {
             prefix: &'static str,
             path_source: RouteSource,
             path_next_hop: NextHopAddr,
-            peer_asn: u32,
+            peer_asn: Asn,
             next_hop_self: bool,
             // Address of the other family found on the session's interface
             interface_addr: bool,
@@ -1122,7 +1177,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: path_v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1134,7 +1189,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: path_v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: false,
                 extended_next_hop: false,
@@ -1146,7 +1201,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: path_v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: true,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1158,7 +1213,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: path_v6_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1170,7 +1225,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: RouteSource::Local,
                 path_next_hop: NextHopAddr::Ipv6(Ipv6Addr::UNSPECIFIED),
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1182,7 +1237,7 @@ mod tests {
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: path_v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: true,
@@ -1194,7 +1249,7 @@ mod tests {
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: path_v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1206,7 +1261,7 @@ mod tests {
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: path_v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: false,
                 extended_next_hop: false,
@@ -1218,7 +1273,7 @@ mod tests {
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: path_v4_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: true,
@@ -1230,7 +1285,7 @@ mod tests {
                 prefix: "10.1.0.0/24",
                 path_source: ebgp_learned,
                 path_next_hop: path_v4_nh,
-                peer_asn: 65000,
+                peer_asn: Asn::new(65000).unwrap(),
                 next_hop_self: true,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1242,7 +1297,7 @@ mod tests {
                 prefix: "2001:db8:1::/48",
                 path_source: ebgp_learned,
                 path_next_hop: path_v6_nh,
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 next_hop_self: false,
                 interface_addr: true,
                 extended_next_hop: false,
@@ -1255,7 +1310,7 @@ mod tests {
             let prefix = RouteKey::Prefix(test_case.prefix.parse().unwrap());
             let path = make_path(test_case.path_source, vec![], test_case.path_next_hop);
             let mut ctx = make_peer_export_ctx(
-                65000,
+                Asn::new(65000).unwrap(),
                 test_case.peer_asn,
                 false,
                 test_case.next_hop_self,
@@ -1301,11 +1356,23 @@ mod tests {
         });
 
         // iBGP: include LOCAL_PREF
-        let ctx_ibgp = make_peer_export_ctx(65001, 65001, false, false, false);
+        let ctx_ibgp = make_peer_export_ctx(
+            Asn::new(65001).unwrap(),
+            Asn::new(65001).unwrap(),
+            false,
+            false,
+            false,
+        );
         assert_eq!(build_export_local_pref(&path, &ctx_ibgp), Some(200));
 
         // eBGP: MUST NOT include LOCAL_PREF
-        let ctx_ebgp = make_peer_export_ctx(65001, 65002, false, false, false);
+        let ctx_ebgp = make_peer_export_ctx(
+            Asn::new(65001).unwrap(),
+            Asn::new(65002).unwrap(),
+            false,
+            false,
+            false,
+        );
         assert_eq!(build_export_local_pref(&path, &ctx_ebgp), None);
     }
 
@@ -1315,8 +1382,8 @@ mod tests {
             name: &'static str,
             as_path: Vec<AsPathSegment>,
             source: RouteSource,
-            local_asn: u32,
-            peer_asn: u32,
+            local_asn: Asn,
+            peer_asn: Asn,
             rs_client: bool,
             expected_med: Option<u32>,
         }
@@ -1327,8 +1394,8 @@ mod tests {
                 name: "local route to iBGP",
                 as_path: vec![],
                 source: RouteSource::Local,
-                local_asn: 65001,
-                peer_asn: 65001,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1336,8 +1403,8 @@ mod tests {
                 name: "local route to eBGP",
                 as_path: vec![],
                 source: RouteSource::Local,
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1345,8 +1412,8 @@ mod tests {
                 name: "local route to RS client",
                 as_path: vec![],
                 source: RouteSource::Local,
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: true,
                 expected_med: Some(50),
             },
@@ -1355,11 +1422,11 @@ mod tests {
                 name: "local route with non-empty AS_PATH to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65099], // Different from local_asn
+                    asn_list: vec![Asn::new(65099).unwrap()], // Different from local_asn
                 }],
                 source: RouteSource::Local,
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: false,
                 expected_med: Some(50), // Should send MED because source=Local
             },
@@ -1368,11 +1435,11 @@ mod tests {
                 name: "route from our AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65001,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1380,11 +1447,11 @@ mod tests {
                 name: "route from our AS to eBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001],
+                    asn_list: vec![Asn::new(65001).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1393,11 +1460,11 @@ mod tests {
                 name: "route from external AS to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65000],
+                    asn_list: vec![Asn::new(65000).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65001,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1405,11 +1472,11 @@ mod tests {
                 name: "route from external AS to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65000],
+                    asn_list: vec![Asn::new(65000).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: false,
                 expected_med: None,
             },
@@ -1418,11 +1485,11 @@ mod tests {
                 name: "AS_SET as first segment to eBGP (must strip MED)",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65001, 65003],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65003).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: false,
                 expected_med: None,
             },
@@ -1430,11 +1497,11 @@ mod tests {
                 name: "AS_SET as first segment to iBGP",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![65001, 65003],
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65003).unwrap()],
                 }],
                 source: ibgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65001,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_med: Some(50),
             },
@@ -1443,11 +1510,11 @@ mod tests {
                 name: "RS client always preserves MED",
                 as_path: vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65000],
+                    asn_list: vec![Asn::new(65000).unwrap()],
                 }],
                 source: ebgp_source(test_ip(1), test_bgp_id(1)),
-                local_asn: 65001,
-                peer_asn: 65002,
+                local_asn: Asn::new(65001).unwrap(),
+                peer_asn: Asn::new(65002).unwrap(),
                 rs_client: true,
                 expected_med: Some(50),
             },
@@ -1499,8 +1566,8 @@ mod tests {
 
         struct TestCase {
             name: &'static str,
-            local_asn: u32,
-            peer_asn: u32,
+            local_asn: Asn,
+            peer_asn: Asn,
             rs_client: bool,
             send_rpki_community: bool,
             rpki_state: RpkiValidation,
@@ -1511,8 +1578,8 @@ mod tests {
         let test_cases = vec![
             TestCase {
                 name: "eBGP filters non-transitive",
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 send_rpki_community: false,
                 rpki_state: RpkiValidation::NotFound,
@@ -1521,8 +1588,8 @@ mod tests {
             },
             TestCase {
                 name: "iBGP keeps all",
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 send_rpki_community: false,
                 rpki_state: RpkiValidation::NotFound,
@@ -1531,8 +1598,8 @@ mod tests {
             },
             TestCase {
                 name: "RS client preserves all (including non-transitive)",
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 send_rpki_community: false,
                 rpki_state: RpkiValidation::NotFound,
@@ -1541,8 +1608,8 @@ mod tests {
             },
             TestCase {
                 name: "iBGP send_rpki_community attaches RPKI state",
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 send_rpki_community: true,
                 rpki_state: RpkiValidation::Valid,
@@ -1551,8 +1618,8 @@ mod tests {
             },
             TestCase {
                 name: "iBGP send_rpki_community replaces existing RPKI state",
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 send_rpki_community: true,
                 rpki_state: RpkiValidation::NotFound,
@@ -1561,8 +1628,8 @@ mod tests {
             },
             TestCase {
                 name: "eBGP send_rpki_community does not attach (non-transitive)",
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 send_rpki_community: true,
                 rpki_state: RpkiValidation::Valid,
@@ -1630,8 +1697,8 @@ mod tests {
 
         struct TestCase {
             name: &'static str,
-            local_asn: u32,
-            peer_asn: u32,
+            local_asn: Asn,
+            peer_asn: Asn,
             rs_client: bool,
             expected_count: usize,
         }
@@ -1639,22 +1706,22 @@ mod tests {
         let test_cases = vec![
             TestCase {
                 name: "eBGP filters non-transitive unknown attrs",
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: false,
                 expected_count: 1, // transitive only
             },
             TestCase {
                 name: "iBGP filters non-transitive unknown attrs",
-                local_asn: 65000,
-                peer_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65000).unwrap(),
                 rs_client: false,
                 expected_count: 1, // transitive only
             },
             TestCase {
                 name: "RS client preserves all unknown attrs (RFC 7947 Section 2.2)",
-                local_asn: 65000,
-                peer_asn: 65001,
+                local_asn: Asn::new(65000).unwrap(),
+                peer_asn: Asn::new(65001).unwrap(),
                 rs_client: true,
                 expected_count: 2,
             },
@@ -1717,7 +1784,13 @@ mod tests {
                 attrs.extended_communities = thin_vec![route_target, from_encapsulation(7)]
             });
 
-            let mut ctx = make_peer_export_ctx(local_asn, peer_asn, rs_client, false, false);
+            let mut ctx = make_peer_export_ctx(
+                Asn::new(local_asn).unwrap(),
+                Asn::new(peer_asn).unwrap(),
+                rs_client,
+                false,
+                false,
+            );
             ctx.tunnel_encap_send = tunnel_encap_send;
             let route_key = RouteKey::Prefix(IpNetwork::V4(Ipv4Net {
                 addr: Ipv4Addr::new(10, 1, 0, 0),
@@ -1756,8 +1829,8 @@ mod tests {
             peer_addr: test_ip(2),
             peer_tx: &tokio::sync::mpsc::unbounded_channel().0,
             session_num: SessionNum::NONE,
-            local_asn: 65000,
-            peer_asn: 65000,
+            local_asn: Asn::new(65000).unwrap(),
+            peer_asn: Asn::new(65000).unwrap(),
             local_ipv4: Some(Ipv4Addr::new(1, 1, 1, 1)),
             local_ipv6: None,
             local_link_local: None,
@@ -1865,7 +1938,13 @@ mod tests {
 
         for test_case in test_cases {
             let path = make_path(test_case.input_communities);
-            let mut ctx = make_peer_export_ctx(65001, 65002, false, false, false);
+            let mut ctx = make_peer_export_ctx(
+                Asn::new(65001).unwrap(),
+                Asn::new(65002).unwrap(),
+                false,
+                false,
+                false,
+            );
             ctx.graceful_shutdown = test_case.graceful_shutdown;
             let result = build_export_comms(&path, &ctx);
             assert_eq!(

@@ -14,6 +14,7 @@
 
 //! `originate` lines: static routes.
 
+use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{expect_word, parse_err, peek_kind, ParseError, Token, TokenKind};
 use crate::conf::lang_bgp::{parse_list, quote_word};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ pub struct OriginateRoute {
     pub local_pref: Option<u32>,
     pub atomic_aggregate: bool,
     /// ASN and address.
-    pub aggregator: Option<(u32, Ipv4Addr)>,
+    pub aggregator: Option<(Asn, Ipv4Addr)>,
     /// Kept as text, e.g. `65000:100`.
     pub communities: Vec<String>,
     /// Kept as text, e.g. `rt:65000:1` or `0x...`.
@@ -61,7 +62,7 @@ pub enum RouteOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsSegment {
     pub segment_type: AsSegmentType,
-    pub asns: Vec<u32>,
+    pub asns: Vec<Asn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +200,7 @@ fn parse_as_path(text: &str) -> Result<Vec<AsSegment>, String> {
                 digits.push(digit);
                 chars.next();
             }
-            let asn: u32 = digits.parse().map_err(|_| invalid("ASN out of range"))?;
+            let asn: Asn = digits.parse().map_err(|_| invalid("ASN out of range"))?;
             let in_sequence = open.is_none()
                 && segments
                     .last()
@@ -222,7 +223,7 @@ fn parse_as_path(text: &str) -> Result<Vec<AsSegment>, String> {
 }
 
 /// `<asn>:<ipv4>`.
-fn parse_aggregator(value: &str) -> Option<(u32, Ipv4Addr)> {
+fn parse_aggregator(value: &str) -> Option<(Asn, Ipv4Addr)> {
     let (asn, addr) = value.split_once(':')?;
     Some((asn.parse().ok()?, addr.parse().ok()?))
 }
@@ -359,7 +360,7 @@ service bgp {
     fn test_as_path_round_trip() {
         let seg = |segment_type, asns: &[u32]| AsSegment {
             segment_type,
-            asns: asns.to_vec(),
+            asns: asns.iter().map(|asn| Asn::new(*asn).unwrap()).collect(),
         };
         let cases = vec![
             ("", vec![]),

@@ -23,7 +23,7 @@ use ggrt::bgp::grpc::proto::{
     SessionConfig, SetPolicyAssignmentRequest, StatementConfig,
 };
 use ggrt::bgp::wire::msg_update_types::Origin;
-use ggrt::conf::bgp::{BgpConfig, HoldTime};
+use ggrt::conf::bgp::{Asn, BgpConfig, HoldTime};
 use ggrt::net::IpNetwork;
 use std::env;
 use std::error::Error;
@@ -219,7 +219,7 @@ impl BgpdProcess {
         let socket = runtime_dir.path().join("ggbgpd.sock");
 
         let config = BgpConfig {
-            asn: asn as u32,
+            asn: Asn::new(asn as u32).unwrap(),
             listen_addr: "127.0.0.1:0".to_string(),
             router_id,
             hold_time_secs: HoldTime::new(3600).unwrap(), // 1 hour for long-running load tests

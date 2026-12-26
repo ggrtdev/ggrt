@@ -21,6 +21,7 @@ use crate::bgp::policy::{AfiSafiPolicies, Policy};
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::{MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_open::OpenMessage;
+use crate::conf::bgp::Asn;
 use crate::krib::InterfaceIndex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -66,7 +67,7 @@ pub struct LocalNextHops {
 #[derive(Default)]
 pub struct ConnectionState {
     pub state: BgpState,
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     pub bgp_id: Option<u32>,
     pub conn_info: Option<ConnectionInfo>,
     /// None until the connection info arrives.
@@ -188,7 +189,7 @@ pub struct PeerInfo {
 /// Peer ASN and local address of a peer's last established session.
 #[derive(Clone, Copy)]
 pub struct LastSession {
-    pub asn: u32,
+    pub asn: Asn,
     pub local_addr: Option<IpAddr>,
 }
 
@@ -216,7 +217,7 @@ impl PeerInfo {
     }
 
     /// Peer ASN of the live session, else of the last established one.
-    pub fn last_known_asn(&self) -> Option<u32> {
+    pub fn last_known_asn(&self) -> Option<Asn> {
         self.conn
             .asn
             .or(self.last_session.map(|session| session.asn))

@@ -28,7 +28,7 @@ use crate::bgp::wire::comm_ext::is_rpki_state_comm;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_update::NextHopAddr;
-use crate::conf::bgp::{MaxPrefixAction, MaxPrefixSetting};
+use crate::conf::bgp::{Asn, MaxPrefixAction, MaxPrefixSetting};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -58,7 +58,7 @@ fn drop_unnegotiated_routes(
 
 /// RFC 4271 Section 6.3: Check first AS in path matches peer ASN. The path
 /// already has AS4_PATH merged (RFC 6793 Section 4.2.3). An empty path fails.
-fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
+fn check_first_as(path: &Path, peer_asn: Asn, peer_ip: IpAddr) -> bool {
     let leftmost_as = path
         .as_path()
         .first()
@@ -66,7 +66,7 @@ fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
     let Some(&leftmost_as) = leftmost_as else {
         warn!(
             %peer_ip,
-            peer_asn,
+            %peer_asn,
             "AS_PATH is empty, treat-as-withdraw per RFC 7606"
         );
         return false;
@@ -74,8 +74,8 @@ fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
     if leftmost_as != peer_asn {
         warn!(
             %peer_ip,
-            leftmost_as,
-            peer_asn,
+            %leftmost_as,
+            %peer_asn,
             "AS_PATH first AS does not match peer AS, treat-as-withdraw per RFC 7606"
         );
         return false;
@@ -86,8 +86,8 @@ fn check_first_as(path: &Path, peer_asn: u32, peer_ip: IpAddr) -> bool {
 /// Checks and edits applied to a peer's announcements before import policy.
 struct IngressChecks {
     peer_ip: IpAddr,
-    peer_asn: u32,
-    local_asn: u32,
+    peer_asn: Asn,
+    local_asn: Asn,
     local_addr: Option<IpAddr>,
     local_bgp_id: Ipv4Addr,
     cluster_id: Ipv4Addr,
@@ -180,7 +180,7 @@ fn is_nh_local(path: &Path, local_addr: Option<IpAddr>) -> bool {
 }
 
 /// RFC 4271 9.1.2: AS_PATH must not contain local ASN.
-fn has_as_path_loop(path: &Path, local_asn: u32) -> bool {
+fn has_as_path_loop(path: &Path, local_asn: Asn) -> bool {
     path.as_path()
         .iter()
         .any(|seg| seg.asn_list.contains(&local_asn))
@@ -198,13 +198,13 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
 /// import policies for the route's AFI/SAFI, then set default LOCAL_PREF.
 fn apply_import(
     vrp_table: &VrpTable,
-    local_asn: u32,
+    local_asn: Asn,
     import_policies: &AfiSafiPolicies,
     route_key: &RouteKey,
     path: &mut Path,
 ) -> bool {
     if let RouteKey::Prefix(prefix) = route_key {
-        let origin = path.origin_as().unwrap_or(local_asn);
+        let origin = path.origin_as().unwrap_or(local_asn.get());
         path.rpki_state = vrp_table.validate(*prefix, origin);
     }
     let policies = import_policies
@@ -547,31 +547,56 @@ mod tests {
             |attrs| attrs.cluster_list.push(Ipv4Addr::new(2, 2, 2, 2));
         let own_addr = IngressChecks {
             local_addr: Some("192.0.2.1".parse().unwrap()),
-            ..checks(65000, 100)
+            ..checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap())
         };
         let any_first_as = IngressChecks {
             enforce_first_as: false,
-            ..checks(65000, 300)
+            ..checks(Asn::new(65000).unwrap(), Asn::new(300).unwrap())
         };
 
         // (name, checks, change to the path, whether it is withdrawn)
         let cases = [
-            ("valid eBGP", checks(65000, 100), no_change, false),
-            ("wrong first AS", checks(65000, 300), no_change, true),
+            (
+                "valid eBGP",
+                checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
+                no_change,
+                false,
+            ),
+            (
+                "wrong first AS",
+                checks(Asn::new(65000).unwrap(), Asn::new(300).unwrap()),
+                no_change,
+                true,
+            ),
             ("first AS not enforced", any_first_as, no_change, false),
-            ("our AS in the path", checks(200, 100), no_change, true),
+            (
+                "our AS in the path",
+                checks(Asn::new(200).unwrap(), Asn::new(100).unwrap()),
+                no_change,
+                true,
+            ),
             ("our address as next hop", own_addr, no_change, true),
-            ("valid iBGP", checks(65000, 65000), no_change, false),
+            (
+                "valid iBGP",
+                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
+                no_change,
+                false,
+            ),
             (
                 "our originator ID",
-                checks(65000, 65000),
+                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
                 own_originator,
                 true,
             ),
-            ("our cluster ID", checks(65000, 65000), own_cluster, true),
+            (
+                "our cluster ID",
+                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
+                own_cluster,
+                true,
+            ),
             (
                 "eBGP originator ID",
-                checks(65000, 100),
+                checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
                 own_originator,
                 false,
             ),

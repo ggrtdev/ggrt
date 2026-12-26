@@ -15,6 +15,7 @@
 //! Peer config.
 
 use crate::conf::bgp_afi::{default_afi_safis, is_supported_family, Afi, AfiSafi, Safi};
+use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang;
 use crate::conf::lang::lines;
@@ -241,7 +242,7 @@ pub struct PeerConfig {
     pub add_path_receive: bool,
     /// Expected peer ASN. When set, OPEN messages with mismatched ASN are rejected.
     #[serde(default)]
-    pub asn: Option<u32>,
+    pub asn: Option<Asn>,
     /// Path to file containing TCP MD5 key (RFC 2385). File should be chmod 600.
     #[serde(default)]
     pub md5_key_file: Option<String>,
@@ -326,7 +327,7 @@ fn default_port() -> u16 {
 impl PeerConfig {
     /// A peer at `address` in `asn`, named after its address, with defaults
     /// for everything else.
-    pub fn new(addr: PeerAddr, asn: u32) -> Self {
+    pub fn new(addr: PeerAddr, asn: Asn) -> Self {
         PeerConfig {
             name: addr.to_string(),
             addr: Some(addr),
@@ -957,12 +958,12 @@ mod tests {
 
     #[test]
     fn test_per_family_max_prefix_round_trip() {
-        let mut config = BgpConfig::new(65001, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65001).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:179".parse().unwrap())
             .with_hold_time(HoldTime::new(90).unwrap());
         let mut peer = PeerConfig {
             addr: Some(Ipv4Addr::new(10, 0, 0, 1).into()),
-            asn: Some(65002),
+            asn: Asn::new(65002),
             ..Default::default()
         };
         peer.afi_safis.push(AfiSafiConfig {
@@ -1086,7 +1087,7 @@ mod tests {
         for (addr, local, valid) in cases {
             let peer = PeerConfig {
                 local_addr: Some(local.parse().unwrap()),
-                ..PeerConfig::new(addr.parse().unwrap(), 65001)
+                ..PeerConfig::new(addr.parse().unwrap(), Asn::new(65001).unwrap())
             };
             assert_eq!(peer.validate().is_ok(), valid, "{addr} {local}");
         }
@@ -1317,13 +1318,13 @@ mod tests {
 
     #[test]
     fn test_peer_same_session() {
-        let peer = PeerConfig::new("10.0.0.1".parse().unwrap(), 65001);
+        let peer = PeerConfig::new("10.0.0.1".parse().unwrap(), Asn::new(65001).unwrap());
         let renamed = PeerConfig {
             name: "spine1".into(),
             ..peer.clone()
         };
         let other_asn = PeerConfig {
-            asn: Some(65002),
+            asn: Asn::new(65002),
             ..peer.clone()
         };
         assert!(peer.same_session(&renamed));

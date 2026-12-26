@@ -534,6 +534,7 @@ impl Fsm {
 mod tests {
     use super::*;
     use crate::bgp::wire::msg_notification::{BgpError, MessageHeaderError, OpenMessageError};
+    use crate::conf::bgp::Asn;
 
     #[test]
     fn test_initial_state() {
@@ -576,10 +577,10 @@ mod tests {
 
         // OpenSent -> OpenConfirm
         fsm.handle_event(&FsmEvent::BgpOpenReceived(BgpOpenParams {
-            peer_asn: 65001,
+            peer_asn: Asn::new(65001).unwrap(),
             peer_hold_time: HoldTime::default(),
             peer_bgp_id: 0x02020202,
-            local_asn: 65000,
+            local_asn: Asn::new(65000).unwrap(),
             local_hold_time: HoldTime::default(),
             peer_capabilities: PeerCapabilities::default(),
         }));
@@ -660,10 +661,10 @@ mod tests {
             (
                 BgpState::Connect,
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                    peer_asn: 65001,
+                    peer_asn: Asn::new(65001).unwrap(),
                     peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
-                    local_asn: 65000,
+                    local_asn: Asn::new(65000).unwrap(),
                     local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
@@ -711,10 +712,10 @@ mod tests {
             (
                 BgpState::OpenSent,
                 FsmEvent::BgpOpenReceived(BgpOpenParams {
-                    peer_asn: 65001,
+                    peer_asn: Asn::new(65001).unwrap(),
                     peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
-                    local_asn: 65000,
+                    local_asn: Asn::new(65000).unwrap(),
                     local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
@@ -859,10 +860,10 @@ mod tests {
             (
                 BgpState::Established,
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                    peer_asn: 65001,
+                    peer_asn: Asn::new(65001).unwrap(),
                     peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
-                    local_asn: 65000,
+                    local_asn: Asn::new(65000).unwrap(),
                     local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
@@ -1000,10 +1001,10 @@ mod tests {
             (FsmEvent::TcpConnectionFails, 18),
             (
                 FsmEvent::BgpOpenReceived(BgpOpenParams {
-                    peer_asn: 65001,
+                    peer_asn: Asn::new(65001).unwrap(),
                     peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
-                    local_asn: 65000,
+                    local_asn: Asn::new(65000).unwrap(),
                     local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),
@@ -1011,10 +1012,10 @@ mod tests {
             ),
             (
                 FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                    peer_asn: 65001,
+                    peer_asn: Asn::new(65001).unwrap(),
                     peer_hold_time: HoldTime::default(),
                     peer_bgp_id: 0x02020202,
-                    local_asn: 65000,
+                    local_asn: Asn::new(65000).unwrap(),
                     local_hold_time: HoldTime::default(),
                     peer_capabilities: PeerCapabilities::default(),
                 }),

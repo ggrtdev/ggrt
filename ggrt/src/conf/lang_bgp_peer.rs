@@ -787,6 +787,7 @@ impl FamilyDirectiveKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::bgp::Asn;
     use crate::conf::lang::parse;
     use crate::conf::lang_bgp::tests::sample_for;
 
@@ -824,7 +825,7 @@ service bgp {
             .any(|setting| setting == &Setting::Address("fe80::ade0%peer1-us3".into())));
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(4242423914)));
+            .any(|setting| setting == &Setting::RemoteAs(Asn::new(4242423914).unwrap())));
         assert!(peer1
             .settings()
             .any(|setting| setting == &Setting::NextHopSelf(true)));

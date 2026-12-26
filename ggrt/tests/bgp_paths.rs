@@ -46,7 +46,7 @@ use ggrt::bgp::wire::comm_ext::*;
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Afi, AfiSafiConfig, Safi};
+use ggrt::conf::bgp::{Afi, AfiSafiConfig, Asn, Safi};
 use ggrt::net::IpNetwork;
 use std::net::Ipv4Addr;
 
@@ -1982,24 +1982,30 @@ async fn test_four_octet_asn_propagation() {
 
     // AS_PATH: large ASNs substituted with AS_TRANS
     let as_path = old_update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, AS_TRANS as u32]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(AS_TRANS as u32).unwrap()]
+    );
 
     // AS4_PATH: original large ASNs preserved
     let as4_path = old_update.as4_path().expect("UPDATE should have AS4_PATH");
-    assert_eq!(as4_path[0].asn_list, vec![65001, 4200000002]);
+    assert_eq!(
+        as4_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(4200000002).unwrap()]
+    );
 
     // AGGREGATOR: large ASN substituted with AS_TRANS
     let aggregator = old_update
         .aggregator()
         .expect("UPDATE should have AGGREGATOR");
-    assert_eq!(aggregator.asn, AS_TRANS as u32);
+    assert_eq!(aggregator.asn, Asn::new(AS_TRANS as u32).unwrap());
     assert_eq!(aggregator.ip_addr, aggregator_ip);
 
     // AS4_AGGREGATOR: original large ASN preserved
     let as4_aggregator = old_update
         .as4_aggregator()
         .expect("UPDATE should have AS4_AGGREGATOR");
-    assert_eq!(as4_aggregator.asn, aggregator_asn);
+    assert_eq!(as4_aggregator.asn, Asn::new(aggregator_asn).unwrap());
     assert_eq!(as4_aggregator.ip_addr, aggregator_ip);
 
     // Verify NEW speaker receives native 4-byte encoding
@@ -2007,10 +2013,13 @@ async fn test_four_octet_asn_propagation() {
 
     // AS_PATH: native 4-byte encoding (no AS_TRANS)
     let as_path = new_update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 4200000002]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(4200000002).unwrap()]
+    );
     for segment in &as_path {
         for asn in &segment.asn_list {
-            assert_ne!(*asn, AS_TRANS as u32);
+            assert_ne!(asn.get(), AS_TRANS as u32);
         }
     }
 
@@ -2021,7 +2030,7 @@ async fn test_four_octet_asn_propagation() {
     let aggregator = new_update
         .aggregator()
         .expect("UPDATE should have AGGREGATOR");
-    assert_eq!(aggregator.asn, aggregator_asn);
+    assert_eq!(aggregator.asn, Asn::new(aggregator_asn).unwrap());
     assert_eq!(aggregator.ip_addr, aggregator_ip);
 
     // AS4_AGGREGATOR: not present (only used for OLD speakers)
@@ -2100,7 +2109,14 @@ async fn test_four_octet_asn_malformed_as4_path() {
 
     // AS_PATH: server AS prepended + AS_TRANS remains (malformed AS4_PATH was discarded)
     let as_path = update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 65002, AS_TRANS as u32]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![
+            Asn::new(65001).unwrap(),
+            Asn::new(65002).unwrap(),
+            Asn::new(AS_TRANS as u32).unwrap()
+        ]
+    );
 
     // AS4_PATH: discarded (was malformed - longer than AS_PATH)
     assert!(update.as4_path().is_none());
@@ -2162,7 +2178,10 @@ async fn test_four_octet_asn_malformed_as4_aggregator() {
 
     // AS_PATH: server AS prepended to original path
     let as_path = update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(as_path[0].asn_list, vec![65001, 65002]);
+    assert_eq!(
+        as_path[0].asn_list,
+        vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()]
+    );
 
     // AS4_AGGREGATOR: discarded (was malformed - wrong length)
     assert!(update.as4_aggregator().is_none());

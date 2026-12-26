@@ -18,6 +18,7 @@ use super::mp::{Afi, Safi};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::tunnel::TunnelEncap;
 use super::utils::ParserError;
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -153,9 +154,7 @@ pub mod attr_type_code {
     pub const LARGE_COMMUNITIES: u8 = 32;
 }
 
-// RFC 6793: AS_TRANS and 4-byte ASN constants
-pub const AS_TRANS: u16 = 23456;
-pub const MAX_2BYTE_ASN: u32 = 65535;
+pub use crate::conf::bgp::AS_TRANS;
 
 /// ADD-PATH Path Identifier (RFC 7911 Section 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -432,7 +431,7 @@ impl TryFrom<u8> for Origin {
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct AsPathSegment {
     pub segment_type: AsPathSegmentType,
-    pub asn_list: Vec<u32>,
+    pub asn_list: Vec<Asn>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
@@ -525,7 +524,7 @@ pub struct AsPath {
 impl AsPath {
     /// Returns the leftmost AS in the AS_PATH (first AS of the first segment).
     /// Per RFC 4271, this is the AS that most recently added itself to the path.
-    pub fn leftmost_as(&self) -> Option<u32> {
+    pub fn leftmost_as(&self) -> Option<Asn> {
         self.segments
             .first()
             .and_then(|seg| seg.asn_list.first().copied())
@@ -534,7 +533,7 @@ impl AsPath {
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]
 pub struct Aggregator {
-    pub asn: u32,
+    pub asn: Asn,
     pub ip_addr: Ipv4Addr, // IPv4 only (RFC 4271)
 }
 
@@ -549,14 +548,14 @@ mod tests {
             (
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![100, 200],
+                    asn_list: vec![Asn::new(100).unwrap(), Asn::new(200).unwrap()],
                 }],
                 Some(100),
             ),
             (
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![300, 400],
+                    asn_list: vec![Asn::new(300).unwrap(), Asn::new(400).unwrap()],
                 }],
                 Some(300),
             ),
@@ -564,11 +563,11 @@ mod tests {
                 vec![
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![500],
+                        asn_list: vec![Asn::new(500).unwrap()],
                     },
                     AsPathSegment {
                         segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![600],
+                        asn_list: vec![Asn::new(600).unwrap()],
                     },
                 ],
                 Some(500),
@@ -577,7 +576,7 @@ mod tests {
 
         for (segments, expected) in test_cases {
             let as_path = AsPath { segments };
-            assert_eq!(as_path.leftmost_as(), expected);
+            assert_eq!(as_path.leftmost_as().map(Asn::get), expected);
         }
     }
 }

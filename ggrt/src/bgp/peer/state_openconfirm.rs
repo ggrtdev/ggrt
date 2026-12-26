@@ -127,7 +127,7 @@ mod tests {
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
-    use crate::conf::bgp::HoldTime;
+    use crate::conf::bgp::{Asn, HoldTime};
     use std::collections::{HashMap, HashSet};
     use std::future::pending;
     use tokio::sync::mpsc;
@@ -524,10 +524,10 @@ mod tests {
             FsmEvent::DelayOpenTimerExpires,
             FsmEvent::IdleHoldTimerExpires,
             FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
-                peer_asn: 65001,
+                peer_asn: Asn::new(65001).unwrap(),
                 peer_hold_time: HoldTime::default(),
                 peer_bgp_id: 0x02020202,
-                local_asn: 65000,
+                local_asn: Asn::new(65000).unwrap(),
                 local_hold_time: HoldTime::default(),
                 peer_capabilities: PeerCapabilities::default(),
             }),

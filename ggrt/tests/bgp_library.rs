@@ -16,6 +16,7 @@ use ggrt::bgp::{
     ActionsConfig, Afi, AfiSafi, BgpState, Config, Error, NextHopAddr, PathAttrs, PeerConfig,
     PolicyDirection, RouteKey, RouteSource, Safi, Server, StatementConfig, Table,
 };
+use ggrt::conf::bgp::Asn;
 use ggrt::net::IpNetwork;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -35,7 +36,8 @@ where
 }
 
 async fn start(asn: u32, ip: Ipv4Addr) -> Server {
-    let mut config = Config::new(asn, ip).with_listen_addr(SocketAddr::new(IpAddr::V4(ip), 0));
+    let mut config = Config::new(Asn::new(asn).unwrap(), ip)
+        .with_listen_addr(SocketAddr::new(IpAddr::V4(ip), 0));
     config.connect_retry_secs = 1;
     Server::start(config).await.unwrap()
 }
@@ -58,7 +60,7 @@ async fn test_peer_and_announce() {
         bgp.add_peer(PeerConfig {
             port,
             local_addr: Some(IpAddr::V4(local_ip)),
-            ..PeerConfig::new(peer_ip.into(), asn)
+            ..PeerConfig::new(peer_ip.into(), Asn::new(asn).unwrap())
         })
         .await
         .unwrap();
@@ -112,7 +114,7 @@ async fn test_peer_and_announce() {
                 route.key == RouteKey::Prefix(prefix)
                     && route.paths.iter().any(|path| {
                         matches!(path.source(), RouteSource::Ebgp { peer_ip, .. } if peer_ip == IpAddr::V4(ip1))
-                            && path.as_path().iter().any(|seg| seg.asn_list == vec![65001])
+                            && path.as_path().iter().any(|seg| seg.asn_list == vec![Asn::new(65001).unwrap()])
                     })
             })
         },

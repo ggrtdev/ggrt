@@ -31,6 +31,7 @@ use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::{
     NextHopAddr, PathId, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
 };
+use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -82,8 +83,8 @@ pub struct PeerExportContext<'a> {
     pub peer_tx: &'a mpsc::UnboundedSender<PeerOp>,
     /// Peer session the UPDATEs are for.
     pub session_num: SessionNum,
-    pub local_asn: u32,
-    pub peer_asn: u32,
+    pub local_asn: Asn,
+    pub peer_asn: Asn,
     /// Our addresses for NEXT_HOP, one per family
     pub local_ipv4: Option<Ipv4Addr>,
     pub local_ipv6: Option<Ipv6Addr>,
@@ -185,7 +186,7 @@ fn should_export_to_peer(path: &Path, ctx: &PeerExportContext) -> bool {
 
 /// Check if a route should be filtered based on well-known communities
 /// RFC 1997 Section 3: Well-known communities
-fn should_filter_by_comm(comms: &[Community], local_asn: u32, peer_asn: u32) -> bool {
+fn should_filter_by_comm(comms: &[Community], local_asn: Asn, peer_asn: Asn) -> bool {
     if comms.contains(&NO_ADVERTISE) {
         return true;
     }
@@ -585,7 +586,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn as_seq(asns: Vec<u32>) -> AsPathSegment {
+    fn as_seq(asns: Vec<Asn>) -> AsPathSegment {
         AsPathSegment {
             segment_type: AsPathSegmentType::AsSequence,
             asn_list: asns,
@@ -609,8 +610,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn make_peer_export_ctx(
-        local_asn: u32,
-        peer_asn: u32,
+        local_asn: Asn,
+        peer_asn: Asn,
         rs_client: bool,
         next_hop_self: bool,
         send_rpki_community: bool,
@@ -670,7 +671,7 @@ pub(crate) mod tests {
                 RouteSource::Local,
                 vec![AsPathSegment {
                     segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65000],
+                    asn_list: vec![Asn::new(65000).unwrap()],
                 }],
                 NextHopAddr::Ipv4(Ipv4Addr::from(nh)),
             );
@@ -723,7 +724,7 @@ pub(crate) mod tests {
         for seg in 0..10 {
             let mut asn_list = vec![];
             for i in 0..255 {
-                asn_list.push(65000 + ((seg * 255 + i) % 536));
+                asn_list.push(Asn::new(65000 + ((seg * 255 + i) % 536)).unwrap());
             }
             as_path.push(AsPathSegment {
                 segment_type: AsPathSegmentType::AsSequence,
@@ -760,8 +761,8 @@ pub(crate) mod tests {
             peer_addr,
             peer_tx: &tx,
             session_num: SessionNum::NONE,
-            local_asn: 65000,
-            peer_asn: 65001,
+            local_asn: Asn::new(65000).unwrap(),
+            peer_asn: Asn::new(65001).unwrap(),
             local_ipv4: Some(Ipv4Addr::new(1, 1, 1, 1)),
             local_ipv6: None,
             local_link_local: None,
@@ -799,7 +800,13 @@ pub(crate) mod tests {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let ipv6_nh = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
         let ipv4_nh = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
-        let ctx = make_peer_export_ctx(65000, 65001, false, false, false);
+        let ctx = make_peer_export_ctx(
+            Asn::new(65000).unwrap(),
+            Asn::new(65001).unwrap(),
+            false,
+            false,
+            false,
+        );
 
         // (name, next hop, IPv6 next hop negotiated, encoded)
         let cases = vec![
@@ -830,19 +837,27 @@ pub(crate) mod tests {
     #[test]
     fn test_should_filter_by_comm_no_advertise() {
         let comms = vec![NO_ADVERTISE, Community(65001)];
-        assert!(should_filter_by_comm(&comms, 65000, 65001));
-        assert!(should_filter_by_comm(&comms, 65000, 65000));
+        assert!(should_filter_by_comm(
+            &comms,
+            Asn::new(65000).unwrap(),
+            Asn::new(65001).unwrap()
+        ));
+        assert!(should_filter_by_comm(
+            &comms,
+            Asn::new(65000).unwrap(),
+            Asn::new(65000).unwrap()
+        ));
     }
 
     #[test]
     fn test_should_filter_by_comm_no_export_ebgp() {
         let comms = vec![NO_EXPORT, Community(65001)];
         assert!(
-            should_filter_by_comm(&comms, 65000, 65001),
+            should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65001).unwrap()),
             "NO_EXPORT should filter for eBGP"
         );
         assert!(
-            !should_filter_by_comm(&comms, 65000, 65000),
+            !should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
             "NO_EXPORT should not filter for iBGP"
         );
     }
@@ -851,11 +866,11 @@ pub(crate) mod tests {
     fn test_should_filter_by_comm_no_export_subconfed_ebgp() {
         let comms = vec![NO_EXPORT_SUBCONFED];
         assert!(
-            should_filter_by_comm(&comms, 65000, 65001),
+            should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65001).unwrap()),
             "NO_EXPORT_SUBCONFED should filter for eBGP"
         );
         assert!(
-            !should_filter_by_comm(&comms, 65000, 65000),
+            !should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
             "NO_EXPORT_SUBCONFED should not filter for iBGP"
         );
     }
@@ -864,11 +879,11 @@ pub(crate) mod tests {
     fn test_should_filter_by_comm_regular() {
         let comms = vec![Community(65001), Community(65002)];
         assert!(
-            !should_filter_by_comm(&comms, 65000, 65001),
+            !should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65001).unwrap()),
             "Regular communities should not filter"
         );
         assert!(
-            !should_filter_by_comm(&comms, 65000, 65000),
+            !should_filter_by_comm(&comms, Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
             "Regular communities should not filter"
         );
     }
@@ -886,13 +901,13 @@ pub(crate) mod tests {
         // path2 (second-best, bgp_id 1.1.1.2): accepted
         let path1 = make_path(
             ebgp_source(test_ip(2), test_bgp_id(1)),
-            vec![as_seq(vec![65001])],
+            vec![as_seq(vec![Asn::new(65001).unwrap()])],
             nh1,
         );
 
         let path2 = make_path(
             ebgp_source(test_ip(3), test_bgp_id(2)),
-            vec![as_seq(vec![65002])],
+            vec![as_seq(vec![Asn::new(65002).unwrap()])],
             nh2,
         );
 
@@ -925,11 +940,23 @@ pub(crate) mod tests {
         let export_policies = test_export_policies(policies);
         let rs_ctx = PeerExportContext {
             export_policies: &export_policies,
-            ..make_peer_export_ctx(65000, 65003, true, false, false)
+            ..make_peer_export_ctx(
+                Asn::new(65000).unwrap(),
+                Asn::new(65003).unwrap(),
+                true,
+                false,
+                false,
+            )
         };
         let non_rs_ctx = PeerExportContext {
             export_policies: &export_policies,
-            ..make_peer_export_ctx(65000, 65003, false, false, false)
+            ..make_peer_export_ctx(
+                Asn::new(65000).unwrap(),
+                Asn::new(65003).unwrap(),
+                false,
+                false,
+                false,
+            )
         };
 
         // RS client iterates to path2 (passes policy)
@@ -945,11 +972,23 @@ pub(crate) mod tests {
 
     #[test]
     fn test_is_ebgp_is_ibgp() {
-        let ebgp_ctx = make_peer_export_ctx(65001, 65002, false, false, false);
+        let ebgp_ctx = make_peer_export_ctx(
+            Asn::new(65001).unwrap(),
+            Asn::new(65002).unwrap(),
+            false,
+            false,
+            false,
+        );
         assert!(ebgp_ctx.is_ebgp());
         assert!(!ebgp_ctx.is_ibgp());
 
-        let ibgp_ctx = make_peer_export_ctx(65001, 65001, false, false, false);
+        let ibgp_ctx = make_peer_export_ctx(
+            Asn::new(65001).unwrap(),
+            Asn::new(65001).unwrap(),
+            false,
+            false,
+            false,
+        );
         assert!(!ibgp_ctx.is_ebgp());
         assert!(ibgp_ctx.is_ibgp());
     }

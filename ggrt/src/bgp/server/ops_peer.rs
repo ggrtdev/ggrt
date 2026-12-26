@@ -22,7 +22,7 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{AddPathSend, PeerConfig};
+use crate::conf::bgp::{AddPathSend, Asn, PeerConfig};
 use crate::krib::InterfaceInfo;
 use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
@@ -90,13 +90,13 @@ impl BgpServer {
         }
     }
 
-    pub(super) fn handle_peer_handshake_complete(&mut self, peer_ip: IpAddr, asn: u32) {
+    pub(super) fn handle_peer_handshake_complete(&mut self, peer_ip: IpAddr, asn: Asn) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
         peer.conn.asn = Some(asn);
         self.refresh_peer_policies(peer_ip);
-        info!(%peer_ip, asn, "peer handshake complete");
+        info!(%peer_ip, %asn, "peer handshake complete");
     }
 
     /// Rebuild a peer's import and export policies from its config.
@@ -493,7 +493,7 @@ mod tests {
             let peer_ip = addr.ip();
             server
                 .config
-                .insert_peer(PeerConfig::new(addr, 65001))
+                .insert_peer(PeerConfig::new(addr, Asn::new(65001).unwrap()))
                 .unwrap();
             let local_addr = "fe80::1".parse().unwrap();
             let iface = server.find_session_iface(peer_ip, local_addr).await;
@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn test_peer_ops_tagged_with_session() {
         let peer_ip: IpAddr = "10.0.0.1".parse().unwrap();
-        let mut config = BgpConfig::new(65000, Ipv4Addr::new(1, 1, 1, 1))
+        let mut config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         config.peers.push(PeerConfig {
             addr: Some("10.0.0.1".parse().unwrap()),
@@ -523,7 +523,7 @@ mod tests {
         let mut server = BgpServer::from_config(config).unwrap();
         let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
         let mut peer = PeerInfo::new(false, peer_tx);
-        peer.conn.asn = Some(65000);
+        peer.conn.asn = Asn::new(65000);
         peer.conn.capabilities = Some(PeerCapabilities::default());
         server.peers.insert(peer_ip, peer);
         server.refresh_peer_policies(peer_ip);
