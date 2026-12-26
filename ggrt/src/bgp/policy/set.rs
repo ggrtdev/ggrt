@@ -263,14 +263,13 @@ impl DefinedSets {
         for ext_community_set in &config.ext_community_sets {
             let mut ext_communities = Vec::new();
             for ext_community_str in &ext_community_set.ext_communities {
-                let value =
-                    crate::bgp::wire::ext_community::parse_extended_community(ext_community_str)
-                        .map_err(|e| {
-                            format!(
-                                "ext-community-set '{}': invalid extended community '{}': {}",
-                                ext_community_set.name, ext_community_str, e
-                            )
-                        })?;
+                let value = crate::bgp::wire::ext_comm::parse_extended_community(ext_community_str)
+                    .map_err(|e| {
+                        format!(
+                            "ext-community-set '{}': invalid extended community '{}': {}",
+                            ext_community_set.name, ext_community_str, e
+                        )
+                    })?;
                 ext_communities.push(value);
             }
             sets.ext_community_sets.insert(
@@ -287,13 +286,13 @@ impl DefinedSets {
             let mut large_communities = Vec::new();
             for large_community_str in &large_community_set.large_communities {
                 let value =
-                    crate::bgp::wire::large_community::parse_large_community(large_community_str)
+                    crate::bgp::wire::large_comm::parse_large_community(large_community_str)
                         .map_err(|e| {
-                        format!(
-                            "large-community-set '{}': invalid large community '{}': {}",
-                            large_community_set.name, large_community_str, e
-                        )
-                    })?;
+                            format!(
+                                "large-community-set '{}': invalid large community '{}': {}",
+                                large_community_set.name, large_community_str, e
+                            )
+                        })?;
                 large_communities.push(value);
             }
             sets.large_community_sets.insert(

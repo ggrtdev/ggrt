@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::wire::byte_reader::ByteReader;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
+use crate::bgp::wire::reader::ByteReader;
 use std::collections::HashSet;
 use std::iter;
 
@@ -624,7 +624,7 @@ impl OptionalParam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+    use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 
     #[test]
     fn test_afi_safi_to_capability_bytes() {

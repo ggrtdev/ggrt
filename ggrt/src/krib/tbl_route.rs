@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGroupId};
 use super::{InterfaceIndex, NextHop, RouteProtocol, Weight};
-use crate::net::prefix::PrefixMap;
-use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixMap};
 
 /// Next hops shared by every route with the same ones.
 #[derive(Debug, PartialEq, Eq, Hash)]

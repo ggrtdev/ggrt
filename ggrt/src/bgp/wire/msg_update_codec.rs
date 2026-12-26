@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::bgpls_attr::parse_ls_attr;
-use super::bgpls_nlri::{parse_ls_nlri_list, write_ls_nlri_list, RD_LEN};
-use super::byte_reader::{exact, ByteReader, Truncated, WrongLength};
+use super::ls_attr::parse_ls_attr;
+use super::ls_nlri::{parse_ls_nlri_list, write_ls_nlri_list, RD_LEN};
+use super::mp::{Afi, AfiSafi, Safi};
 use super::msg::MessageFormat;
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_types::{
@@ -22,7 +22,7 @@ use super::msg_update_types::{
     AttrType, LargeCommunity, MpReachNlri, MpUnreachNlri, NextHopAddr, Nlri, Origin, PathAttrError,
     PathAttrFlag, PathAttrValue, PathAttribute,
 };
-use super::multiprotocol::{Afi, AfiSafi, Safi};
+use super::reader::{exact, ByteReader, Truncated, WrongLength};
 use super::tunnel_encap::TunnelEncap;
 use super::utils::{is_valid_unicast_ipv4, parse_nlri_list, parse_nlri_v6_list, ParserError};
 use crate::bgp::log::warn;
@@ -1401,11 +1401,9 @@ pub(super) fn write_path_attributes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::bgpls::LsTlv;
-    use crate::bgp::wire::bgpls_attr::{
-        build_ls_attr, LinkAttrTlv, LsAttr, LsAttrTlv, NodeAttrTlv,
-    };
-    use crate::bgp::wire::bgpls_nlri::{
+    use crate::bgp::wire::ls::LsTlv;
+    use crate::bgp::wire::ls_attr::{build_ls_attr, LinkAttrTlv, LsAttr, LsAttrTlv, NodeAttrTlv};
+    use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
     use crate::bgp::wire::msg::AfiSafiMask;

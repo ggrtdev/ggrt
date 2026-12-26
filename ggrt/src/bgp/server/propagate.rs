@@ -19,8 +19,8 @@ use crate::bgp::peer::outgoing::{
     batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
 use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::UpdateMessage;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, PeerConfig};
 use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};

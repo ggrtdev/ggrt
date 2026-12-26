@@ -25,17 +25,18 @@ crates:
   - Shared by all protocols:
     - `src/conf` - the `ggrt.conf` config language: parser and BGP config
       model.
-    - `src/net` - `IpNetwork`, the prefix trie (`prefix`) and per-OS
+    - `src/net` - `IpNetwork`, the prefix trie (`trie`) and per-OS
       socket code (`linux.rs` / `bsd.rs`).
     - `src/telemetry` - metric sinks (CloudWatch EMF, JSON, Prometheus).
   - `src/bin/ggrtd.rs` - the router: krib and every protocol.
-    `src/bin/ggbgpd.rs` - BGP and krib. Both run `src/bin/daemon`.
+    `src/bin/ggbgpd.rs` - BGP and krib. Both run `src/bin/daemon.rs`.
+  - `src/sh` - ggsh, the "gg shell" CLI that talks to the daemon over gRPC.
+    It is its own binary, not a module of the library.
   - `tests/` - integration tests, one file per area, prefixed by protocol
-    (`bgp_*.rs`). They run in-process servers and talk BGP to them. Shared
-    helpers are in `tests/utils`.
+    (`bgp_*.rs`). They run in-process servers and talk BGP to them.
+    `sh_*.rs` run the real `ggbgpd` and `ggsh`. Shared helpers are in
+    `tests/utils`.
   - `examples/` - library examples, built by `make lint`.
-- `ggsh` - the "gg shell" CLI that talks to `ggbgpd` over gRPC. `tests/`
-  spawn a real `ggbgpd` subprocess.
 - `proto/` - the gRPC APIs, one file per service (`bgp.proto`, `krib.proto`),
   and the config messages they share (`config.proto`). Compiled by
   `ggrt/build.rs`.
@@ -106,7 +107,7 @@ runs tests with `cargo-nextest` and installs it if it's missing.
 ```bash
 make                # setup + cargo build --release
 make lint           # clippy, warnings are errors
-make test           # lint, all workspace tests with nextest, then systest and systest-ggsh
+make test           # lint, all tests with nextest, then systest and systest-ggsh
 make ci             # make test + systest-linux (needs sudo), same as CI
 make test-freebsd   # CI's FreeBSD tests in the Lima VM "freebsd"
 make fmt            # cargo fmt
@@ -120,13 +121,8 @@ To run a subset of tests, run `cargo test` directly:
 ```bash
 cargo test -p ggrt --test bgp_collision
 cargo test -p ggrt --lib bgp::table::
-cargo test -p ggsh --test bgp      # needs target/debug/ggbgpd: cargo build --bin ggbgpd --bin ggsh
+cargo test -p ggrt --test sh_bgp
 ```
-
-ggsh tests find the binaries via `GGBGPD_BIN` / `GGSH_BIN`, or fall back to
-`{debug,release}` in the target dir the test was built into (so
-`CARGO_TARGET_DIR` works). If you change the daemon, rebuild it before you run
-ggsh tests, or they test a stale binary.
 
 `script/test-repeat.sh [runs]` runs the suite repeatedly to find flaky tests.
 
@@ -162,7 +158,8 @@ rule for that page.
   every change, restate the code, or explain how you tested unless it was
   unusual.
 - Add or update tests alongside behavior changes. Protocol behavior gets an
-  integration test in `ggrt/tests`. ggsh commands get one in `ggsh/tests`.
+  integration test in `ggrt/tests`. ggsh commands get one in
+  `ggrt/tests/sh_*.rs`.
 - Don't bump versions by hand. The Release workflow sets the version in
   `Cargo.toml`, commits `Release vX.Y.Z`, and tags. Nightlies are cut
   automatically.

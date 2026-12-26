@@ -21,12 +21,12 @@ use ggrt::bgp::grpc::proto::{
     remove_route_request, AdminState, Afi, BgpState, GracefulRestartConfig, ListRoutesRequest,
     Origin, Peer, RemoveRouteRequest, ResetType, RibType, Safi, SessionConfig,
 };
-use ggrt::bgp::wire::community;
+use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::mp::{self, AfiSafi};
 use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::bgp::wire::multiprotocol::{self, AfiSafi};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -1828,8 +1828,8 @@ async fn test_eor_sent_for_each_session_family() {
     )
     .await;
 
-    let ipv4 = AfiSafi::new(multiprotocol::Afi::Ipv4, multiprotocol::Safi::Unicast);
-    let ipv6 = AfiSafi::new(multiprotocol::Afi::Ipv6, multiprotocol::Safi::Unicast);
+    let ipv4 = AfiSafi::new(mp::Afi::Ipv4, mp::Safi::Unicast);
+    let ipv6 = AfiSafi::new(mp::Afi::Ipv6, mp::Safi::Unicast);
     let cases = [
         (
             "IPv4",
@@ -2446,7 +2446,7 @@ async fn test_graceful_session_shutdown_receiver() {
     let update_gshut = build_ebgp_update_with_communities(
         65002,
         next_hop,
-        &[community::GRACEFUL_SHUTDOWN],
+        &[comm::GRACEFUL_SHUTDOWN],
         nlri_with_gshut,
     );
     peer.send_raw(&update_gshut).await;
@@ -2468,7 +2468,7 @@ async fn test_graceful_session_shutdown_receiver() {
                     peer_addr: peer.addr.clone(),
                     origin: Some(Origin::Igp),
                     local_pref: Some(0),
-                    communities: vec![community::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN],
                     ..Default::default()
                 },
             ),
@@ -2527,7 +2527,7 @@ async fn test_graceful_session_shutdown_initiator() {
                 "10.0.0.0/24",
                 PathParams {
                     local_pref: Some(0),
-                    communities: vec![community::GRACEFUL_SHUTDOWN],
+                    communities: vec![comm::GRACEFUL_SHUTDOWN],
                     ..PathParams::from_peer(&server1)
                 },
             )],
@@ -2590,11 +2590,7 @@ async fn test_dynamic_graceful_shutdown_toggle() {
         .set_peer_graceful_shutdown(server2.addr.to_string(), true)
         .await
         .unwrap();
-    poll_rib(&[(
-        &server2,
-        vec![route_at(vec![community::GRACEFUL_SHUTDOWN], 0)],
-    )])
-    .await;
+    poll_rib(&[(&server2, vec![route_at(vec![comm::GRACEFUL_SHUTDOWN], 0)])]).await;
 
     server1
         .client

@@ -1115,8 +1115,8 @@ async fn test_get_server_info() {
 #[tokio::test]
 async fn test_extended_community_roundtrip() {
     use ggrt::bgp::grpc::proto::extended_community::Community;
-    use ggrt::bgp::grpc::proto_community::u64_to_proto_extcomm;
-    use ggrt::bgp::wire::ext_community::*;
+    use ggrt::bgp::grpc::proto_comm::u64_to_proto_extcomm;
+    use ggrt::bgp::wire::ext_comm::*;
 
     let server = start_test_server(bgp_config(
         64512,
@@ -2562,7 +2562,7 @@ async fn test_added_routes_survive_restart() {
 /// (via `Display`) round-trips through the daemon's ApplyConfig and lands
 /// in both `self.config` and on-disk `ggrt.conf`. The candidate is built
 /// directly from `ggrt::conf::lang_bgp` types to mirror what the
-/// `apply_set_*` functions in `ggsh/src/cmd_configure.rs` produce.
+/// `apply_set_*` functions in `src/sh/cmd_configure.rs` produce.
 #[tokio::test]
 async fn test_ggsh_set_then_commit_persists() {
     let server = start_test_server(test_config(65001, 1)).await;

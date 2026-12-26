@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::table::{Destination, Path, PerFamily, Route, RouteKey, RouteTable};
-use crate::bgp::wire::multiprotocol::AfiSafi;
+use crate::bgp::wire::mp::AfiSafi;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -117,11 +117,11 @@ mod tests {
     use crate::bgp::table::ImportDecision;
     use crate::bgp::table::{PathAttrs, Rib, RouteDelta, RoutePath, RouteSource};
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::bgpls_nlri::LsNlri;
+    use crate::bgp::wire::ls_nlri::LsNlri;
+    use crate::bgp::wire::mp::Afi;
+    use crate::bgp::wire::mp::Safi;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
     use crate::bgp::wire::msg_update_types::PathId;
-    use crate::bgp::wire::multiprotocol::Afi;
-    use crate::bgp::wire::multiprotocol::Safi;
     use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -939,7 +939,7 @@ mod tests {
     }
 
     fn test_ls_nlri(router_id: u8) -> LsNlri {
-        use crate::bgp::wire::bgpls_nlri::{
+        use crate::bgp::wire::ls_nlri::{
             build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
         };
 

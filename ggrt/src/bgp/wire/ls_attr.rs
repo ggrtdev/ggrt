@@ -14,7 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::bgpls::{LsAttrTlvType, LsTlv};
+use super::ls::{LsAttrTlvType, LsTlv};
 use crate::bgp::log::warn;
 
 const TLV_HEADER_LEN: usize = 4; // Type(2) + Length(2)

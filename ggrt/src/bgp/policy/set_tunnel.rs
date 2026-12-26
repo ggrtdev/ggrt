@@ -15,7 +15,7 @@
 //! Tunnel-sets: tunnels that policy and origination attach (RFC 9012).
 
 use crate::bgp::table::PathAttrs;
-use crate::bgp::wire::ext_community::{from_encapsulation, is_encapsulation};
+use crate::bgp::wire::ext_comm::{from_encapsulation, is_encapsulation};
 use crate::bgp::wire::tunnel_encap::{
     Encapsulation, LabelHandling, PrefixSid, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType,
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_MPLS,

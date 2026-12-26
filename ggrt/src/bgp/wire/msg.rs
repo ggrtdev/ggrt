@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::mp::{Afi, AfiSafi, Safi};
 use super::msg_keepalive::KeepaliveMessage;
 use super::msg_notification::{BgpError, MessageHeaderError, NotificationMessage};
 use super::msg_open::OpenMessage;
 use super::msg_route_refresh::RouteRefreshMessage;
 use super::msg_update::UpdateMessage;
-use super::multiprotocol::{Afi, AfiSafi, Safi};
 use super::utils::ParserError;
 use tokio::io::AsyncReadExt;
 

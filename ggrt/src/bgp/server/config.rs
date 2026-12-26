@@ -24,19 +24,19 @@ use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
-use crate::bgp::wire::bgpls::{LsAttrTlvType, LsTlv};
-use crate::bgp::wire::bgpls_attr::{
+use crate::bgp::wire::ext_comm::{format_extended_community, parse_extended_community};
+use crate::bgp::wire::large_comm::LargeCommunity;
+use crate::bgp::wire::ls::{LsAttrTlvType, LsTlv};
+use crate::bgp::wire::ls_attr::{
     build_ls_attr, parse_ls_attr, LinkAttrTlv, LsAttrTlv, NodeAttrTlv, PrefixAttrTlv,
 };
-use crate::bgp::wire::bgpls_nlri::{
+use crate::bgp::wire::ls_nlri::{
     encode_ls_nlri_body, parse_ls_nlri_list, write_ls_nlri_list, LinkDescriptor, LsDescriptors,
     LsNlri, LsNlriBody, LsNlriType, NodeDescriptor, PrefixDescriptor,
 };
-use crate::bgp::wire::ext_community::{format_extended_community, parse_extended_community};
-use crate::bgp::wire::large_community::LargeCommunity;
+use crate::bgp::wire::mp::{Afi, Safi};
 use crate::bgp::wire::msg_update::{NextHopAddr, Origin};
 use crate::bgp::wire::msg_update_types::{Aggregator, AsPathSegment, AsPathSegmentType};
-use crate::bgp::wire::multiprotocol::{Afi, Safi};
 use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, TunnelSetConfig};
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::{remove_stmts, set_stmt};
@@ -976,7 +976,7 @@ fn format_ext_community(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::ext_community::from_encapsulation;
+    use crate::bgp::wire::ext_comm::from_encapsulation;
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;

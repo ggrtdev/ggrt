@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::destination::{BmpDestination, SendOutcome};
+use super::dest::{BmpDestination, SendOutcome};
 use super::msg::BmpMessage;
 use super::msg_initiation::InitiationMessage;
 use super::msg_peer_down::PeerDownMessage;
 use super::msg_peer_up::PeerUpMessage;
 use super::msg_route_monitoring::RouteMonitoringMessage;
-use super::msg_statistics::{StatType, StatisticsReportMessage, StatisticsTlv};
+use super::msg_stats::{StatType, StatisticsReportMessage, StatisticsTlv};
 use super::msg_termination::{TerminationMessage, TerminationReason};
 use super::utils::PeerDistinguisher;
 use crate::bgp::log::info;

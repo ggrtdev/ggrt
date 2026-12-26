@@ -29,8 +29,8 @@ use ggrt::bgp::grpc::proto::{
 };
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::server::BgpServer;
-use ggrt::bgp::wire::community;
-use ggrt::bgp::wire::ext_community::{
+use ggrt::bgp::wire::comm;
+use ggrt::bgp::wire::ext_comm::{
     from_encapsulation, from_rpki_state_community, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, UpdateMessage};
@@ -593,8 +593,8 @@ async fn test_import_policy_rpki_validation() {
     // - 10.0.0.0/24: Valid -> accepted with community 65001:1, local-pref 200
     // - 172.16.0.0/24: Invalid -> rejected (absent)
     // - 192.168.1.0/24: NotFound -> accepted with community 65001:2, default local-pref 100
-    let comm_valid = community::from_asn_value(65001, 1);
-    let comm_not_found = community::from_asn_value(65001, 2);
+    let comm_valid = comm::from_asn_value(65001, 1);
+    let comm_not_found = comm::from_asn_value(65001, 2);
     let valid_route = expected_route(
         "10.0.0.0/24",
         PathParams {

@@ -860,8 +860,7 @@ mod tests {
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::{fib_route, FibNextHop, FibRouteKind, Gateway, KernelError, Via};
     use crate::krib::NextHopState;
-    use crate::net::prefix::Prefix;
-    use crate::net::Ipv4Net;
+    use crate::net::{Ipv4Net, Prefix};
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};

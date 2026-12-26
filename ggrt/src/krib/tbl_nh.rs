@@ -25,8 +25,7 @@ use super::resolve::ResolvedNextHop;
 use super::rib::unlink;
 use super::tbl_route::NextHopGroup;
 use super::{InterfaceIndex, NextHop, NextHopInfo, NextHopUpdate};
-use crate::net::prefix::PrefixTrie;
-use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixTrie};
 
 /// A next hop in use.
 #[derive(Default)]

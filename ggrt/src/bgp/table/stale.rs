@@ -13,17 +13,17 @@
 // limitations under the License.
 
 use crate::bgp::table::Path;
-use crate::bgp::wire::community;
+use crate::bgp::wire::comm;
 
 /// RFC 9494 Section 4.2: NO_LLGR paths are not retained in the LLGR phase.
 fn has_no_llgr(path: &Path) -> bool {
-    path.attrs.communities.contains(&community::NO_LLGR)
+    path.attrs.communities.contains(&comm::NO_LLGR)
 }
 
 /// Add LLGR_STALE if missing.
 fn mark_llgr_stale(path: &mut Path) {
-    if !path.attrs.communities.contains(&community::LLGR_STALE) {
-        path.update_attrs(|attrs| attrs.communities.push(community::LLGR_STALE));
+    if !path.attrs.communities.contains(&comm::LLGR_STALE) {
+        path.update_attrs(|attrs| attrs.communities.push(comm::LLGR_STALE));
     }
 }
 
@@ -55,8 +55,8 @@ mod tests {
     fn test_has_no_llgr() {
         let cases = [
             (vec![], false),
-            (vec![community::NO_LLGR], true),
-            (vec![community::LLGR_STALE], false),
+            (vec![comm::NO_LLGR], true),
+            (vec![comm::LLGR_STALE], false),
         ];
         for (communities, want) in cases {
             let path = path_with(communities.clone());
@@ -68,12 +68,9 @@ mod tests {
     fn test_mark_llgr_stale() {
         // Adds LLGR_STALE once, keeps other communities.
         let cases = [
-            (vec![], vec![community::LLGR_STALE]),
-            (
-                vec![community::NO_LLGR],
-                vec![community::NO_LLGR, community::LLGR_STALE],
-            ),
-            (vec![community::LLGR_STALE], vec![community::LLGR_STALE]),
+            (vec![], vec![comm::LLGR_STALE]),
+            (vec![comm::NO_LLGR], vec![comm::NO_LLGR, comm::LLGR_STALE]),
+            (vec![comm::LLGR_STALE], vec![comm::LLGR_STALE]),
         ];
         for (communities, want) in cases {
             let mut path = path_with(communities.clone());

@@ -14,9 +14,9 @@
 
 use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError};
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::server::AdminState;
-use crate::bgp::types::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 
 impl Peer {

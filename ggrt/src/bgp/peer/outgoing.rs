@@ -24,17 +24,17 @@ use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     split_withdrawals, AdjRibOut, Path, PathAttrs, RouteKey, RoutePath, RouteSource, Withdrawal,
 };
-use crate::bgp::wire::bgpls_nlri::LsNlri;
-use crate::bgp::wire::community;
-use crate::bgp::wire::ext_community::{
+use crate::bgp::wire::comm;
+use crate::bgp::wire::ext_comm::{
     from_rpki_state_community, is_encapsulation, is_rpki_state_community, is_transitive,
 };
+use crate::bgp::wire::ls_nlri::LsNlri;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, UpdateMessage};
 use crate::bgp::wire::msg_update_types::{
     NextHopAddr, PathAttribute, NO_ADVERTISE, NO_EXPORT, NO_EXPORT_SUBCONFED,
 };
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::net::IpNetwork;
 
 #[cfg(test)]
@@ -188,7 +188,7 @@ fn should_export_to_peer(path: &Path, ctx: &PeerExportContext) -> bool {
 
     // RFC 9494 Section 4.3: LLGR_STALE routes SHOULD NOT be advertised to a peer
     // from which LLGR capability was not received.
-    if path.communities().contains(&community::LLGR_STALE) && ctx.capabilities.llgr.is_none() {
+    if path.communities().contains(&comm::LLGR_STALE) && ctx.capabilities.llgr.is_none() {
         return false;
     }
 
@@ -350,8 +350,8 @@ pub fn build_export_extended_communities(path: &Path, ctx: &PeerExportContext) -
 /// RFC 8326: inject GRACEFUL_SHUTDOWN community when the flag is set on this peer session.
 pub fn build_export_communities(path: &Path, ctx: &PeerExportContext) -> ThinVec<u32> {
     let mut comms = path.attrs.communities.clone();
-    if ctx.graceful_shutdown && !comms.contains(&community::GRACEFUL_SHUTDOWN) {
-        comms.push(community::GRACEFUL_SHUTDOWN);
+    if ctx.graceful_shutdown && !comms.contains(&comm::GRACEFUL_SHUTDOWN) {
+        comms.push(comm::GRACEFUL_SHUTDOWN);
     }
     comms
 }
@@ -940,16 +940,14 @@ pub fn propagate_routes_to_peer(
 mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::policy::statement::Condition;
+    use crate::bgp::policy::stmt::Condition;
     use crate::bgp::policy::Statement;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::{ImportDecision, PathAttrs, Rib, RouteKey, RoutePath, RouteSource};
     use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
-    use crate::bgp::wire::ext_community::{
-        from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
-    };
+    use crate::bgp::wire::ext_comm::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::mp::Safi;
     use crate::bgp::wire::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
-    use crate::bgp::wire::multiprotocol::Safi;
     use crate::bgp::wire::tunnel_encap::TunnelEncap;
     use crate::net::{IpNetwork, Ipv4Net};
 
@@ -2745,7 +2743,7 @@ mod tests {
         }
 
         let other_community = 0x00010064u32; // 1:100
-        let gshut = community::GRACEFUL_SHUTDOWN;
+        let gshut = comm::GRACEFUL_SHUTDOWN;
 
         let test_cases = vec![
             TestCase {

@@ -20,11 +20,11 @@ use ggrt::bgp::grpc::proto::{
     ListRoutesRequest, Origin, RemoveRouteRequest, RibType, Route, SessionConfig,
 };
 use ggrt::bgp::server::BgpServer;
+use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use ggrt::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
 use ggrt::bgp::wire::msg_notification::BgpError;
 use ggrt::bgp::wire::msg_update::{PathAttrValue, UpdateMessage};
 use ggrt::bgp::wire::msg_update_types::{attr_flags, attr_type_code, NextHopAddr, Nlri};
-use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::conf::lang_bgp::OriginateRoute;
 use ggrt::net::IpNetwork;

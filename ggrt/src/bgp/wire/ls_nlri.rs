@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::wire::multiprotocol::Safi;
+use crate::bgp::wire::mp::Safi;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::bgpls::{LsTlv, LsTlvType};
+use super::ls::{LsTlv, LsTlvType};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::utils::ParserError;
 use crate::bgp::log::warn;

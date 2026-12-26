@@ -16,7 +16,7 @@ use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;

@@ -15,9 +15,10 @@
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::types::RouteSource;
 use crate::bgp::table::{Intern, InternTable, Interned};
-use crate::bgp::wire::bgpls_attr::LsAttr;
-use crate::bgp::wire::community::LLGR_STALE;
+use crate::bgp::wire::comm::LLGR_STALE;
+use crate::bgp::wire::ls_attr::LsAttr;
 use crate::bgp::wire::merge_as_paths;
+use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::AfiSafiMask;
 use crate::bgp::wire::msg_update::{
     Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, NlriField, Origin, PathAttribute,
@@ -25,7 +26,6 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
-use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::bgp::wire::tunnel_encap::TunnelEncap;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};

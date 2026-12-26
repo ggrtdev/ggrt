@@ -14,8 +14,8 @@
 
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Interned, Path, PathAttrs, PerFamily, Route, RouteKey, RoutePath};
+use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg_update_types::PathId;
-use crate::bgp::wire::multiprotocol::AfiSafi;
 use std::collections::{HashMap, HashSet};
 use std::slice;
 use std::sync::Arc;

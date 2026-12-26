@@ -21,10 +21,10 @@ use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
-use crate::bgp::wire::bgpls_nlri::LsProtocolId;
-use crate::bgp::wire::ext_community::is_encapsulation;
+use crate::bgp::wire::ext_comm::is_encapsulation;
+use crate::bgp::wire::ls_nlri::LsProtocolId;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::tunnel_encap::{TunnelEncap, TunnelType};
 use crate::conf::bgp::{
     ActionsConfig, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
@@ -329,7 +329,7 @@ impl Statement {
                     }
                 },
                 Action::SetExtCommunity(op) => {
-                    use crate::bgp::wire::ext_community::format_extended_community;
+                    use crate::bgp::wire::ext_comm::format_extended_community;
                     match op {
                         ExtCommunityOp::Add(ecs) => {
                             actions.ext_community.push(ExtCommunityActionConfig {
@@ -1059,7 +1059,7 @@ fn add_actions(
 
     // Extended Community
     for ec_action in &actions.ext_community {
-        use crate::bgp::wire::ext_community::parse_extended_community;
+        use crate::bgp::wire::ext_comm::parse_extended_community;
 
         let ext_communities = ec_action
             .ext_communities
@@ -1084,7 +1084,7 @@ fn add_actions(
 
     // Large Community
     for lc_action in &actions.large_community {
-        use crate::bgp::wire::large_community::parse_large_community;
+        use crate::bgp::wire::large_comm::parse_large_community;
 
         let large_communities = lc_action
             .large_communities
@@ -1166,11 +1166,9 @@ mod tests {
     use crate::bgp::policy::Policy;
     use crate::bgp::table::RouteSource;
     use crate::bgp::test_helpers::ebgp_source;
-    use crate::bgp::wire::bgpls_nlri::{
+    use crate::bgp::wire::ext_comm::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
-    };
-    use crate::bgp::wire::ext_community::{
-        from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
     };
     use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
@@ -1516,7 +1514,7 @@ mod tests {
 
     #[test]
     fn test_ls_protocol_id_condition() {
-        use crate::bgp::wire::bgpls_nlri::LsProtocolId as Proto;
+        use crate::bgp::wire::ls_nlri::LsProtocolId as Proto;
 
         let path = create_path(RouteSource::Local);
         let cases = vec![

@@ -21,7 +21,7 @@ use ggrt::bgp::grpc::proto::{
 };
 use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
-use ggrt::bgp::wire::ext_community::from_rpki_state_community;
+use ggrt::bgp::wire::ext_comm::from_rpki_state_community;
 use ggrt::conf::bgp::{
     BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RpkiCacheConfig, TransportType,
 };

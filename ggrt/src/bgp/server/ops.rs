@@ -19,7 +19,9 @@ use super::{
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
-use crate::bgp::peer::{BgpState, PeerCapabilities, PeerOp, PendingRoute, SessionType};
+use crate::bgp::peer::{
+    BgpState, PeerCapabilities, PeerDownReason, PeerOp, PendingRoute, SessionType,
+};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::rpki::vrp::{Vrp, VrpTable};
 use crate::bgp::table::Interned;
@@ -27,15 +29,14 @@ use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Path, PathAttrs, RouteKey, DEFAULT_LOCAL_PREF,
 };
-use crate::bgp::types::PeerDownReason;
-use crate::bgp::wire::community;
-use crate::bgp::wire::ext_community::is_rpki_state_community;
+use crate::bgp::wire::comm;
+use crate::bgp::wire::ext_comm::is_rpki_state_community;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_open_types::StaleFilter;
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::NextHopAddr;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, MaxPrefixAction, MaxPrefixSetting, PeerConfig};
 use crate::krib::InterfaceInfo;
 use crate::net::IpNetwork;
@@ -1233,7 +1234,7 @@ fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
             continue;
         };
         let attrs = &route_path.path.attrs;
-        let graceful_shutdown = attrs.communities.contains(&community::GRACEFUL_SHUTDOWN);
+        let graceful_shutdown = attrs.communities.contains(&comm::GRACEFUL_SHUTDOWN);
         let scrub = attrs.originator_id.is_some()
             || !attrs.cluster_list.is_empty()
             || attrs

@@ -18,7 +18,7 @@
 //! of extended communities and the protobuf ExtendedCommunity message format.
 
 use super::proto;
-use crate::bgp::wire::ext_community::*;
+use crate::bgp::wire::ext_comm::*;
 use std::net::Ipv4Addr;
 
 /// Convert proto ExtendedCommunity to internal u64 representation

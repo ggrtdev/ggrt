@@ -19,7 +19,6 @@
 
 #![allow(dead_code)]
 
-use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -56,8 +55,7 @@ impl Ggrt {
         let state_dir = tempdir.path().join("state");
         fs::create_dir_all(&state_dir).expect("create harness scratch dir");
 
-        let bgpd_bin = bgpd_bin_path();
-        let mut daemon = Command::new(&bgpd_bin)
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_ggbgpd"))
             .arg("--config")
             .arg(&config_path)
             .arg("--grpc-socket")
@@ -65,7 +63,7 @@ impl Ggrt {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| panic!("spawn {}: {}", bgpd_bin.display(), e));
+            .expect("spawn ggbgpd");
 
         let url = format!("unix:{}", grpc_socket.display());
         let client = match wait_for_grpc(&url, &mut daemon, Duration::from_secs(10)).await {
@@ -98,7 +96,7 @@ impl Ggrt {
     /// `XDG_STATE_HOME` is scoped to the tempdir so each test gets its own
     /// ggsh history file.
     pub fn ggsh_command(&self) -> Command {
-        let mut cmd = Command::new(ggsh_bin_path());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ggsh"));
         cmd.arg("--bgp-addr")
             .arg(format!("unix:{}", self.grpc_socket.display()))
             .env("XDG_STATE_HOME", &self.state_dir);
@@ -294,38 +292,6 @@ impl Drop for Ggrt {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
     }
-}
-
-fn bgpd_bin_path() -> PathBuf {
-    bin_path("GGBGPD_BIN", "ggbgpd")
-}
-
-fn ggsh_bin_path() -> PathBuf {
-    bin_path("GGSH_BIN", "ggsh")
-}
-
-/// Resolve a binary location: explicit env var first, then
-/// `<target-dir>/debug/<name>`, where target-dir is the one this test was
-/// built into, so a custom CARGO_TARGET_DIR works. Falls through to
-/// `release` when debug isn't built so `cargo test --release` still works.
-fn bin_path(env_var: &str, name: &str) -> PathBuf {
-    if let Some(p) = env::var_os(env_var) {
-        return PathBuf::from(p);
-    }
-    // Cargo sets CARGO_TARGET_TMPDIR to <target-dir>/tmp for integration tests.
-    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .expect("target dir");
-    for profile in ["debug", "release"] {
-        let candidate = target_dir.join(profile).join(name);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    panic!(
-        "no {} binary; build it or set {}=path/to/{}",
-        name, env_var, name
-    );
 }
 
 /// Wait until the daemon answers gRPC at `url`. Fails early if the daemon

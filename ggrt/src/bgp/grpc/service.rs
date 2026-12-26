@@ -20,10 +20,10 @@ use crate::bgp::server::{
     AdminState, Error, GetPeersResponse, PolicyDirection, ResetType, Server, Table,
 };
 use crate::bgp::table::{PathAttrs, Route, RouteKey, RouteSource};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttrValue,
 };
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
     AddPathSend, AfiSafiConfig, LlgrConfig, MaxPrefixAction, MaxPrefixSetting, PeerAddr,
     PeerConfig, RpkiCacheConfig, TransportType,
@@ -103,7 +103,7 @@ use super::proto::{
 };
 
 // Proto conversion functions from sibling modules
-use super::proto_community::{
+use super::proto_comm::{
     internal_to_proto_large_community, proto_extcomm_to_u64, proto_large_community_to_internal,
     u64_to_proto_extcomm,
 };
@@ -1337,7 +1337,7 @@ impl BgpService for BgpGrpcService {
 mod tests {
     use super::*;
     use crate::bgp::grpc::proto::{self, SessionConfig};
-    use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+    use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 
     #[test]
     fn test_proto_to_peer_config_ttl_min() {

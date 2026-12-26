@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod bgpls;
-pub mod bgpls_attr;
-pub mod bgpls_nlri;
-pub mod byte_reader;
-pub mod community;
+pub mod comm;
 pub mod evpn_nlri;
-pub mod ext_community;
-pub mod large_community;
+pub mod ext_comm;
+pub mod large_comm;
+pub mod ls;
+pub mod ls_attr;
+pub mod ls_nlri;
+pub mod mp;
 pub mod msg;
 pub mod msg_keepalive;
 pub mod msg_notification;
@@ -29,8 +29,8 @@ pub mod msg_route_refresh;
 pub mod msg_update;
 mod msg_update_codec;
 pub mod msg_update_types;
-pub mod multiprotocol;
-pub mod route_distinguisher;
+pub mod rd;
+pub mod reader;
 pub mod tunnel_encap;
 pub mod utils;
 

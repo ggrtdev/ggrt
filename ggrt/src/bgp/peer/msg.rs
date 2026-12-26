@@ -17,6 +17,7 @@ use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::server::ops::ServerOp;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
 use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage, OpenMessageError};
@@ -26,7 +27,6 @@ use crate::bgp::wire::msg_open_types::{
 };
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update_types::MAX_2BYTE_ASN;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::LlgrConfig;
 use crate::telemetry::Unit;
 use std::io;
@@ -158,8 +158,7 @@ pub(super) fn extract_capabilities(open_msg: &OpenMessage) -> PeerCapabilities {
     {
         match cap.code {
             BgpCapabiltyCode::Multiprotocol => {
-                if let Ok(afi_safi) =
-                    crate::bgp::wire::multiprotocol::afi_safi_from_capability_bytes(&cap.val)
+                if let Ok(afi_safi) = crate::bgp::wire::mp::afi_safi_from_capability_bytes(&cap.val)
                 {
                     capabilities.multiprotocol.insert(afi_safi);
                 }

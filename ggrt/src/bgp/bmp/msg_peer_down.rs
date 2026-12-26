@@ -15,7 +15,7 @@
 use super::msg::{Message, MessageType};
 use super::utils::{PeerDistinguisher, PeerHeader};
 use crate::bgp::peer::FsmEvent;
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg::Message as BgpMessage;
 use std::net::IpAddr;
 use std::time::SystemTime;

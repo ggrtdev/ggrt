@@ -17,7 +17,7 @@
 
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_MARKER};
 use ggrt::bgp::wire::msg_update_types::{Nlri, PathId};
-use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
+use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::IpAddr;

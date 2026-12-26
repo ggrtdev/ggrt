@@ -26,24 +26,25 @@ pub(crate) mod ops_mgmt;
 pub(crate) mod prometheus;
 pub(crate) mod propagate;
 
-use crate::bgp::bmp::destination::{BmpDestination, BmpTcpClient};
+use crate::bgp::bmp::dest::{BmpDestination, BmpTcpClient};
 use crate::bgp::bmp::task::BmpTask;
 use crate::bgp::log::{error, info, warn};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::bgp::peer::outgoing_ttl;
 use crate::bgp::peer::BgpState;
-use crate::bgp::peer::{LocalConfig, Peer, PeerCapabilities, PeerOp, PeerStatistics};
+use crate::bgp::peer::{
+    LocalConfig, Peer, PeerCapabilities, PeerDownReason, PeerOp, PeerStatistics,
+};
 use crate::bgp::policy::{AfiSafiPolicies, Policy, PolicyContext};
 use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
 use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::{Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
 use crate::bgp::wire::msg_update::{NextHopAddr, UpdateMessage};
-use crate::bgp::wire::multiprotocol::AfiSafi;
 use crate::conf::bgp::{
     get_peer_llgr, BgpConfig, BmpConfig, PeerConfig, PrometheusConfig, RpkiCacheConfig,
     TransportType,
@@ -1554,7 +1555,7 @@ impl Drop for ServerThread {
 mod tests {
     use super::*;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
+    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::conf::bgp::PeerAddr;
     use crate::conf::testutil::TempDir;
     use crate::krib::{InterfaceInfo, MemoryKernel};

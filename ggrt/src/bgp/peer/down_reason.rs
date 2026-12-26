@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared types used across modules
+//! Why a peer went down, as BMP reports it (RFC 7854 Section 4.9).
 
-use crate::bgp::peer::FsmEvent;
+use super::FsmEvent;
 use crate::bgp::wire::msg_notification::NotificationMessage;
 use std::fmt;
 

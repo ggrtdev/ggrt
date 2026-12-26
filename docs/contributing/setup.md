@@ -48,10 +48,6 @@ make ci      # make test + Linux system tests (needs sudo), same as CI
 cargo test -p ggrt --test bgp_collision   # one integration test file
 ```
 
-ggsh tests run the real `ggbgpd` and `ggsh` binaries. `make test` builds them
-first. If you run `cargo test -p ggsh` directly, build them first with
-`cargo build --bin ggbgpd --bin ggsh`.
-
 See [Testing](testing.md) for how to write tests.
 
 ## AI

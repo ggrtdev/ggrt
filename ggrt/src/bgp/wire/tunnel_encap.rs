@@ -14,7 +14,7 @@
 
 //! Tunnel Encapsulation attribute (RFC 9012).
 
-use super::byte_reader::{exact, ByteReader, Truncated};
+use super::reader::{exact, ByteReader, Truncated};
 use crate::net::is_martian;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

@@ -21,13 +21,13 @@ use ggrt::bgp::bmp::msg_initiation::InitiationMessage;
 use ggrt::bgp::bmp::msg_peer_down::PeerDownMessage;
 use ggrt::bgp::bmp::msg_peer_up::PeerUpMessage;
 use ggrt::bgp::bmp::msg_route_monitoring::RouteMonitoringMessage;
-use ggrt::bgp::bmp::msg_statistics::{StatisticsReportMessage, StatisticsTlv};
+use ggrt::bgp::bmp::msg_stats::{StatisticsReportMessage, StatisticsTlv};
 use ggrt::bgp::bmp::msg_termination::{TerminationMessage, TerminationReason};
 use ggrt::bgp::bmp::utils::{
     InformationTlv, InitiationType, PeerHeader, TerminationType, PEER_HEADER_SIZE,
 };
 use ggrt::bgp::peer::FsmEvent;
-use ggrt::bgp::types::PeerDownReason;
+use ggrt::bgp::peer::PeerDownReason;
 use ggrt::bgp::wire::msg::{AfiSafiMask, MessageFormat, BGP_HEADER_SIZE_BYTES};
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::UpdateMessage;

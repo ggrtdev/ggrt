@@ -26,8 +26,8 @@ use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::DefinedSetType;
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
     bmp_block_from_config, peer_block_from_config, policy_definition_to_block,
     rpki_block_from_config, AsPathSetConfig, BmpConfig, CommunitySetConfig, DefinedSetConfig,

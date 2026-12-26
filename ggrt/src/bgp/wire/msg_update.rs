@@ -18,10 +18,10 @@ pub use super::msg_update_types::{
     LargeCommunity, NextHopAddr, Origin, PathAttrFlag, PathAttrValue, PathAttribute,
 };
 
-use super::bgpls_attr::LsAttr;
-use super::bgpls_nlri::{write_ls_nlri_list, LsNlri};
-use super::byte_reader::ByteReader;
-use super::ext_community::is_encapsulation;
+use super::ext_comm::is_encapsulation;
+use super::ls_attr::LsAttr;
+use super::ls_nlri::{write_ls_nlri_list, LsNlri};
+use super::mp::{Afi, AfiSafi, Safi};
 use super::msg::{Message, MessageFormat, MessageType, MAX_MESSAGE_SIZE, MIN_UPDATE_SIZE};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{
@@ -31,7 +31,7 @@ use super::msg_update_codec::{
 use super::msg_update_types::{
     make_nlri_list, MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN,
 };
-use super::multiprotocol::{Afi, AfiSafi, Safi};
+use super::reader::ByteReader;
 use super::tunnel_encap::TunnelEncap;
 use super::utils::{parse_nlri_list, ParserError};
 use crate::bgp::log::{debug, warn};
@@ -1192,10 +1192,11 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
 mod tests {
     use super::*;
     use crate::bgp::table::{PathAttrs, RouteSource};
-    use crate::bgp::wire::bgpls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
-    use crate::bgp::wire::bgpls_nlri::{
+    use crate::bgp::wire::ls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
+    use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
+    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
     use crate::bgp::wire::msg_update_codec::{
@@ -1203,7 +1204,6 @@ mod tests {
     };
     use crate::bgp::wire::msg_update_types::PathId;
     use crate::bgp::wire::msg_update_types::{AttrType, MpReachNlri, MpUnreachNlri};
-    use crate::bgp::wire::multiprotocol::{Afi, Safi};
     use crate::bgp::wire::{
         nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT, PATH_ATTR_COMMUNITIES_TWO,
         PATH_ATTR_EXTENDED_COMMUNITIES_TWO,
@@ -3234,7 +3234,7 @@ mod tests {
 
     #[test]
     fn test_ls_withdraw_roundtrip() {
-        use crate::bgp::wire::bgpls_nlri::{
+        use crate::bgp::wire::ls_nlri::{
             build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
         };
 

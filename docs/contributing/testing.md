@@ -10,7 +10,7 @@ How to write tests for ggrt. For the commands that run them, see
 |---|---|---|
 | `#[cfg(test)]` modules in `src/` | unit tests | `cargo test -p <crate> --lib` |
 | `ggrt/tests/` | integration tests: in-process servers over real TCP | `cargo test -p ggrt --test <file>` |
-| `ggsh/tests/` | ggsh end to end: real `ggbgpd` and `ggsh` subprocesses | `cargo test -p ggsh --test bgp` |
+| `ggrt/tests/sh_*.rs` | ggsh end to end: real `ggbgpd` and `ggsh` subprocesses | `cargo test -p ggrt --test sh_bgp` |
 | `systests/` | shell tests against release binaries in `${CARGO_TARGET_DIR:-target}/release`, or `BGPD` / `GGSH` | `make systest` |
 | `loadtests/` | load tests | `make loadtest` |
 
@@ -175,14 +175,12 @@ async fn test_invalid_marker() {
 
 ## ggsh tests
 
-`ggsh/tests/common` has the `Ggrt` harness. `Ggrt::new(seed_conf)` writes
+`ggrt/tests/utils/sh.rs` has the `Ggrt` harness. `Ggrt::new(seed_conf)` writes
 `ggrt.conf` into a temp dir, starts a real `ggbgpd` on it, and runs the real
 `ggsh` binary against it. Check results with `ggrt.client` (gRPC) or by
 reading `ggrt.conf` back.
 
-The binaries come from `GGBGPD_BIN` / `GGSH_BIN`, or from
-`{debug,release}` in the test's own target dir (`CARGO_TARGET_DIR` works). Rebuild them before you run these tests
-(`cargo build --bin ggbgpd --bin ggsh`), or you test stale binaries.
+Cargo builds both binaries before it runs these tests.
 
 ## Fuzzing
 

@@ -23,8 +23,8 @@ use crate::bgp::table::{
     rank_paths, AcceptedPath, Path, PathAttrs, PerFamily, RouteKey, RoutePath, RouteSource,
     RouteTable, DEFAULT_LOCAL_PREF,
 };
+use crate::bgp::wire::mp::{Afi, AfiSafi};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi};
 use crate::net::IpNetwork;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -799,8 +799,8 @@ mod tests {
     use super::*;
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::*;
-    use crate::bgp::wire::community;
-    use crate::bgp::wire::multiprotocol::Safi;
+    use crate::bgp::wire::comm;
+    use crate::bgp::wire::mp::Safi;
     use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -1161,7 +1161,7 @@ mod tests {
         let routes = vec![
             announce(1, Some(PathId::from(1))),
             announce(1, Some(PathId::from(2))),
-            announce_with(2, None, vec![community::NO_LLGR]),
+            announce_with(2, None, vec![comm::NO_LLGR]),
         ];
         update(&mut rib, routes, true);
         rib.mark_stale(test_peer_ip(), v4());
@@ -1180,7 +1180,7 @@ mod tests {
         let tagged = |path: &Arc<Path>| {
             (
                 path.remote_path_id,
-                path.attrs.communities.contains(&community::LLGR_STALE),
+                path.attrs.communities.contains(&comm::LLGR_STALE),
             )
         };
         let dest = rib.routes.get(&key(1)).unwrap();

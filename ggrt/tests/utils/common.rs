@@ -38,9 +38,10 @@ use ggrt::bgp::grpc::proto::{
     LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri, Origin, Path, Peer, PeerStatistics,
     PrefixMatch, PrefixSetData, RibType, Route, SessionConfig, StatementConfig, UnknownAttribute,
 };
-use ggrt::bgp::grpc::proto_community::{internal_to_proto_large_community, u64_to_proto_extcomm};
+use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_community, u64_to_proto_extcomm};
 use ggrt::bgp::grpc::{BgpClient, BgpGrpcService};
 use ggrt::bgp::server::BgpServer;
+use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use ggrt::bgp::wire::msg::{
     read_bgp_message, read_bgp_message_bytes, AfiSafiMask, BgpMessage, Message, MessageFormat,
     MessageType, BGP_MARKER, PRE_OPEN_FORMAT,
@@ -50,7 +51,6 @@ use ggrt::bgp::wire::msg_notification::NotificationMessage;
 use ggrt::bgp::wire::msg_open::OpenMessage;
 use ggrt::bgp::wire::msg_update::UpdateMessage;
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use ggrt::bgp::Server;
 use ggrt::conf::bgp::BgpConfig;
 use ggrt::conf::fs::{bind_socket, prev_path_for, ConfigChange};

@@ -15,7 +15,7 @@
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
-use crate::bgp::types::PeerDownReason;
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
@@ -26,7 +26,6 @@ use crate::bgp::wire::msg_open_types::{
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::attr_type_code;
-use crate::bgp::wire::multiprotocol::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
@@ -365,9 +364,10 @@ impl PendingRoute {
 pub(super) type RouteChanges = (Vec<RoutePath>, Vec<Withdrawal>);
 
 mod collision;
+mod down_reason;
 mod fsm;
 mod incoming;
-mod messages;
+mod msg;
 mod state_active;
 mod state_connect;
 mod state_established;
@@ -379,6 +379,7 @@ mod states;
 pub mod outgoing;
 
 // Re-export FSM types so they can be used from outside the peer module
+pub use down_reason::PeerDownReason;
 pub use fsm::{BgpState, Fsm, FsmEvent, FsmTimers};
 
 /// Errors that can occur during peer FSM event processing
@@ -464,7 +465,7 @@ pub enum PeerOp {
     /// Server notifies that loc-rib has been sent for an AFI/SAFI
     LocalRibSent {
         session_num: u64,
-        afi_safi: crate::bgp::wire::multiprotocol::AfiSafi,
+        afi_safi: crate::bgp::wire::mp::AfiSafi,
     },
 }
 
@@ -1249,7 +1250,7 @@ impl Peer {
         // Mirror the normal OPEN path (handle_message): store the peer's BGP
         // Router ID and negotiate capabilities from the received OPEN.
         self.bgp_id = Some(std::net::Ipv4Addr::from(open.bgp_identifier.to_be_bytes()));
-        let peer_capabilities = messages::extract_capabilities(&open);
+        let peer_capabilities = msg::extract_capabilities(&open);
         let event = FsmEvent::BgpOpenWithDelayOpenTimer(BgpOpenParams {
             peer_asn: open.asn,
             peer_hold_time: open.hold_time,
