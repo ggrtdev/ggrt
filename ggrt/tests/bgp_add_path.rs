@@ -71,12 +71,12 @@ async fn send_and_validate_addpath_routes(
     server5: &TestServer,
 ) {
     let server3_addr = server3.addr.to_string();
-    for (server, next_hop) in [(server1, "192.168.1.1"), (server2, "192.168.2.1")] {
+    for (server, nh) in [(server1, "192.168.1.1"), (server2, "192.168.2.1")] {
         announce_route(
             server,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: "10.0.0.0/24".to_string(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 ..Default::default()
             })),
         )
@@ -348,12 +348,12 @@ async fn test_addpath_rr_no_reflect_to_originator() {
     let (rr, client1, client2) = setup_rr_addpath_topology().await;
     let client1_addr = client1.addr.to_string();
 
-    for (server, next_hop) in [(&client1, "192.168.1.1"), (&client2, "192.168.2.1")] {
+    for (server, nh) in [(&client1, "192.168.1.1"), (&client2, "192.168.2.1")] {
         announce_route(
             server,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: "10.0.0.0/24".to_string(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 ..Default::default()
             })),
         )
@@ -405,7 +405,7 @@ async fn test_addpath_per_path_withdrawal() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(1, &[24, 10, 0, 0]),
@@ -419,7 +419,7 @@ async fn test_addpath_per_path_withdrawal() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 2, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 2, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(2, &[24, 10, 0, 0]),
@@ -428,9 +428,9 @@ async fn test_addpath_per_path_withdrawal() {
     fake.send_raw(&update2).await;
 
     let fake_addr = "127.0.0.2".to_string();
-    let ibgp_path = |next_hop: &str| {
+    let ibgp_path = |nh: &str| {
         build_path(PathParams {
-            next_hop: next_hop.to_string(),
+            next_hop: nh.to_string(),
             peer_addr: fake_addr.clone(),
             origin: Some(Origin::Igp),
             local_pref: Some(100),
@@ -477,7 +477,7 @@ async fn test_addpath_per_path_withdrawal() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 3, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 3, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(2, &[24, 10, 0, 0]),
@@ -520,7 +520,7 @@ async fn test_originator_id_rejection_preserves_other_paths() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 2, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 2, 1)),
             &attr_local_pref(100),
             &attr_originator_id(Ipv4Addr::new(3, 3, 3, 3)),
         ],
@@ -548,7 +548,7 @@ async fn test_originator_id_rejection_preserves_other_paths() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             &attr_local_pref(100),
             &attr_originator_id(Ipv4Addr::new(2, 2, 2, 2)),
         ],
@@ -647,9 +647,9 @@ async fn test_addpath_graceful_restart_stale_sweep() {
     )
     .await;
 
-    let ibgp_path = |next_hop: &str| {
+    let ibgp_path = |nh: &str| {
         build_path(PathParams {
-            next_hop: next_hop.to_string(),
+            next_hop: nh.to_string(),
             peer_addr: "127.0.0.2".to_string(),
             origin: Some(Origin::Igp),
             local_pref: Some(100),
@@ -663,7 +663,7 @@ async fn test_addpath_graceful_restart_stale_sweep() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(1, &[24, 10, 0, 0]),
@@ -676,7 +676,7 @@ async fn test_addpath_graceful_restart_stale_sweep() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 2, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 2, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(2, &[24, 10, 0, 0]),
@@ -909,7 +909,7 @@ async fn test_addpath_graceful_restart_identical_readvertise() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+            &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
             &attr_local_pref(100),
         ],
         &addpath_nlri(1, &[24, 10, 0, 0]),
@@ -959,12 +959,12 @@ async fn test_addpath_ibgp() {
     let (server1, server2, _server3, server4, _server5) =
         setup_addpath_topology(65003, 65003).await;
 
-    for (server, next_hop) in [(&server1, "192.168.1.1"), (&server2, "192.168.2.1")] {
+    for (server, nh) in [(&server1, "192.168.1.1"), (&server2, "192.168.2.1")] {
         announce_route(
             server,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: "10.0.0.0/24".to_string(),
-                next_hop: next_hop.to_string(),
+                next_hop: nh.to_string(),
                 ..Default::default()
             })),
         )

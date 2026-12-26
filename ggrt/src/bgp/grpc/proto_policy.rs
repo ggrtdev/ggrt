@@ -148,10 +148,10 @@ pub(super) fn proto_to_statement_config(
         med: a.med.map(MedActionConfig::Set),
         community: [("remove", a.remove_communities), ("add", a.add_communities)]
             .into_iter()
-            .filter(|(_, communities)| !communities.is_empty())
-            .map(|(operation, communities)| CommunityActionConfig {
+            .filter(|(_, comms)| !comms.is_empty())
+            .map(|(operation, comms)| CommunityActionConfig {
                 operation: operation.to_string(),
-                communities,
+                communities: comms,
             })
             .collect(),
         ext_community: Vec::new(),
@@ -324,12 +324,12 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
                 ls_node_router_id: s.conditions.ls_node_router_id,
             });
 
-            let mut add_communities = Vec::new();
-            let mut remove_communities = Vec::new();
+            let mut add_comms = Vec::new();
+            let mut remove_comms = Vec::new();
             for comm in s.actions.community {
                 match comm.operation.as_str() {
-                    "add" => add_communities.extend(comm.communities),
-                    _ => remove_communities.extend(comm.communities),
+                    "add" => add_comms.extend(comm.communities),
+                    _ => remove_comms.extend(comm.communities),
                 }
             }
 
@@ -341,8 +341,8 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
                     MedActionConfig::Set(v) => Some(v),
                     MedActionConfig::Remove { .. } => None,
                 }),
-                add_communities,
-                remove_communities,
+                add_communities: add_comms,
+                remove_communities: remove_comms,
                 set_rpki_state: s.actions.set_rpki_state.map(|r| {
                     match r {
                         RpkiValidationConfig::Valid => ProtoRpkiValidation::RpkiValid,

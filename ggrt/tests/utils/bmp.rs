@@ -257,55 +257,6 @@ impl FakeBmpServer {
         InitiationMessage { information }
     }
 
-    pub async fn read_peer_down(&mut self) -> PeerDownMessage {
-        let (message_type, body) = self.read_message().await;
-        assert_eq!(
-            message_type,
-            BmpMessageType::PeerDownNotification.as_u8(),
-            "Expected PeerDownNotification message"
-        );
-
-        let peer_header = parse_peer_header(&body);
-        let reason_code = body[PEER_HEADER_SIZE];
-        let offset = PEER_HEADER_SIZE + 1;
-
-        let reason = match reason_code {
-            1 => {
-                // LocalNotification - parse BGP NOTIFICATION
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
-                PeerDownReason::LocalNotification(notif)
-            }
-            2 => {
-                // LocalNoNotification - parse 2-byte FSM event code
-                let event_code = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap());
-                // Use HoldTimerExpires as placeholder since we can't reconstruct all variants
-                let fsm_event = match event_code {
-                    0 => None,
-                    10 => Some(FsmEvent::HoldTimerExpires),
-                    _ => Some(FsmEvent::ManualStop), // Placeholder
-                };
-                PeerDownReason::LocalNoNotification(fsm_event)
-            }
-            3 => {
-                // RemoteNotification - parse BGP NOTIFICATION
-                let notif_bytes = body[offset..].to_vec();
-                let notif =
-                    ggrt::bgp::wire::msg_notification::NotificationMessage::from_bytes(notif_bytes);
-                PeerDownReason::RemoteNotification(notif)
-            }
-            4 => PeerDownReason::RemoteNoNotification,
-            5 => PeerDownReason::PeerDeConfigured,
-            _ => panic!("Unknown peer down reason code: {}", reason_code),
-        };
-
-        PeerDownMessage {
-            peer_header,
-            reason,
-        }
-    }
-
     pub async fn read_route_monitoring(&mut self) -> RouteMonitoringMessage {
         let (message_type, body) = self.read_message().await;
         assert_eq!(
@@ -373,16 +324,6 @@ impl FakeBmpServer {
         assert_bmp_route_monitoring_msg(&msg, expected);
     }
 
-    pub async fn assert_peer_up(&mut self, expected: &ExpectedPeerUp) {
-        let msg = self.read_peer_up().await;
-        assert_bmp_peer_up_msg(&msg, expected);
-    }
-
-    pub async fn assert_peer_down(&mut self, expected: &ExpectedPeerDown) {
-        let msg = self.read_peer_down().await;
-        assert_bmp_peer_down_msg(&msg, expected);
-    }
-
     pub async fn assert_termination(&mut self, expected_reason: TerminationReason) {
         let msg = self.read_termination().await;
         assert_bmp_termination_msg(&msg, expected_reason);
@@ -395,46 +336,6 @@ impl FakeBmpServer {
     ) {
         let msg = self.read_initiation().await;
         assert_bmp_initiation_msg(&msg, expected_sys_name, expected_sys_descr);
-    }
-
-    pub async fn read_statistics(&mut self) -> StatisticsReportMessage {
-        let (message_type, body) = self.read_message().await;
-        assert_eq!(
-            message_type,
-            BmpMessageType::StatisticsReport.as_u8(),
-            "Expected Statistics Report message"
-        );
-
-        let peer_header = parse_peer_header(&body);
-        let offset = PEER_HEADER_SIZE;
-
-        // Stats count (4 bytes)
-        let stats_count = u32::from_be_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
-        let mut offset = offset + 4;
-
-        // Parse statistics TLVs
-        let mut statistics = Vec::new();
-        for _ in 0..stats_count {
-            let stat_type = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap());
-            offset += 2;
-
-            let stat_len =
-                u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap()) as usize;
-            offset += 2;
-
-            let stat_value = body[offset..offset + stat_len].to_vec();
-            offset += stat_len;
-
-            statistics.push(StatisticsTlv {
-                stat_type,
-                stat_value,
-            });
-        }
-
-        StatisticsReportMessage {
-            peer_header,
-            statistics,
-        }
     }
 
     /// Read until a Statistics Report matches, skipping Route Monitoring and
@@ -455,52 +356,6 @@ impl FakeBmpServer {
                 return;
             }
         }
-    }
-
-    /// Read and validate messages in any order
-    pub async fn assert_messages_no_order(&mut self, expected: &[ExpectedBmpMessage]) {
-        let mut remaining = expected.to_vec();
-
-        for _ in 0..expected.len() {
-            let (msg_type, body) = self.read_message().await;
-
-            let msg = if msg_type == BmpMessageType::PeerUpNotification.as_u8() {
-                BmpMessage::PeerUp(self.parse_peer_up_from_body(&body))
-            } else if msg_type == BmpMessageType::PeerDownNotification.as_u8() {
-                BmpMessage::PeerDown(self.parse_peer_down_from_body(&body))
-            } else if msg_type == BmpMessageType::StatisticsReport.as_u8() {
-                BmpMessage::StatisticsReport(self.parse_statistics_from_body(&body))
-            } else if msg_type == BmpMessageType::RouteMonitoring.as_u8() {
-                BmpMessage::RouteMonitoring(self.parse_route_monitoring_from_body(&body))
-            } else {
-                panic!("Unsupported message type: {}", msg_type);
-            };
-
-            let pos = remaining.iter().position(|exp_msg| match (&msg, exp_msg) {
-                (BmpMessage::PeerUp(a), ExpectedBmpMessage::PeerUp(e)) => {
-                    validate_bmp_peer_up_msg(a, e)
-                }
-                (BmpMessage::PeerDown(a), ExpectedBmpMessage::PeerDown(e)) => {
-                    validate_bmp_peer_down_msg(a, e)
-                }
-                (BmpMessage::StatisticsReport(a), ExpectedBmpMessage::Statistics(e)) => {
-                    validate_bmp_statistics_msg(a, e)
-                }
-                (BmpMessage::RouteMonitoring(a), ExpectedBmpMessage::RouteMonitoring(e)) => {
-                    validate_bmp_route_monitoring_msg(a, e)
-                }
-                _ => false,
-            });
-
-            assert!(pos.is_some(), "Unexpected message");
-            remaining.swap_remove(pos.unwrap());
-        }
-
-        assert!(
-            remaining.is_empty(),
-            "Missing expected messages: {:?}",
-            remaining
-        );
     }
 
     /// Read and validate messages in any order, skipping unexpected RouteMonitoring.
@@ -798,11 +653,6 @@ fn peer_down_reasons_match(actual: &PeerDownReason, expected: &PeerDownReason) -
     }
 }
 
-/// Assert that a PeerDownMessage matches expected values (ignoring timestamp)
-fn assert_bmp_peer_down_msg(actual: &PeerDownMessage, expected: &ExpectedPeerDown) {
-    assert!(validate_bmp_peer_down_msg(actual, expected));
-}
-
 fn validate_bmp_peer_up_msg(actual: &PeerUpMessage, expected: &ExpectedPeerUp) -> bool {
     actual.local_addr == expected.local_addr
         && actual.peer_header.peer_addr == expected.peer_addr
@@ -926,9 +776,4 @@ fn validate_bmp_statistics_msg(
     }
 
     true
-}
-
-/// Assert that a Statistics Report message matches expected values
-pub fn assert_bmp_statistics_msg(actual: &StatisticsReportMessage, expected: &ExpectedStatistics) {
-    assert!(validate_bmp_statistics_msg(actual, expected));
 }

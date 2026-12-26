@@ -275,7 +275,7 @@ async fn test_ls_route_withdrawal() {
 #[tokio::test]
 async fn test_ls_multiple_nlri_types() {
     let (server1, server2) = setup_two_peered_servers(ls_peer_config()).await;
-    let next_hop = Some(server2.addr.to_string());
+    let nh = Some(server2.addr.to_string());
 
     let node_nlri = make_ls_node_nlri(65002, &[10, 0, 0, 2]);
     let link_nlri = make_ls_link_nlri(
@@ -294,7 +294,7 @@ async fn test_ls_multiple_nlri_types() {
         RouteParams::Ls(Box::new(LsRouteParams {
             nlri: Some(node_nlri.clone()),
             attribute: Some(make_ls_node_attr("router2")),
-            next_hop: next_hop.clone(),
+            next_hop: nh.clone(),
         })),
     )
     .await;
@@ -304,7 +304,7 @@ async fn test_ls_multiple_nlri_types() {
         RouteParams::Ls(Box::new(LsRouteParams {
             nlri: Some(link_nlri.clone()),
             attribute: Some(make_ls_link_attr(10)),
-            next_hop: next_hop.clone(),
+            next_hop: nh.clone(),
         })),
     )
     .await;
@@ -314,7 +314,7 @@ async fn test_ls_multiple_nlri_types() {
         RouteParams::Ls(Box::new(LsRouteParams {
             nlri: Some(prefix_nlri.clone()),
             attribute: Some(make_ls_prefix_attr(100)),
-            next_hop,
+            next_hop: nh,
         })),
     )
     .await;
@@ -357,14 +357,14 @@ async fn test_ls_route_replace() {
     let (server1, server2) = setup_two_peered_servers(ls_peer_config()).await;
 
     let nlri = make_ls_node_nlri(65002, &[10, 0, 0, 2]);
-    let next_hop = Some(server2.addr.to_string());
+    let nh = Some(server2.addr.to_string());
 
     announce_route(
         &server2,
         RouteParams::Ls(Box::new(LsRouteParams {
             nlri: Some(nlri.clone()),
             attribute: Some(make_ls_node_attr("router2")),
-            next_hop: next_hop.clone(),
+            next_hop: nh.clone(),
         })),
     )
     .await;
@@ -384,7 +384,7 @@ async fn test_ls_route_replace() {
         RouteParams::Ls(Box::new(LsRouteParams {
             nlri: Some(nlri.clone()),
             attribute: Some(make_ls_node_attr("router2-updated")),
-            next_hop,
+            next_hop: nh,
         })),
     )
     .await;

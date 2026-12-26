@@ -200,7 +200,7 @@ fn received_nhs(dest: &Destination, peer_ip: IpAddr) -> HashSet<(RouteSource, Ne
         return HashSet::new();
     }
     dest.received_from(peer_ip)
-        .map(|path| (path.source(), *path.next_hop()))
+        .map(|path| (path.source(), *path.nh()))
         .collect()
 }
 
@@ -827,16 +827,12 @@ mod tests {
         announce_with(octet, remote_path_id, vec![])
     }
 
-    fn announce_with(
-        octet: u8,
-        remote_path_id: Option<PathId>,
-        communities: Vec<u32>,
-    ) -> PendingRoute {
+    fn announce_with(octet: u8, remote_path_id: Option<PathId>, comms: Vec<u32>) -> PendingRoute {
         PendingRoute::Announce(RoutePath {
             key: key(octet),
             path: create_test_path_with(test_peer_ip(), Ipv4Addr::new(192, 0, 2, 1), |p| {
                 p.remote_path_id = remote_path_id;
-                p.update_attrs(|attrs| attrs.communities = communities.into());
+                p.update_attrs(|attrs| attrs.communities = comms.into());
             }),
         })
     }

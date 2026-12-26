@@ -68,7 +68,7 @@ pub async fn show_routes(
     Ok(())
 }
 
-pub async fn show_next_hops(client: &mut KribServiceClient<Channel>) -> Result<(), Box<dyn Error>> {
+pub async fn show_nhs(client: &mut KribServiceClient<Channel>) -> Result<(), Box<dyn Error>> {
     let mut stream = client
         .list_next_hops(ListNextHopsRequest {})
         .await?
@@ -76,7 +76,7 @@ pub async fn show_next_hops(client: &mut KribServiceClient<Channel>) -> Result<(
     let mut rows = Vec::new();
     let mut total = 0;
     while let Some(status) = stream.message().await? {
-        rows.extend(next_hop_rows(&status));
+        rows.extend(nh_rows(&status));
         total += 1;
     }
     if total == 0 {
@@ -111,7 +111,7 @@ fn route_rows(route: &Route) -> Vec<[String; 7]> {
     let mut rows: Vec<[String; 7]> = Vec::new();
     for line in 0..route.next_hops.len().max(route.gateways.len()).max(1) {
         let first = line == 0;
-        let nh = route.next_hops.get(line).map(format_next_hop);
+        let nh = route.next_hops.get(line).map(format_nh);
         let gateway = route.gateways.get(line);
         rows.push([
             cell(first, &route.prefix),
@@ -130,7 +130,7 @@ fn route_rows(route: &Route) -> Vec<[String; 7]> {
 }
 
 /// One row, and one more for each further gateway.
-fn next_hop_rows(status: &NextHopStatus) -> Vec<[String; 7]> {
+fn nh_rows(status: &NextHopStatus) -> Vec<[String; 7]> {
     let nh = status.next_hop.clone().unwrap_or_default();
     let kind = match nh.kind() {
         NextHopKind::Direct => "direct",
@@ -152,7 +152,7 @@ fn next_hop_rows(status: &NextHopStatus) -> Vec<[String; 7]> {
             let first = line == 0;
             let gateway = status.gateways.get(line);
             [
-                cell(first, &format_next_hop(&nh)),
+                cell(first, &format_nh(&nh)),
                 cell(first, kind),
                 cell(first, status.route.as_deref().unwrap_or("-")),
                 cell(first, metric.as_deref().unwrap_or("-")),
@@ -176,7 +176,7 @@ fn cell(first: bool, value: &str) -> String {
 }
 
 /// `fe80::2%eth1` for a link-local address.
-fn format_next_hop(nh: &NextHop) -> String {
+fn format_nh(nh: &NextHop) -> String {
     match &nh.interface {
         Some(interface) => format!("{}%{}", nh.addr, interface),
         None => nh.addr.clone(),
@@ -239,7 +239,7 @@ mod tests {
         }
     }
 
-    fn next_hop(addr: &str, kind: NextHopKind) -> NextHop {
+    fn nh(addr: &str, kind: NextHopKind) -> NextHop {
         NextHop {
             addr: addr.to_string(),
             kind: kind.into(),
@@ -255,7 +255,7 @@ mod tests {
             kind: RouteKind::Unicast.into(),
             next_hops: nhs
                 .iter()
-                .map(|nh| next_hop(nh, NextHopKind::Direct))
+                .map(|addr| nh(addr, NextHopKind::Direct))
                 .collect(),
             gateways: Vec::new(),
             state: state.into(),
@@ -307,10 +307,10 @@ Prefix          Proto   Metric  Next hop    Gateway             Interface  State
     }
 
     #[test]
-    fn test_next_hop_table() {
+    fn test_nh_table() {
         let statuses = [
             NextHopStatus {
-                next_hop: Some(next_hop("10.255.0.1", NextHopKind::Recursive)),
+                next_hop: Some(nh("10.255.0.1", NextHopKind::Recursive)),
                 state: NextHopState::Reachable.into(),
                 route: Some("10.255.0.0/16".to_string()),
                 metric: Some(10),
@@ -319,7 +319,7 @@ Prefix          Proto   Metric  Next hop    Gateway             Interface  State
             NextHopStatus {
                 next_hop: Some(NextHop {
                     interface: Some("eth1".to_string()),
-                    ..next_hop("fe80::2", NextHopKind::LinkLocal)
+                    ..nh("fe80::2", NextHopKind::LinkLocal)
                 }),
                 state: NextHopState::Unreachable.into(),
                 route: None,
@@ -327,7 +327,7 @@ Prefix          Proto   Metric  Next hop    Gateway             Interface  State
                 gateways: Vec::new(),
             },
         ];
-        let rows: Vec<_> = statuses.iter().flat_map(next_hop_rows).collect();
+        let rows: Vec<_> = statuses.iter().flat_map(nh_rows).collect();
         let expected = "\
 Next hop      Type        Route          Metric  Gateway    Interface  State
 10.255.0.1    recursive   10.255.0.0/16  10      192.0.2.1  eth0       reachable

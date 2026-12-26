@@ -441,16 +441,12 @@ fn push_gateway(buf: &mut Vec<u8>, prefix: &IpNetwork, gateway: IpAddr) {
 
 /// An `RTA_MULTIPATH` entry: `struct rtnexthop` (length, flags, weight
 /// minus one, interface), then the gateway.
-fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, next_hop: &KernelNextHop) {
+fn push_rtnexthop(buf: &mut Vec<u8>, prefix: &IpNetwork, nh: &KernelNextHop) {
     let start = buf.len();
-    let flags = if next_hop.gateway.onlink {
-        RTNH_F_ONLINK
-    } else {
-        0
-    };
-    buf.extend_from_slice(&[0, 0, flags, next_hop.weight.to_kernel()]);
-    buf.extend_from_slice(&next_hop.gateway.ifindex.get().to_ne_bytes());
-    push_gateway(buf, prefix, next_hop.gateway.addr);
+    let flags = if nh.gateway.onlink { RTNH_F_ONLINK } else { 0 };
+    buf.extend_from_slice(&[0, 0, flags, nh.weight.to_kernel()]);
+    buf.extend_from_slice(&nh.gateway.ifindex.get().to_ne_bytes());
+    push_gateway(buf, prefix, nh.gateway.addr);
     let len = (buf.len() - start) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
 }
@@ -544,7 +540,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
     };
     let nhs = match (kind, multipath) {
         (FibRouteKind::Unicast, Some(data)) => decode_multipath(data),
-        (FibRouteKind::Unicast, None) => decode_next_hop(None, flags as u8, Weight::ONE, attrs)
+        (FibRouteKind::Unicast, None) => decode_fib_nh(None, flags as u8, Weight::ONE, attrs)
             .into_iter()
             .collect(),
         _ => Vec::new(),
@@ -564,7 +560,7 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
 /// `RTA_OIF`, with its `RTNH_F_*` flags. None without an interface (a route by
 /// next hop id only), with encapsulation (e.g. MPLS labels), which we can't
 /// write, or if the gateway isn't an IP address.
-fn decode_next_hop(
+fn decode_fib_nh(
     mut ifindex: Option<InterfaceIndex>,
     flags: u8,
     weight: Weight,
@@ -602,7 +598,7 @@ fn decode_multipath(mut data: &[u8]) -> Vec<FibNextHop> {
         if len < RTNH_LEN || len > data.len() {
             break;
         }
-        nhs.extend(decode_next_hop(
+        nhs.extend(decode_fib_nh(
             InterfaceIndex::new(read_u32(&data[4..])),
             data[2],
             Weight::from_kernel(data[3]),
@@ -811,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_delete_has_no_next_hop() {
+    fn test_encode_delete_has_no_nh() {
         let buf = encode_delete(30, &net("2001:db8::/32"));
         assert_eq!(
             &buf[NLMSG_HDRLEN..NLMSG_HDRLEN + 8],
@@ -831,7 +827,7 @@ mod tests {
         assert_eq!(types, vec![RTA_TABLE, RTA_DST, RTA_PRIORITY]);
     }
 
-    fn next_hop(gateway: Option<&str>, ifindex: u32) -> FibNextHop {
+    fn nh(gateway: Option<&str>, ifindex: u32) -> FibNextHop {
         let ifindex = iface_index(ifindex);
         FibNextHop {
             via: gateway.map_or(Via::Interface(ifindex), |gateway| {
@@ -870,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn test_onlink_next_hop_round_trip() {
+    fn test_onlink_nh_round_trip() {
         for (prefix, gateway) in [
             ("10.0.0.0/24", "198.51.100.1"),
             ("2001:db8::/32", "2001:db8:1::1"),
@@ -1039,12 +1035,12 @@ mod tests {
                     0,
                     &[(RTA_GATEWAY, gateway("192.0.2.1")), oif.clone()],
                 ),
-                Some((Unicast, vec![next_hop(Some("192.0.2.1"), 2)])),
+                Some((Unicast, vec![nh(Some("192.0.2.1"), 2)])),
             ),
             (
                 "connected",
                 other_route("10.0.0.0/8", RTN_UNICAST, 0, slice::from_ref(&oif)),
-                Some((Unicast, vec![next_hop(None, 2)])),
+                Some((Unicast, vec![nh(None, 2)])),
             ),
             (
                 "onlink gateway",
@@ -1083,7 +1079,7 @@ mod tests {
             (
                 "IPv6 gateway with RTA_VIA",
                 other_route("10.0.0.0/8", RTN_UNICAST, 0, &[(RTA_VIA, via), oif]),
-                Some((Unicast, vec![next_hop(Some("fe80::1"), 2)])),
+                Some((Unicast, vec![nh(Some("fe80::1"), 2)])),
             ),
             (
                 "multipath",
@@ -1091,10 +1087,10 @@ mod tests {
                 Some((
                     Unicast,
                     vec![
-                        next_hop(Some("192.0.2.1"), 2),
+                        nh(Some("192.0.2.1"), 2),
                         FibNextHop {
                             weight: Weight::new(4).unwrap(),
-                            ..next_hop(Some("192.0.2.2"), 3)
+                            ..nh(Some("192.0.2.2"), 3)
                         },
                     ],
                 )),

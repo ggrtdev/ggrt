@@ -42,14 +42,14 @@ pub use server::{
     PolicyDirection, ResetType, Server, ServerInfo, Table,
 };
 pub use table::{rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource};
-pub use wire::large_comm::LargeCommunity;
+pub use wire::comm_large::LargeCommunity;
 pub use wire::ls_attr::LsAttr;
 pub use wire::ls_nlri::LsNlri;
 pub use wire::mp::{Afi, AfiSafi, Safi};
 pub use wire::msg_update::{
     Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttribute,
 };
-pub use wire::tunnel_encap::{Tunnel, TunnelEncap, TunnelEndpoint};
+pub use wire::tunnel::{Tunnel, TunnelEncap, TunnelEndpoint};
 
 #[cfg(test)]
 pub(crate) mod test_helpers {

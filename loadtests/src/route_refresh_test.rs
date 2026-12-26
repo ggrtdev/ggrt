@@ -80,10 +80,10 @@ const EORR: [u8; 23] = [
 
 /// UPDATE from the flooder for `prefix`.
 fn flooder_update(prefix: IpNetwork) -> Vec<u8> {
-    let next_hop: Ipv4Addr = FLOODER_ADDR.parse().unwrap();
+    let nh: Ipv4Addr = FLOODER_ADDR.parse().unwrap();
     create_update_message(
         vec![prefix],
-        next_hop,
+        nh,
         vec![65200],
         Origin::IGP,
         None,

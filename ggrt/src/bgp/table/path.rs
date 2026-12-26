@@ -26,7 +26,7 @@ use crate::bgp::wire::msg_update::{
 };
 use crate::bgp::wire::msg_update_types::PathId;
 use crate::bgp::wire::msg_update_types::{AsPath, LargeCommunity, AS_TRANS};
-use crate::bgp::wire::tunnel_encap::TunnelEncap;
+use crate::bgp::wire::tunnel::TunnelEncap;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
@@ -75,11 +75,11 @@ impl Intern for PathAttrs {
 impl PathAttrs {
     /// Attributes for a locally originated route: origin IGP, empty AS path,
     /// no optional attributes. Set more fields with struct update syntax.
-    pub fn local(next_hop: NextHopAddr) -> Self {
+    pub fn local(nh: NextHopAddr) -> Self {
         PathAttrs {
             origin: Origin::IGP,
             as_path: ThinVec::new(),
-            next_hop,
+            next_hop: nh,
             source: RouteSource::Local,
             local_pref: None,
             med: None,
@@ -162,7 +162,7 @@ impl Path {
         &self.attrs.as_path
     }
 
-    pub fn next_hop(&self) -> &NextHopAddr {
+    pub fn nh(&self) -> &NextHopAddr {
         &self.attrs.next_hop
     }
 
@@ -190,15 +190,15 @@ impl Path {
         self.attrs.aggregator.clone()
     }
 
-    pub fn communities(&self) -> &[u32] {
+    pub fn comms(&self) -> &[u32] {
         &self.attrs.communities
     }
 
-    pub fn extended_communities(&self) -> &[u64] {
+    pub fn ext_comms(&self) -> &[u64] {
         &self.attrs.extended_communities
     }
 
-    pub fn large_communities(&self) -> &[LargeCommunity] {
+    pub fn large_comms(&self) -> &[LargeCommunity] {
         &self.attrs.large_communities
     }
 
@@ -238,9 +238,9 @@ impl Path {
         source: RouteSource,
         peer_supports_4byte_asn: bool,
     ) -> Option<Self> {
-        let next_hop = match field {
-            NlriField::Classic => update_msg.next_hop_attr()?,
-            NlriField::MpReach => update_msg.mp_reach_next_hop()?,
+        let nh = match field {
+            NlriField::Classic => update_msg.nh_attr()?,
+            NlriField::MpReach => update_msg.mp_reach_nh()?,
         };
         let origin = update_msg.origin()?;
         let as_path_segments = update_msg.as_path()?;
@@ -252,15 +252,15 @@ impl Path {
         Some(Path::new(PathAttrs {
             origin,
             as_path: as_path.into(),
-            next_hop,
+            next_hop: nh,
             source,
             local_pref: update_msg.local_pref(),
             med: update_msg.med(),
             atomic_aggregate: update_msg.atomic_aggregate(),
             aggregator,
-            communities: update_msg.communities().unwrap_or_default().into(),
-            extended_communities: update_msg.extended_communities().unwrap_or_default().into(),
-            large_communities: update_msg.large_communities().unwrap_or_default().into(),
+            communities: update_msg.comms().unwrap_or_default().into(),
+            extended_communities: update_msg.ext_comms().unwrap_or_default().into(),
+            large_communities: update_msg.large_comms().unwrap_or_default().into(),
             unknown_attrs: update_msg.unknown_attrs().into(),
             originator_id: update_msg.originator_id(),
             cluster_list: update_msg.cluster_list().unwrap_or_default().into(),
@@ -742,15 +742,15 @@ mod tests {
             ),
         ];
 
-        for (name, communities1, lp1, communities2, lp2, expected) in tests {
+        for (name, comms1, lp1, comms2, lp2, expected) in tests {
             let mut path1 = make_base_path();
             let mut path2 = make_base_path();
             path1.update_attrs(|attrs1| {
-                attrs1.communities = communities1.into();
+                attrs1.communities = comms1.into();
                 attrs1.local_pref = Some(lp1);
             });
             path2.update_attrs(|attrs2| {
-                attrs2.communities = communities2.into();
+                attrs2.communities = comms2.into();
                 attrs2.local_pref = Some(lp2);
             });
             assert_eq!(path1.best_path_cmp(&path2), expected, "test case: {}", name);
@@ -959,10 +959,7 @@ mod tests {
         assert!(path.is_some());
         let path = path.unwrap();
         assert_eq!(path.origin(), Origin::IGP);
-        assert_eq!(
-            path.next_hop(),
-            &NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1))
-        );
+        assert_eq!(path.nh(), &NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)));
         assert_eq!(path.local_pref(), Some(100));
         assert_eq!(path.med(), Some(50));
         assert!(path.atomic_aggregate());

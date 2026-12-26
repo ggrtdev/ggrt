@@ -241,7 +241,7 @@ impl Destination {
                 Route::Protocol { .. } => &[],
             })
             .chain(stale.into_iter().flat_map(|stale| &stale.nhs))
-            .map(|next_hop| next_hop.via.ifindex())
+            .map(|nh| nh.via.ifindex())
             .collect()
     }
 

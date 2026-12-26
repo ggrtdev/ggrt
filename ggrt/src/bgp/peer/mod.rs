@@ -12,27 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::log::{debug, error, info};
+use crate::bgp::log::{debug, error};
 use crate::bgp::server::ops::ServerOp;
 use crate::bgp::table::{RouteKey, RoutePath, Withdrawal};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message, MessageFormat, PRE_OPEN_FORMAT};
+use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat, PRE_OPEN_FORMAT};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_open::OpenMessage;
-use crate::bgp::wire::msg_open_types::{
-    AddPathCapability, AddPathMode, ExtendedNextHopCapability, GracefulRestartCapability,
-    LlgrCapability,
-};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::utils::ParserError;
 use crate::conf::bgp::{LlgrConfig, PeerConfig};
 use crate::krib::KribClient;
 use crate::net::{TTL_MAX, TTL_ONE_HOP};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fmt;
-use std::io::{Error, ErrorKind};
+use std::io::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -41,24 +36,8 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
-use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
-
-/// Runtime Graceful Restart state for a peer (RFC 4724)
-#[derive(Debug)]
-pub struct GracefulRestartState {
-    /// Per-AFI/SAFI restart state (true = in restart for this AFI/SAFI)
-    pub in_restart: HashMap<AfiSafi, bool>,
-    /// Restart timer task handle
-    pub restart_timer: Option<JoinHandle<()>>,
-    /// End-of-RIB markers received (per AFI/SAFI)
-    pub eor_received: HashSet<AfiSafi>,
-    /// AFI/SAFIs the peer advertised GR support for
-    pub afi_safis: HashSet<AfiSafi>,
-}
 
 /// Whether a peer may be several hops away: its `multihop`, else false for
 /// eBGP (RFC 4271 Section 6.3) and true for iBGP.
@@ -79,213 +58,6 @@ pub(crate) fn outgoing_ttl(config: &PeerConfig, local_asn: u32) -> u8 {
         TTL_ONE_HOP
     } else {
         TTL_MAX
-    }
-}
-
-/// RFC 9494 Section 5: LLGR applies only to families we advertised it for.
-/// Stays Some if the peer sent the capability, so it still gets LLGR_STALE routes.
-fn negotiate_llgr(
-    local: Option<&LlgrCapability>,
-    peer: Option<&LlgrCapability>,
-) -> Option<LlgrCapability> {
-    let mut negotiated = peer?.clone();
-    negotiated.entries.retain(|entry| {
-        local.is_some_and(|cap| {
-            cap.entries
-                .iter()
-                .any(|ours| ours.afi_safi == entry.afi_safi)
-        })
-    });
-    Some(negotiated)
-}
-
-/// RFC 7911 Section 4: per AFI/SAFI, a side sends ADD-PATH if it can send
-/// and the other side can receive.
-fn negotiate_add_path(
-    local: Option<&AddPathCapability>,
-    peer: Option<&AddPathCapability>,
-) -> Option<AddPathCapability> {
-    let (local, peer) = (local?, peer?);
-    let entries: Vec<_> = local
-        .entries
-        .iter()
-        .filter_map(|(afi_safi, local_mode)| {
-            let (_, peer_mode) = peer
-                .entries
-                .iter()
-                .find(|(peer_afi_safi, _)| peer_afi_safi == afi_safi)?;
-            let mode = AddPathMode::from_flags(
-                local_mode.can_send() && peer_mode.can_receive(),
-                local_mode.can_receive() && peer_mode.can_send(),
-            )?;
-            Some((*afi_safi, mode))
-        })
-        .collect();
-    (!entries.is_empty()).then_some(AddPathCapability { entries })
-}
-
-/// BGP capabilities negotiated between peers
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PeerCapabilities {
-    /// Multiprotocol extensions (RFC 4760)
-    pub multiprotocol: HashSet<AfiSafi>,
-    /// Route Refresh capability (RFC 2918)
-    pub route_refresh: bool,
-    /// Enhanced Route Refresh capability (RFC 7313)
-    pub enhanced_route_refresh: bool,
-    /// Four-Octet ASN capability (RFC 6793)
-    /// Contains the peer's 4-byte ASN if advertised
-    pub four_octet_asn: Option<u32>,
-    /// Graceful Restart capability (RFC 4724)
-    /// Contains what the peer advertised in their OPEN message
-    pub graceful_restart: Option<GracefulRestartCapability>,
-    /// ADD-PATH capability (RFC 7911)
-    /// Contains the negotiated ADD-PATH send/receive per AFI/SAFI
-    pub add_path: Option<AddPathCapability>,
-    /// Long-Lived Graceful Restart capability (RFC 9494)
-    pub llgr: Option<LlgrCapability>,
-    /// Extended Next Hop Encoding capability (RFC 8950)
-    pub extended_next_hop: ExtendedNextHopCapability,
-}
-
-impl PeerCapabilities {
-    /// The capabilities in use on a session: those both sides advertised
-    /// (RFC 5492). `local` is what our OPEN advertised.
-    pub fn negotiate(local: &Self, peer: &Self) -> Self {
-        let local_afi_safis: HashSet<AfiSafi> = local.afi_safis().into_iter().collect();
-        PeerCapabilities {
-            multiprotocol: local_afi_safis
-                .intersection(&peer.multiprotocol)
-                .copied()
-                .collect(),
-            route_refresh: local.route_refresh && peer.route_refresh,
-            enhanced_route_refresh: local.enhanced_route_refresh && peer.enhanced_route_refresh,
-            four_octet_asn: local.four_octet_asn.and(peer.four_octet_asn),
-            add_path: negotiate_add_path(local.add_path.as_ref(), peer.add_path.as_ref()),
-            // RFC 4724 Section 4.2: helper procedures depend on the peer's capability
-            graceful_restart: peer.graceful_restart.clone(),
-            llgr: negotiate_llgr(local.llgr.as_ref(), peer.llgr.as_ref()),
-            extended_next_hop: local.extended_next_hop.intersect(&peer.extended_next_hop),
-        }
-    }
-
-    /// Extended next hop (RFC 8950): IPv4 AFI/SAFIs whose routes may carry an
-    /// IPv6 next hop.
-    pub fn extended_next_hop_mask(&self) -> AfiSafiMask {
-        self.extended_next_hop
-            .entries
-            .iter()
-            .filter(|(_, next_hop_afi)| *next_hop_afi == Afi::Ipv6)
-            .fold(AfiSafiMask::NONE, |mask, (afi_safi, _)| mask.with(afi_safi))
-    }
-
-    /// Check if a specific AFI/SAFI is negotiated, including implicit IPv4 Unicast
-    pub fn supports_afi_safi(&self, afi_safi: &AfiSafi) -> bool {
-        self.afi_safis().contains(afi_safi)
-    }
-
-    /// Check if peer supports 4-byte ASNs (RFC 6793)
-    pub fn supports_four_octet_asn(&self) -> bool {
-        self.four_octet_asn.is_some()
-    }
-
-    /// Get Graceful Restart AFI/SAFIs (empty if not advertised)
-    pub fn gr_afi_safis(&self) -> Vec<AfiSafi> {
-        self.graceful_restart
-            .as_ref()
-            .map(|gr_cap| gr_cap.afi_safis())
-            .unwrap_or_default()
-    }
-
-    /// Check if ADD-PATH send is negotiated for a specific AFI/SAFI
-    pub fn add_path_send_negotiated(&self, afi_safi: &AfiSafi) -> bool {
-        self.add_path
-            .as_ref()
-            .map(|ap| {
-                ap.entries
-                    .iter()
-                    .any(|(entry_afi_safi, mode)| entry_afi_safi == afi_safi && mode.can_send())
-            })
-            .unwrap_or(false)
-    }
-
-    /// Negotiated AFI/SAFIs. RFC 4760: if multiprotocol is not negotiated,
-    /// IPv4 Unicast is assumed.
-    pub fn afi_safis(&self) -> Vec<AfiSafi> {
-        if self.multiprotocol.is_empty() {
-            vec![AfiSafi::new(Afi::Ipv4, Safi::Unicast)]
-        } else {
-            self.multiprotocol.iter().copied().collect()
-        }
-    }
-
-    /// Negotiated AFI/SAFIs as a mask.
-    fn afi_safi_mask(&self) -> AfiSafiMask {
-        self.afi_safis()
-            .iter()
-            .fold(AfiSafiMask::NONE, |mask, afi_safi| mask.with(afi_safi))
-    }
-
-    /// MessageFormat for parsing incoming UPDATEs from this peer.
-    /// Includes ADD-PATH for all AFI/SAFIs where receive is negotiated.
-    pub fn receive_format(&self, session_type: Option<SessionType>) -> MessageFormat {
-        let mut add_path = AfiSafiMask::NONE;
-        if let Some(ap) = &self.add_path {
-            for (afi_safi, mode) in &ap.entries {
-                if mode.can_receive() {
-                    add_path = add_path.with(afi_safi);
-                }
-            }
-        }
-        MessageFormat {
-            use_4byte_asn: self.supports_four_octet_asn(),
-            add_path,
-            afi_safis: self.afi_safi_mask(),
-            is_ebgp: session_type == Some(SessionType::Ebgp),
-            enhanced_rr: self.enhanced_route_refresh,
-            extended_next_hop: self.extended_next_hop_mask(),
-        }
-    }
-
-    /// Build MessageFormat for encoding outgoing messages to this peer.
-    /// Includes ADD-PATH for all AFI/SAFIs where send is negotiated.
-    pub fn send_format(&self, session_type: Option<SessionType>) -> MessageFormat {
-        let mut add_path = AfiSafiMask::NONE;
-        if let Some(ap) = &self.add_path {
-            for (afi_safi, mode) in &ap.entries {
-                if mode.can_send() {
-                    add_path = add_path.with(afi_safi);
-                }
-            }
-        }
-        MessageFormat {
-            use_4byte_asn: self.supports_four_octet_asn(),
-            add_path,
-            afi_safis: self.afi_safi_mask(),
-            is_ebgp: session_type == Some(SessionType::Ebgp),
-            enhanced_rr: self.enhanced_route_refresh,
-            extended_next_hop: self.extended_next_hop_mask(),
-        }
-    }
-
-    /// Check if ADD-PATH receive is negotiated for a specific AFI/SAFI
-    pub fn add_path_receive_negotiated(&self, afi_safi: &AfiSafi) -> bool {
-        self.add_path
-            .as_ref()
-            .map(|ap| {
-                ap.entries
-                    .iter()
-                    .any(|(entry_afi_safi, mode)| entry_afi_safi == afi_safi && mode.can_receive())
-            })
-            .unwrap_or(false)
-    }
-
-    /// Check if ADD-PATH receive is negotiated for any AFI/SAFI
-    pub fn add_path_receive(&self) -> bool {
-        self.add_path
-            .as_ref()
-            .map(|ap| ap.entries.iter().any(|(_, mode)| mode.can_receive()))
-            .unwrap_or(false)
     }
 }
 
@@ -363,8 +135,13 @@ impl PendingRoute {
 /// (announced routes, withdrawn routes)
 pub(super) type RouteChanges = (Vec<RoutePath>, Vec<Withdrawal>);
 
+mod caps;
 mod collision;
-mod down_reason;
+mod conn;
+mod restart;
+pub use caps::PeerCapabilities;
+use conn::PeerConn;
+pub use restart::GracefulRestartState;
 mod fsm;
 mod incoming;
 mod msg;
@@ -377,10 +154,35 @@ mod state_opensent;
 mod states;
 
 pub mod outgoing;
+mod outgoing_attrs;
 
 // Re-export FSM types so they can be used from outside the peer module
-pub use down_reason::PeerDownReason;
 pub use fsm::{BgpState, Fsm, FsmEvent, FsmTimers};
+
+// TODO: Add support for RFC 9069 reason 6 (Local system closed, TLV data follows)
+// for Loc-RIB monitoring support
+/// Why a peer went down, as BMP reports it (RFC 7854 Section 4.9).
+#[derive(Clone, Debug)]
+pub enum PeerDownReason {
+    LocalNotification(NotificationMessage), // reason 1: local sent NOTIFICATION (data = BGP NOTIFICATION PDU)
+    LocalNoNotification(Option<FsmEvent>), // reason 2: local closed, no NOTIFICATION (data = 2-byte FSM event code, 0 if none)
+    RemoteNotification(NotificationMessage), // reason 3: remote sent NOTIFICATION (data = BGP NOTIFICATION PDU)
+    RemoteNoNotification,                    // reason 4: remote closed, no NOTIFICATION (no data)
+    PeerDeConfigured,                        // reason 5: peer de-configured (no data)
+}
+
+impl fmt::Display for PeerDownReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            PeerDownReason::LocalNotification(_) => "local-notification",
+            PeerDownReason::LocalNoNotification(_) => "local-no-notification",
+            PeerDownReason::RemoteNotification(_) => "remote-notification",
+            PeerDownReason::RemoteNoNotification => "remote-no-notification",
+            PeerDownReason::PeerDeConfigured => "peer-deconfigured",
+        };
+        write!(formatter, "{}", reason)
+    }
+}
 
 /// Errors that can occur during peer FSM event processing
 #[derive(Debug)]
@@ -505,147 +307,6 @@ pub struct PeerStatistics {
     pub adj_rib_in_count: u64,
 }
 
-/// How long a NOTIFICATION waits for a peer that isn't reading.
-const NOTIFICATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A message for the write task.
-enum Outgoing {
-    Message(Vec<u8>),
-    /// Drops the messages still queued and is written last.
-    Notification(Vec<u8>),
-}
-
-/// A TCP connection to the peer. Its own tasks read and write the socket, so
-/// the peer task never waits on it.
-struct PeerConn {
-    /// Messages from the peer.
-    msg_rx: mpsc::Receiver<Result<Vec<u8>, ParserError>>,
-    /// Messages to the peer.
-    msg_tx: mpsc::UnboundedSender<Outgoing>,
-    local_addr: Option<SocketAddr>,
-    remote_addr: Option<SocketAddr>,
-    /// OPEN we sent on this connection.
-    sent_open: Option<OpenMessage>,
-    read_task: JoinHandle<()>,
-}
-
-/// The write task ends with the connection, unless it is writing a
-/// NOTIFICATION.
-impl Drop for PeerConn {
-    fn drop(&mut self) {
-        self.read_task.abort();
-    }
-}
-
-impl PeerConn {
-    /// Creates a new PeerConn and spawns its read and write tasks
-    ///
-    /// The read task runs `read_bgp_message_bytes` in a loop, sending raw bytes to a channel.
-    /// This ensures the read operation cannot be cancelled mid-execution by tokio::select!,
-    /// preventing TCP stream desynchronization.
-    /// The Peer task will parse these bytes using negotiated capabilities.
-    fn new(tx: OwnedWriteHalf, mut rx: OwnedReadHalf) -> Self {
-        use crate::bgp::wire::msg::read_bgp_message_bytes;
-
-        let (read_tx, msg_rx) = mpsc::channel(16);
-
-        let read_task = tokio::spawn(async move {
-            loop {
-                match read_bgp_message_bytes(&mut rx).await {
-                    Ok(bytes) => {
-                        if read_tx.send(Ok(bytes)).await.is_err() {
-                            // Receiver dropped, exit cleanly
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        // Send error and exit - connection will be torn down
-                        let _ = read_tx.send(Err(e)).await;
-                        break;
-                    }
-                }
-            }
-        });
-
-        let local_addr = tx.local_addr().ok();
-        let remote_addr = tx.peer_addr().ok();
-        let (msg_tx, outgoing) = mpsc::unbounded_channel();
-        tokio::spawn(write_messages(tx, outgoing));
-
-        PeerConn {
-            msg_rx,
-            msg_tx,
-            local_addr,
-            remote_addr,
-            sent_open: None,
-            read_task,
-        }
-    }
-
-    /// Queue a message for the write task.
-    fn write(&self, bytes: Vec<u8>) -> Result<(), Error> {
-        self.msg_tx
-            .send(Outgoing::Message(bytes))
-            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
-    }
-
-    /// Send a NOTIFICATION. The messages still queued are dropped, and it is
-    /// written even after the connection is dropped.
-    fn write_notification(&self, bytes: Vec<u8>) -> Result<(), Error> {
-        self.msg_tx
-            .send(Outgoing::Notification(bytes))
-            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "write task ended"))
-    }
-}
-
-/// Write `outgoing` to the socket in order until the connection is dropped. A
-/// NOTIFICATION replaces the messages still queued and is written last.
-async fn write_messages(mut tx: OwnedWriteHalf, mut outgoing: mpsc::UnboundedReceiver<Outgoing>) {
-    let mut queue = VecDeque::new();
-    loop {
-        let bytes = match queue.pop_front() {
-            Some(bytes) => bytes,
-            None => match outgoing.recv().await {
-                Some(Outgoing::Message(bytes)) => bytes,
-                Some(Outgoing::Notification(bytes)) => {
-                    let _ = timeout(NOTIFICATION_WRITE_TIMEOUT, tx.write_all(&bytes)).await;
-                    return;
-                }
-                None => return,
-            },
-        };
-
-        // Keep taking messages while this one is written.
-        let write = tx.write_all(&bytes);
-        tokio::pin!(write);
-        let notification = loop {
-            tokio::select! {
-                written = &mut write => {
-                    if written.is_err() {
-                        return;
-                    }
-                    break None;
-                }
-                msg = outgoing.recv() => match msg {
-                    Some(Outgoing::Message(bytes)) => queue.push_back(bytes),
-                    Some(Outgoing::Notification(bytes)) => break Some(bytes),
-                    None => return,
-                },
-            }
-        };
-
-        // Finish this message, then the NOTIFICATION.
-        if let Some(notification) = notification {
-            let start = Instant::now();
-            if let Ok(Ok(())) = timeout(NOTIFICATION_WRITE_TIMEOUT, &mut write).await {
-                let left = NOTIFICATION_WRITE_TIMEOUT.saturating_sub(start.elapsed());
-                let _ = timeout(left, tx.write_all(&notification)).await;
-            }
-            return;
-        }
-    }
-}
-
 pub struct Peer {
     pub addr: IpAddr,
     pub port: u16,
@@ -711,7 +372,6 @@ pub struct Peer {
 impl Peer {
     /// Create a new Peer in Idle state (RFC 4271 8.2.2).
     /// Peer starts without TCP connection - use ManualStart to initiate connection.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         addr: SocketAddr,
         peer_rx: mpsc::UnboundedReceiver<PeerOp>,
@@ -843,130 +503,11 @@ impl Peer {
         }
     }
 
-    /// Check if routes should be preserved with Graceful Restart (RFC 4724)
-    /// Returns true if GR is enabled and peer advertised a restart time > 0
-    fn should_preserve_routes_with_gr(&self, reason: &PeerDownReason) -> bool {
-        // RFC 4724 Section 5: NOTIFICATION always deletes routes, even with GR
-        // Only TcpConnectionFails preserves routes when GR is active
-        match reason {
-            PeerDownReason::RemoteNotification(_) | PeerDownReason::LocalNotification(_) => {
-                return false;
-            }
-            _ => {}
-        }
-
-        // Only preserve routes if we're in Established state and have GR negotiated
-        if self.fsm.state() != BgpState::Established {
-            return false;
-        }
-
-        if let Some(gr_cap) = &self.capabilities.graceful_restart {
-            if gr_cap.families.is_empty() {
-                return false;
-            }
-            if gr_cap.restart_time > 0 {
-                return true;
-            }
-            // RFC 9494 Section 4.2: restart_time=0 with nonzero LLST still preserves routes
-            if let Some(llgr_cap) = &self.capabilities.llgr {
-                return llgr_cap.entries.iter().any(|e| e.stale_time > 0);
-            }
-        }
-        false
-    }
-
-    /// Whether the peer should keep using our routes after we stop, until we are
-    /// back or its restart timer expires. It does that only if the session ends
-    /// without a NOTIFICATION (RFC 4724 Section 4).
-    async fn keeps_routes_over_stop(&self, subcode: &CeaseSubcode) -> bool {
-        *subcode == CeaseSubcode::AdministrativeShutdown
-            && self.config.graceful_restart.enabled
-            && self.capabilities.graceful_restart.is_some()
-            && self.krib.retains_fib().await == Some(true)
-    }
-
     /// Operator stop: no automatic restart, and no GR restart timer, since
     /// the server drops the routes GR would have kept.
     fn set_manually_stopped(&mut self) {
         self.manually_stopped = true;
         self.cancel_gr_restart_timer();
-    }
-
-    /// Abort the GR restart timer. Stale routes then wait for End-of-RIB
-    /// (RFC 4724 Section 4.2).
-    pub(super) fn cancel_gr_restart_timer(&mut self) {
-        if let Some(timer) = self
-            .gr_state
-            .as_mut()
-            .and_then(|state| state.restart_timer.take())
-        {
-            timer.abort();
-        }
-    }
-
-    /// Start Graceful Restart timer (RFC 4724)
-    fn start_gr_restart_timer(&mut self) {
-        let Some(gr_cap) = &self.capabilities.graceful_restart else {
-            return;
-        };
-
-        let restart_time = gr_cap.restart_time;
-
-        // Use the AFI/SAFIs the peer advertised for GR
-        let gr_afi_safis: HashSet<_> = gr_cap.afi_safis().into_iter().collect();
-
-        if gr_afi_safis.is_empty() {
-            return;
-        }
-
-        // RFC 9494: Collect LLGR-capable AFI/SAFIs and their stale times from peer cap
-        let llgr_afi_safis: Vec<(AfiSafi, u32)> = self
-            .capabilities
-            .llgr
-            .as_ref()
-            .map(|cap| {
-                cap.entries
-                    .iter()
-                    .map(|entry| (entry.afi_safi, entry.stale_time))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Cancel existing timer if any
-        if let Some(state) = &mut self.gr_state {
-            if let Some(timer) = state.restart_timer.take() {
-                timer.abort();
-            }
-        }
-
-        let peer_ip = self.addr;
-        let server_tx = self.server_tx.clone();
-
-        // Spawn restart timer. restart_time=0 with LLGR yields once to let
-        // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_secs(restart_time as u64)).await;
-            let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
-                peer_ip,
-                llgr_afi_safis,
-            });
-        });
-
-        // Initialize or update GR state
-        let mut in_restart = HashMap::new();
-        for afi_safi in &gr_afi_safis {
-            in_restart.insert(*afi_safi, true);
-        }
-
-        self.gr_state = Some(GracefulRestartState {
-            in_restart,
-            restart_timer: Some(timer),
-            eor_received: HashSet::new(),
-            afi_safis: gr_afi_safis,
-        });
-
-        info!(peer_ip = %peer_ip, restart_time = restart_time,
-              "started Graceful Restart timer (Receiving Speaker mode)");
     }
 
     /// Disconnect TCP and transition FSM.
@@ -1064,84 +605,6 @@ impl Peer {
     /// Get current BGP state
     pub fn state(&self) -> BgpState {
         self.fsm.state()
-    }
-
-    /// Handle End-of-RIB marker received (RFC 4724)
-    pub(super) async fn handle_eor_received(&mut self, afi_safi: AfiSafi) {
-        // Convergence: Established -> EoR elapsed, with or without GR.
-        if self.eor_received.insert(afi_safi) {
-            if let Some(established_at) = self.established_at {
-                self.metric(
-                    metrics::SESSION_CONVERGENCE_MILLISECONDS,
-                    established_at.elapsed().as_millis() as u64,
-                    Unit::Milliseconds,
-                    &[("Peer", &self.addr), ("AfiSafi", &afi_safi)],
-                    &[&["Peer"], &["AfiSafi"], &["Peer", "AfiSafi"]],
-                    &[],
-                );
-            }
-            // Its routes first.
-            self.flush_pending_routes();
-            let _ = self.server_tx.send(ServerOp::EndOfRib {
-                peer_ip: self.addr,
-                afi_safi,
-            });
-        }
-
-        let negotiated = self.capabilities.afi_safis();
-        let Some(gr_state) = &mut self.gr_state else {
-            debug!(peer_ip = %self.addr, %afi_safi, "EOR received but no GR state");
-            return;
-        };
-
-        if !gr_state.afi_safis.contains(&afi_safi) {
-            debug!(peer_ip = %self.addr, %afi_safi, "EOR received for non-GR AFI/SAFI");
-            return;
-        }
-
-        if gr_state.eor_received.insert(afi_safi) {
-            info!(peer_ip = %self.addr, %afi_safi, "End-of-RIB received");
-
-            // Mark this AFI/SAFI as no longer in restart
-            gr_state.in_restart.insert(afi_safi, false);
-
-            // Cancel the restart timer once every family still negotiated
-            // has sent End-of-RIB.
-            let all_eors_received = gr_state
-                .afi_safis
-                .iter()
-                .filter(|afi_safi| negotiated.contains(afi_safi))
-                .all(|afi_safi| gr_state.eor_received.contains(afi_safi));
-
-            if all_eors_received {
-                info!(peer_ip = %self.addr, "all EORs received - Graceful Restart complete");
-                if let Some(timer) = gr_state.restart_timer.take() {
-                    timer.abort();
-                }
-            }
-
-            // Flush any pending route updates so the server processes them
-            // before the stale sweep triggered by GracefulRestartComplete.
-            self.flush_pending_routes();
-
-            // Notify server to remove stale routes for this AFI/SAFI
-            let _ = self.server_tx.send(ServerOp::GracefulRestartComplete {
-                peer_ip: self.addr,
-                afi_safi,
-            });
-        }
-    }
-
-    /// Queue End-of-RIB for the AFI/SAFI once per session (RFC 4724 Section 4).
-    fn queue_eor(&mut self, afi_safi: AfiSafi) {
-        if !self.eor_sent.insert(afi_safi) {
-            return;
-        }
-        let format = self.capabilities.send_format(self.session_type);
-        let eor_msg = UpdateMessage::new_eor(afi_safi.afi, afi_safi.safi, format);
-        self.send_queue
-            .push(QueuedMessage::EndOfRib(eor_msg.serialize()));
-        info!(peer_ip = %self.addr, %afi_safi, "queued End-of-RIB marker");
     }
 
     /// Check if NOTIFICATION can be sent (RFC 4271 8.2.1.5).
@@ -1346,7 +809,6 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
-    use crate::bgp::wire::msg_open_types::GracefulRestartFamily;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -1435,76 +897,6 @@ mod tests {
             assert!(
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
-            );
-        }
-    }
-
-    #[test]
-    fn test_negotiate_capabilities() {
-        let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
-        let ipv6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
-        let add_path = |entries: Vec<(AfiSafi, AddPathMode)>| Some(AddPathCapability { entries });
-        let graceful_restart = Some(GracefulRestartCapability {
-            restart_state: false,
-            restart_time: 120,
-            families: vec![GracefulRestartFamily {
-                afi_safi: ipv4,
-                forwarding_preserved: false,
-            }],
-        });
-        let caps = |multiprotocol: Vec<AfiSafi>, add_path| PeerCapabilities {
-            multiprotocol: multiprotocol.into_iter().collect(),
-            route_refresh: true,
-            enhanced_route_refresh: true,
-            four_octet_asn: Some(65001),
-            add_path,
-            ..Default::default()
-        };
-        let peer = PeerCapabilities {
-            graceful_restart: graceful_restart.clone(),
-            ..caps(
-                vec![ipv4, ipv6],
-                add_path(vec![
-                    (ipv4, AddPathMode::Receive),
-                    (ipv6, AddPathMode::Both),
-                ]),
-            )
-        };
-
-        // (name, local, expected)
-        let cases = [
-            (
-                "bare OPEN: implied IPv4 Unicast and the peer's GR",
-                PeerCapabilities::default(),
-                PeerCapabilities {
-                    multiprotocol: [ipv4].into_iter().collect(),
-                    graceful_restart: graceful_restart.clone(),
-                    ..Default::default()
-                },
-            ),
-            (
-                "both advertise",
-                caps(vec![ipv4], add_path(vec![(ipv4, AddPathMode::Both)])),
-                PeerCapabilities {
-                    graceful_restart: graceful_restart.clone(),
-                    // ipv6 ADD-PATH is dropped: we did not advertise it
-                    ..caps(vec![ipv4], add_path(vec![(ipv4, AddPathMode::Send)]))
-                },
-            ),
-            (
-                "no ADD-PATH on our side",
-                caps(vec![ipv4, ipv6], None),
-                PeerCapabilities {
-                    graceful_restart: graceful_restart.clone(),
-                    ..caps(vec![ipv4, ipv6], None)
-                },
-            ),
-        ];
-        for (name, local, expected) in cases {
-            assert_eq!(
-                PeerCapabilities::negotiate(&local, &peer),
-                expected,
-                "{name}"
             );
         }
     }

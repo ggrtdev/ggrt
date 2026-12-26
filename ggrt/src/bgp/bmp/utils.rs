@@ -133,7 +133,7 @@ impl PeerHeader {
     const FLAG_L: u8 = 0b01000000; // L flag: post-policy Adj-RIB-In
     const FLAG_A: u8 = 0b00100000; // A flag: legacy 2-byte AS_PATH format
 
-    pub(super) fn new(
+    pub fn new(
         peer_distinguisher: PeerDistinguisher,
         peer_addr: IpAddr,
         peer_as: u32,
@@ -202,6 +202,19 @@ impl PeerHeader {
 
         flags
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_peer_header() -> PeerHeader {
+    PeerHeader::new(
+        PeerDistinguisher::Global,
+        "192.0.2.1".parse().unwrap(),
+        65001,
+        0x01010101,
+        false,
+        true,
+        Some(SystemTime::now()),
+    )
 }
 
 #[cfg(test)]

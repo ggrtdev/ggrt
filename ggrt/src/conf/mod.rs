@@ -13,10 +13,17 @@
 // limitations under the License.
 
 pub mod bgp;
+mod bgp_afi;
+mod bgp_peer;
+mod bgp_policy;
 pub mod fs;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod lang;
 pub mod lang_bgp;
+mod lang_bgp_ls;
+mod lang_bgp_peer;
+mod lang_bgp_policy;
+mod lang_bgp_tunnel;
 pub mod lang_krib;
 pub mod testutil;

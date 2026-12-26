@@ -150,10 +150,10 @@ pub struct ExtendedNextHopCapability {
 }
 
 impl ExtendedNextHopCapability {
-    pub fn contains(&self, afi_safi: &AfiSafi, next_hop_afi: Afi) -> bool {
+    pub fn contains(&self, afi_safi: &AfiSafi, nh_afi: Afi) -> bool {
         self.entries
             .iter()
-            .any(|(entry, nh_afi)| entry == afi_safi && *nh_afi == next_hop_afi)
+            .any(|(entry, entry_nh_afi)| entry == afi_safi && *entry_nh_afi == nh_afi)
     }
 
     /// Entries both sides advertised.
@@ -422,10 +422,10 @@ impl Capability {
     /// Create an Extended Next Hop Encoding capability (RFC 8950 Section 3)
     pub(crate) fn new_extended_next_hop(entries: &[(AfiSafi, Afi)]) -> Self {
         let mut val = Vec::new();
-        for (afi_safi, next_hop_afi) in entries {
+        for (afi_safi, nh_afi) in entries {
             val.extend_from_slice(&(afi_safi.afi as u16).to_be_bytes());
             val.extend_from_slice(&(afi_safi.safi as u16).to_be_bytes());
-            val.extend_from_slice(&(*next_hop_afi as u16).to_be_bytes());
+            val.extend_from_slice(&(*nh_afi as u16).to_be_bytes());
         }
         Capability {
             code: BgpCapabiltyCode::ExtendedNextHop,
@@ -446,8 +446,8 @@ impl Capability {
             .filter_map(|mut tuple| {
                 let afi = Afi::try_from(tuple.u16().ok()?).ok()?;
                 let safi = Safi::try_from(u8::try_from(tuple.u16().ok()?).ok()?).ok()?;
-                let next_hop_afi = Afi::try_from(tuple.u16().ok()?).ok()?;
-                Some((AfiSafi::new(afi, safi), next_hop_afi))
+                let nh_afi = Afi::try_from(tuple.u16().ok()?).ok()?;
+                Some((AfiSafi::new(afi, safi), nh_afi))
             })
             .collect();
 

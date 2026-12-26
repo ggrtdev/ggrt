@@ -29,9 +29,9 @@
 //! let bgp = Server::start(Config::new(65001, Ipv4Addr::new(1, 1, 1, 1))).await?;
 //! bgp.add_peer(PeerConfig::new("192.0.2.2".parse()?, 65002)).await?;
 //!
-//! let next_hop: IpAddr = "192.0.2.1".parse()?;
+//! let nh: IpAddr = "192.0.2.1".parse()?;
 //! let prefix = RouteKey::Prefix("10.0.0.0/24".parse()?);
-//! bgp.add_route(prefix, PathAttrs::local(NextHopAddr::from(next_hop))).await?;
+//! bgp.add_route(prefix, PathAttrs::local(NextHopAddr::from(nh))).await?;
 //!
 //! bgp.shutdown().await?;
 //! # Ok(())

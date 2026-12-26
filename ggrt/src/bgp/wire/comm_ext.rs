@@ -79,20 +79,20 @@ pub const fn is_transitive(extcomm: u64) -> bool {
 }
 
 /// Check if an extended community is an RFC 8097 Origin Validation State community
-pub const fn is_rpki_state_community(extcomm: u64) -> bool {
+pub const fn is_rpki_state_comm(extcomm: u64) -> bool {
     ext_type(extcomm) == TYPE_NON_TRANSITIVE_OPAQUE
         && ext_subtype(extcomm) == SUBTYPE_ORIGIN_VALIDATION
 }
 
 /// Extract the validation state byte from an RPKI state extended community (last byte)
-pub const fn rpki_state_community_value(extcomm: u64) -> u8 {
+pub const fn rpki_state_comm_value(extcomm: u64) -> u8 {
     (extcomm & 0xFF) as u8
 }
 
 /// Create an RFC 8097 Origin Validation State extended community
 /// Type 0x43 (non-transitive opaque), subtype 0x00, 5 bytes reserved, 1 byte state
 /// State values: 0 = Valid, 1 = NotFound, 2 = Invalid
-pub const fn from_rpki_state_community(state: u8) -> u64 {
+pub const fn from_rpki_state_comm(state: u8) -> u64 {
     ((TYPE_NON_TRANSITIVE_OPAQUE as u64) << byte_shift(0))
         | ((SUBTYPE_ORIGIN_VALIDATION as u64) << byte_shift(1))
         | (state as u64)
@@ -210,7 +210,7 @@ impl fmt::Display for ParseExtCommunityError {
 /// - "router-mac:aa:bb:cc:dd:ee:ff" (Router's MAC community, RFC 9012)
 /// - "rpki:valid" / "rpki:not-found" / "rpki:invalid" (RFC 8097 Origin Validation State)
 /// - "0x0002FDE800000064" (raw hex, 16 hex digits)
-pub fn parse_extended_community(s: &str) -> Result<u64, ParseExtCommunityError> {
+pub fn parse_ext_comm(s: &str) -> Result<u64, ParseExtCommunityError> {
     // Handle raw hex format
     if let Some(hex_str) = s.strip_prefix("0x") {
         return u64::from_str_radix(hex_str, 16).map_err(|_| ParseExtCommunityError::InvalidHex);
@@ -227,7 +227,7 @@ pub fn parse_extended_community(s: &str) -> Result<u64, ParseExtCommunityError> 
             "invalid" => RpkiValidation::INVALID,
             _ => return Err(ParseExtCommunityError::InvalidFormat),
         };
-        return Ok(from_rpki_state_community(state));
+        return Ok(from_rpki_state_comm(state));
     }
 
     // Handle color:VALUE format (2 parts)
@@ -315,7 +315,7 @@ pub fn parse_extended_community(s: &str) -> Result<u64, ParseExtCommunityError> 
 }
 
 /// Format an extended community as a human-readable string
-pub fn format_extended_community(extcomm: u64) -> String {
+pub fn format_ext_comm(extcomm: u64) -> String {
     let typ = ext_type(extcomm);
     let subtype = ext_subtype(extcomm);
     let value_bytes = ext_value(extcomm);
@@ -525,20 +525,20 @@ mod tests {
 
     #[test]
     fn test_parse_rt_two_octet_as() {
-        let extcomm = parse_extended_community("rt:65000:100").unwrap();
+        let extcomm = parse_ext_comm("rt:65000:100").unwrap();
         assert_eq!(extcomm, from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65000, 100));
     }
 
     #[test]
     fn test_parse_rt_ipv4() {
         let ip = Ipv4Addr::new(192, 168, 1, 1);
-        let extcomm = parse_extended_community("rt:192.168.1.1:100").unwrap();
+        let extcomm = parse_ext_comm("rt:192.168.1.1:100").unwrap();
         assert_eq!(extcomm, from_ipv4(SUBTYPE_ROUTE_TARGET, u32::from(ip), 100));
     }
 
     #[test]
     fn test_parse_rt_four_octet_as() {
-        let extcomm = parse_extended_community("rt:4200000000:100").unwrap();
+        let extcomm = parse_ext_comm("rt:4200000000:100").unwrap();
         assert_eq!(
             extcomm,
             from_four_octet_as(SUBTYPE_ROUTE_TARGET, 4200000000, 100)
@@ -547,24 +547,24 @@ mod tests {
 
     #[test]
     fn test_parse_ro_two_octet_as() {
-        let extcomm = parse_extended_community("ro:65000:100").unwrap();
+        let extcomm = parse_ext_comm("ro:65000:100").unwrap();
         assert_eq!(extcomm, from_two_octet_as(SUBTYPE_ROUTE_ORIGIN, 65000, 100));
     }
 
     #[test]
     fn test_parse_hex() {
-        let extcomm = parse_extended_community("0x0002FDE800000064").unwrap();
+        let extcomm = parse_ext_comm("0x0002FDE800000064").unwrap();
         assert_eq!(extcomm, 0x0002FDE800000064u64);
     }
 
     #[test]
     fn test_parse_invalid_format() {
         assert_eq!(
-            parse_extended_community("rt:65000"),
+            parse_ext_comm("rt:65000"),
             Err(ParseExtCommunityError::InvalidFormat)
         );
         assert_eq!(
-            parse_extended_community("invalid"),
+            parse_ext_comm("invalid"),
             Err(ParseExtCommunityError::InvalidFormat)
         );
     }
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn test_parse_invalid_prefix() {
         assert_eq!(
-            parse_extended_community("xx:65000:100"),
+            parse_ext_comm("xx:65000:100"),
             Err(ParseExtCommunityError::InvalidPrefix)
         );
     }
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn test_parse_invalid_asn() {
         assert_eq!(
-            parse_extended_community("rt:notanumber:100"),
+            parse_ext_comm("rt:notanumber:100"),
             Err(ParseExtCommunityError::InvalidAsn)
         );
     }
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn test_parse_invalid_ipv4() {
         assert_eq!(
-            parse_extended_community("rt:999.999.999.999:100"),
+            parse_ext_comm("rt:999.999.999.999:100"),
             Err(ParseExtCommunityError::InvalidIpv4)
         );
     }
@@ -596,26 +596,26 @@ mod tests {
     #[test]
     fn test_format_two_octet_as_rt() {
         let extcomm = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65000, 100);
-        assert_eq!(format_extended_community(extcomm), "rt:65000:100");
+        assert_eq!(format_ext_comm(extcomm), "rt:65000:100");
     }
 
     #[test]
     fn test_format_ipv4_rt() {
         let ip = Ipv4Addr::new(192, 168, 1, 1);
         let extcomm = from_ipv4(SUBTYPE_ROUTE_TARGET, u32::from(ip), 100);
-        assert_eq!(format_extended_community(extcomm), "rt:192.168.1.1:100");
+        assert_eq!(format_ext_comm(extcomm), "rt:192.168.1.1:100");
     }
 
     #[test]
     fn test_format_four_octet_as_ro() {
         let extcomm = from_four_octet_as(SUBTYPE_ROUTE_ORIGIN, 4200000000, 1);
-        assert_eq!(format_extended_community(extcomm), "ro:4200000000:1");
+        assert_eq!(format_ext_comm(extcomm), "ro:4200000000:1");
     }
 
     #[test]
     fn test_format_unknown_subtype() {
         let extcomm = from_two_octet_as(0xFF, 65000, 100); // Unknown subtype
-        assert_eq!(format_extended_community(extcomm), "0x00fffde800000064");
+        assert_eq!(format_ext_comm(extcomm), "0x00fffde800000064");
     }
 
     #[test]
@@ -629,8 +629,8 @@ mod tests {
         ];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
@@ -652,8 +652,8 @@ mod tests {
         let test_cases = vec!["color:0", "color:100", "color:999999", "color:4294967295"];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
@@ -680,8 +680,8 @@ mod tests {
         ];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
@@ -706,8 +706,8 @@ mod tests {
         ];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
@@ -733,14 +733,14 @@ mod tests {
 
     #[test]
     fn test_parse_link_bandwidth() {
-        let extcomm = parse_extended_community("lb:65000:1000000").unwrap();
+        let extcomm = parse_ext_comm("lb:65000:1000000").unwrap();
         assert_eq!(extcomm, from_link_bandwidth(65000, 1000000.0));
     }
 
     #[test]
     fn test_format_link_bandwidth() {
         let extcomm = from_link_bandwidth(65000, 1000000.0);
-        assert_eq!(format_extended_community(extcomm), "lb:65000:1000000");
+        assert_eq!(format_ext_comm(extcomm), "lb:65000:1000000");
     }
 
     #[test]
@@ -748,61 +748,59 @@ mod tests {
         let test_cases = vec!["lb:0:0", "lb:65000:1000000", "lb:65535:1500000000"];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
 
     #[test]
-    fn test_from_rpki_state_community() {
-        let valid = from_rpki_state_community(0);
+    fn test_from_rpki_state_comm() {
+        let valid = from_rpki_state_comm(0);
         assert_eq!(
             ext_type(valid),
             TYPE_TRANSITIVE_OPAQUE | TYPE_NON_TRANSITIVE_BIT
         );
         assert_eq!(ext_subtype(valid), SUBTYPE_ORIGIN_VALIDATION);
-        assert_eq!(rpki_state_community_value(valid), 0);
+        assert_eq!(rpki_state_comm_value(valid), 0);
         assert!(!is_transitive(valid));
 
-        let not_found = from_rpki_state_community(1);
-        assert_eq!(rpki_state_community_value(not_found), 1);
+        let not_found = from_rpki_state_comm(1);
+        assert_eq!(rpki_state_comm_value(not_found), 1);
 
-        let invalid = from_rpki_state_community(2);
-        assert_eq!(rpki_state_community_value(invalid), 2);
+        let invalid = from_rpki_state_comm(2);
+        assert_eq!(rpki_state_comm_value(invalid), 2);
     }
 
     #[test]
-    fn test_is_rpki_state_community() {
-        assert!(is_rpki_state_community(from_rpki_state_community(0)));
-        assert!(is_rpki_state_community(from_rpki_state_community(1)));
-        assert!(is_rpki_state_community(from_rpki_state_community(2)));
-        assert!(!is_rpki_state_community(from_two_octet_as(
+    fn test_is_rpki_state_comm() {
+        assert!(is_rpki_state_comm(from_rpki_state_comm(0)));
+        assert!(is_rpki_state_comm(from_rpki_state_comm(1)));
+        assert!(is_rpki_state_comm(from_rpki_state_comm(2)));
+        assert!(!is_rpki_state_comm(from_two_octet_as(
             SUBTYPE_ROUTE_TARGET,
             65000,
             100
         )));
-        assert!(!is_rpki_state_community(from_color(100)));
-        assert!(!is_rpki_state_community(from_link_bandwidth(
-            65000, 1000000.0
-        )));
+        assert!(!is_rpki_state_comm(from_color(100)));
+        assert!(!is_rpki_state_comm(from_link_bandwidth(65000, 1000000.0)));
     }
 
     #[test]
-    fn test_rpki_state_community_roundtrip() {
+    fn test_rpki_state_comm_roundtrip() {
         let test_cases = vec!["rpki:valid", "rpki:not-found", "rpki:invalid"];
 
         for original in test_cases {
-            let extcomm = parse_extended_community(original).unwrap();
-            let formatted = format_extended_community(extcomm);
+            let extcomm = parse_ext_comm(original).unwrap();
+            let formatted = format_ext_comm(extcomm);
             assert_eq!(original, formatted);
         }
     }
 
     #[test]
-    fn test_parse_rpki_state_community_invalid() {
+    fn test_parse_rpki_state_comm_invalid() {
         assert_eq!(
-            parse_extended_community("rpki:unknown"),
+            parse_ext_comm("rpki:unknown"),
             Err(ParseExtCommunityError::InvalidFormat)
         );
     }

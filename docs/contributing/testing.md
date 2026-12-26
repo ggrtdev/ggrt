@@ -142,7 +142,7 @@ To build malformed messages:
 - `build_raw_update`, `build_raw_message`, `build_raw_keepalive`,
   `build_raw_notification`, `build_raw_route_refresh`.
 - `build_attr_bytes(flags, type_code, len, value)` and ready-made attributes
-  such as `attr_origin_igp()`, `attr_as_path_empty()`, `attr_next_hop(ip)`.
+  such as `attr_origin_igp()`, `attr_as_path_empty()`, `attr_nh(ip)`.
 
 From `ggrt/tests/bgp_errors_header.rs`:
 

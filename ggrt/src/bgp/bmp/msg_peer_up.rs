@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use super::msg::{Message, MessageType};
-use super::utils::{encode_ip_addr, InformationTlv, PeerDistinguisher, PeerHeader, PeerUpInfoType};
+use super::utils::{encode_ip_addr, InformationTlv, PeerHeader, PeerUpInfoType};
 use crate::bgp::wire::msg::Message as BgpMessage;
 use crate::bgp::wire::msg_open::OpenMessage;
 use std::net::IpAddr;
-use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
 pub struct PeerUpMessage {
@@ -31,15 +30,8 @@ pub struct PeerUpMessage {
 }
 
 impl PeerUpMessage {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        peer_distinguisher: PeerDistinguisher,
-        peer_addr: IpAddr,
-        peer_as: u32,
-        peer_bgp_id: u32,
-        post_policy: bool,
-        use_4byte_asn: bool,
-        timestamp: Option<SystemTime>,
+        peer_header: PeerHeader,
         local_addr: IpAddr,
         local_port: u16,
         remote_port: u16,
@@ -54,15 +46,7 @@ impl PeerUpMessage {
             .collect();
 
         Self {
-            peer_header: PeerHeader::new(
-                peer_distinguisher,
-                peer_addr,
-                peer_as,
-                peer_bgp_id,
-                post_policy,
-                use_4byte_asn,
-                timestamp,
-            ),
+            peer_header,
             local_addr,
             local_port,
             remote_port,
@@ -111,24 +95,18 @@ impl Message for PeerUpMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::bmp::utils::test_peer_header;
     use std::net::Ipv4Addr;
 
     #[test]
     fn test_peer_up_message() {
-        use crate::bgp::bmp::utils::PeerDistinguisher;
         use crate::bgp::wire::msg_open::OpenMessage;
 
         let sent_open = OpenMessage::new(65000, 180, 0x0a000001);
         let received_open = OpenMessage::new(65001, 180, 0x01010101);
 
         let msg = PeerUpMessage::new(
-            PeerDistinguisher::Global,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
-            0x01010101,
-            false,
-            true,
-            Some(SystemTime::now()),
+            test_peer_header(),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             179,
             12345,
@@ -144,20 +122,13 @@ mod tests {
 
     #[test]
     fn test_peer_up_message_with_info() {
-        use crate::bgp::bmp::utils::PeerDistinguisher;
         use crate::bgp::wire::msg_open::OpenMessage;
 
         let sent_open = OpenMessage::new(65000, 180, 0x0a000001);
         let received_open = OpenMessage::new(65001, 180, 0x01010101);
 
         let msg = PeerUpMessage::new(
-            PeerDistinguisher::Global,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
-            0x01010101,
-            false,
-            true,
-            Some(SystemTime::now()),
+            test_peer_header(),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             179,
             12345,

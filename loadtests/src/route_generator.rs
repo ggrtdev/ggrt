@@ -122,7 +122,7 @@ pub struct PeerRoute {
 
 impl PeerRoute {
     /// Convert PeerRoute to Path for best path selection
-    pub fn to_path(&self, peer_ip: IpAddr, next_hop: Ipv4Addr) -> Path {
+    pub fn to_path(&self, peer_ip: IpAddr, nh: Ipv4Addr) -> Path {
         // Convert Vec<u16> to Vec<AsPathSegment>
         let as_path_segments = if self.as_path.is_empty() {
             vec![]
@@ -141,7 +141,7 @@ impl PeerRoute {
         Path::new(PathAttrs {
             origin: self.origin,
             as_path: as_path_segments.into(),
-            next_hop: NextHopAddr::Ipv4(next_hop),
+            next_hop: NextHopAddr::Ipv4(nh),
             source: RouteSource::Ebgp {
                 peer_ip,
                 bgp_id,
@@ -212,9 +212,9 @@ pub fn calculate_expected_best_paths(peer_route_sets: &[PeerRouteSet]) -> HashMa
             .map(|(peer_idx, route)| {
                 let peer_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1 + *peer_idx as u8));
                 // Use peer's router ID as next hop (same as sender in load test)
-                let next_hop = Ipv4Addr::new(2, 0, 0, 1 + *peer_idx as u8);
+                let nh = Ipv4Addr::new(2, 0, 0, 1 + *peer_idx as u8);
                 AcceptedPath {
-                    path: Arc::new(route.to_path(peer_ip, next_hop)),
+                    path: Arc::new(route.to_path(peer_ip, nh)),
                     igp_metric: 0,
                 }
             })
@@ -323,14 +323,14 @@ fn create_route_templates(
             let has_med = rng.gen_range(0..100) < attr.med_presence_pct;
 
             // Decide if should have communities
-            let has_communities = rng.gen_range(0..100) < attr.communities_pct;
+            let has_comms = rng.gen_range(0..100) < attr.communities_pct;
 
             RouteTemplate {
                 prefix,
                 as_path_length,
                 origin_type,
                 has_med,
-                has_communities,
+                has_communities: has_comms,
             }
         })
         .collect()
@@ -481,8 +481,8 @@ fn generate_peer_attributes(
                 };
 
                 // Generate communities if template says so
-                let communities = if template.has_communities {
-                    generate_communities(rng)
+                let comms = if template.has_communities {
+                    generate_comms(rng)
                 } else {
                     vec![]
                 };
@@ -492,7 +492,7 @@ fn generate_peer_attributes(
                     as_path,
                     origin,
                     med,
-                    communities,
+                    communities: comms,
                 }
             })
             .collect();
@@ -520,9 +520,9 @@ fn generate_as_path(peer_asn: u16, target_length: u8, rng: &mut StdRng) -> Vec<u
 }
 
 /// Generate random communities from common pool
-fn generate_communities(rng: &mut StdRng) -> Vec<u32> {
+fn generate_comms(rng: &mut StdRng) -> Vec<u32> {
     // Common community values in real networks
-    let common_communities = [
+    let common_comms = [
         0x00640064, // 100:100
         0x006400C8, // 100:200
         0x00C80064, // 200:100
@@ -532,6 +532,6 @@ fn generate_communities(rng: &mut StdRng) -> Vec<u32> {
 
     let count = rng.gen_range(1..=3);
     (0..count)
-        .map(|_| *common_communities.choose(rng).unwrap())
+        .map(|_| *common_comms.choose(rng).unwrap())
         .collect()
 }

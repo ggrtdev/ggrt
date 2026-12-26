@@ -100,8 +100,8 @@ async fn test_peer_and_announce() {
     .await;
 
     let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
-    let next_hop = NextHopAddr::from(IpAddr::V4(ip1));
-    bgp1.add_route(RouteKey::Prefix(prefix), PathAttrs::local(next_hop))
+    let nh = NextHopAddr::from(IpAddr::V4(ip1));
+    bgp1.add_route(RouteKey::Prefix(prefix), PathAttrs::local(nh))
         .await
         .unwrap();
 

@@ -20,7 +20,7 @@ use ggrt::bgp::grpc::proto::{
     LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
-use ggrt::bgp::wire::tunnel_encap::TunnelType;
+use ggrt::bgp::wire::tunnel::TunnelType;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The address of the peer named `peer`, or `peer` itself if no peer has
@@ -387,11 +387,11 @@ fn print_routes(routes: &[Route]) {
             };
 
             // Prefer link-local next-hop when available (IPv6 link-local peering)
-            let next_hop_display = path
+            let nh_display = path
                 .link_local_next_hop
                 .as_deref()
                 .unwrap_or(&path.next_hop);
-            let mut via_parts = vec![format!("via {}", next_hop_display)];
+            let mut via_parts = vec![format!("via {}", nh_display)];
 
             if let Some(locpref) = path.local_pref {
                 via_parts.push(format!("lp {}", locpref));
@@ -407,9 +407,9 @@ fn print_routes(routes: &[Route]) {
 
             println!("    {}{}", via_parts.join("  "), best);
 
-            let communities = format_communities(path);
-            if !communities.is_empty() {
-                println!("        communities: {}", communities);
+            let comms = format_comms(path);
+            if !comms.is_empty() {
+                println!("        communities: {}", comms);
             }
             for tunnel in &path.tunnel_encap {
                 println!("        tunnel: {}", format_tunnel(tunnel));
@@ -527,11 +527,11 @@ fn format_ls_nlri(nlri: &LsNlri) -> String {
     format!("LS/{}/{} {}", nlri_type, protocol, node_info)
 }
 
-fn format_communities(path: &Path) -> String {
+fn format_comms(path: &Path) -> String {
     let mut parts = Vec::new();
 
-    for community in &path.communities {
-        let formatted = match *community {
+    for comm in &path.communities {
+        let formatted = match *comm {
             0xFFFFFF01 => String::from("NO_EXPORT"),
             0xFFFFFF02 => String::from("NO_ADVERTISE"),
             0xFFFFFF03 => String::from("NO_EXPORT_SUBCONFED"),
@@ -546,17 +546,17 @@ fn format_communities(path: &Path) -> String {
     }
 
     for ext in &path.extended_communities {
-        parts.push(format_extended_community(ext));
+        parts.push(format_ext_comm(ext));
     }
 
     for large in &path.large_communities {
-        parts.push(format_large_community(large));
+        parts.push(format_large_comm(large));
     }
 
     parts.join(" ")
 }
 
-fn format_extended_community(ext: &ExtendedCommunity) -> String {
+fn format_ext_comm(ext: &ExtendedCommunity) -> String {
     match &ext.community {
         Some(extended_community::Community::TwoOctetAs(ec)) => {
             let label = ext_subtype_label(ec.sub_type);
@@ -712,7 +712,7 @@ fn ext_subtype_label(sub_type: u32) -> &'static str {
     }
 }
 
-fn format_large_community(lc: &LargeCommunity) -> String {
+fn format_large_comm(lc: &LargeCommunity) -> String {
     format!(
         "{}:{}:{}",
         lc.global_admin, lc.local_data_1, lc.local_data_2
@@ -842,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_encapsulation_community() {
+    fn test_format_encapsulation_comm() {
         let encap = |tunnel_type| ExtendedCommunity {
             community: Some(extended_community::Community::Encapsulation(
                 extended_community::Encapsulation {
@@ -851,9 +851,9 @@ mod tests {
                 },
             )),
         };
-        assert_eq!(format_extended_community(&encap(7)), "encap:ip-in-ip(7)");
-        assert_eq!(format_extended_community(&encap(8)), "encap:vxlan(8)");
-        assert_eq!(format_extended_community(&encap(19)), "encap:19");
+        assert_eq!(format_ext_comm(&encap(7)), "encap:ip-in-ip(7)");
+        assert_eq!(format_ext_comm(&encap(8)), "encap:vxlan(8)");
+        assert_eq!(format_ext_comm(&encap(19)), "encap:19");
     }
 
     #[test]

@@ -21,11 +21,11 @@ use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
 use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
-use crate::bgp::wire::ext_comm::is_encapsulation;
+use crate::bgp::wire::comm_ext::is_encapsulation;
 use crate::bgp::wire::ls_nlri::LsProtocolId;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
-use crate::bgp::wire::tunnel_encap::{TunnelEncap, TunnelType};
+use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
 use crate::conf::bgp::{
     ActionsConfig, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
@@ -329,14 +329,14 @@ impl Statement {
                     }
                 },
                 Action::SetExtCommunity(op) => {
-                    use crate::bgp::wire::ext_comm::format_extended_community;
+                    use crate::bgp::wire::comm_ext::format_ext_comm;
                     match op {
                         ExtCommunityOp::Add(ecs) => {
                             actions.ext_community.push(ExtCommunityActionConfig {
                                 operation: "add".to_string(),
                                 ext_communities: ecs
                                     .iter()
-                                    .map(|ec| format_extended_community(*ec))
+                                    .map(|ec| format_ext_comm(*ec))
                                     .collect(),
                             });
                         }
@@ -345,7 +345,7 @@ impl Statement {
                                 operation: "remove".to_string(),
                                 ext_communities: ecs
                                     .iter()
-                                    .map(|ec| format_extended_community(*ec))
+                                    .map(|ec| format_ext_comm(*ec))
                                     .collect(),
                             });
                         }
@@ -354,7 +354,7 @@ impl Statement {
                                 operation: "replace".to_string(),
                                 ext_communities: ecs
                                     .iter()
-                                    .map(|ec| format_extended_community(*ec))
+                                    .map(|ec| format_ext_comm(*ec))
                                     .collect(),
                             });
                         }
@@ -474,8 +474,8 @@ impl Action {
                 CommunityOp::Remove(to_remove) => {
                     attrs.communities.retain(|comm| !to_remove.contains(comm));
                 }
-                CommunityOp::Replace(new_communities) => {
-                    attrs.communities = new_communities.clone().into();
+                CommunityOp::Replace(new_comms) => {
+                    attrs.communities = new_comms.clone().into();
                 }
             },
             Action::SetExtCommunity(op) => match op {
@@ -491,8 +491,8 @@ impl Action {
                         .extended_communities
                         .retain(|ec| !to_remove.contains(ec));
                 }
-                ExtCommunityOp::Replace(new_ext_communities) => {
-                    attrs.extended_communities = new_ext_communities.clone().into();
+                ExtCommunityOp::Replace(new_ext_comms) => {
+                    attrs.extended_communities = new_ext_comms.clone().into();
                 }
             },
             Action::SetLargeCommunity(op) => match op {
@@ -506,8 +506,8 @@ impl Action {
                 LargeCommunityOp::Remove(to_remove) => {
                     attrs.large_communities.retain(|lc| !to_remove.contains(lc));
                 }
-                LargeCommunityOp::Replace(new_large_communities) => {
-                    attrs.large_communities = new_large_communities.clone().into();
+                LargeCommunityOp::Replace(new_large_comms) => {
+                    attrs.large_communities = new_large_comms.clone().into();
                 }
             },
             Action::SetTunnelEncap(set) => {
@@ -664,46 +664,39 @@ impl Condition {
                     }
                 }
             }
-            Condition::Community(community) => path.communities().contains(community),
+            Condition::Community(comm) => path.comms().contains(comm),
             Condition::CommunitySet(set, match_opt) => match match_opt {
-                MatchOptionConfig::Any => path
-                    .communities()
-                    .iter()
-                    .any(|c| set.communities.contains(c)),
-                MatchOptionConfig::All => path
-                    .communities()
-                    .iter()
-                    .all(|c| set.communities.contains(c)),
-                MatchOptionConfig::Invert => !path
-                    .communities()
-                    .iter()
-                    .any(|c| set.communities.contains(c)),
+                MatchOptionConfig::Any => path.comms().iter().any(|c| set.communities.contains(c)),
+                MatchOptionConfig::All => path.comms().iter().all(|c| set.communities.contains(c)),
+                MatchOptionConfig::Invert => {
+                    !path.comms().iter().any(|c| set.communities.contains(c))
+                }
             },
             Condition::ExtCommunitySet(set, match_opt) => match match_opt {
                 MatchOptionConfig::Any => path
-                    .extended_communities()
+                    .ext_comms()
                     .iter()
                     .any(|ec| set.ext_communities.contains(ec)),
                 MatchOptionConfig::All => path
-                    .extended_communities()
+                    .ext_comms()
                     .iter()
                     .all(|ec| set.ext_communities.contains(ec)),
                 MatchOptionConfig::Invert => !path
-                    .extended_communities()
+                    .ext_comms()
                     .iter()
                     .any(|ec| set.ext_communities.contains(ec)),
             },
             Condition::LargeCommunitySet(set, match_opt) => match match_opt {
                 MatchOptionConfig::Any => path
-                    .large_communities()
+                    .large_comms()
                     .iter()
                     .any(|lc| set.large_communities.contains(lc)),
                 MatchOptionConfig::All => path
-                    .large_communities()
+                    .large_comms()
                     .iter()
                     .all(|lc| set.large_communities.contains(lc)),
                 MatchOptionConfig::Invert => !path
-                    .large_communities()
+                    .large_comms()
                     .iter()
                     .any(|lc| set.large_communities.contains(lc)),
             },
@@ -925,9 +918,9 @@ fn add_conditions(
         stmt = stmt.when(Condition::RouteType(route_type));
     }
 
-    if let Some(ref community_str) = cond.community {
-        let community = parse_community_value(community_str)?;
-        stmt = stmt.when(Condition::Community(community));
+    if let Some(ref comm_str) = cond.community {
+        let comm = parse_comm_value(comm_str)?;
+        stmt = stmt.when(Condition::Community(comm));
     }
 
     if let Some(rpki_config) = cond.rpki_validation {
@@ -1037,16 +1030,16 @@ fn add_actions(
 
     // Community
     for comm_action in &actions.community {
-        let communities = comm_action
+        let comms = comm_action
             .communities
             .iter()
-            .map(|s| parse_community_value(s))
+            .map(|s| parse_comm_value(s))
             .collect::<Result<Vec<_>, _>>()?;
 
         let action = match comm_action.operation.as_str() {
-            "add" => Action::SetCommunity(CommunityOp::Add(communities)),
-            "remove" => Action::SetCommunity(CommunityOp::Remove(communities)),
-            "replace" => Action::SetCommunity(CommunityOp::Replace(communities)),
+            "add" => Action::SetCommunity(CommunityOp::Add(comms)),
+            "remove" => Action::SetCommunity(CommunityOp::Remove(comms)),
+            "replace" => Action::SetCommunity(CommunityOp::Replace(comms)),
             _ => {
                 return Err(format!(
                     "invalid community operation '{}' (must be 'add', 'remove', or 'replace')",
@@ -1059,19 +1052,19 @@ fn add_actions(
 
     // Extended Community
     for ec_action in &actions.ext_community {
-        use crate::bgp::wire::ext_comm::parse_extended_community;
+        use crate::bgp::wire::comm_ext::parse_ext_comm;
 
-        let ext_communities = ec_action
+        let ext_comms = ec_action
             .ext_communities
             .iter()
-            .map(|s| parse_extended_community(s))
+            .map(|s| parse_ext_comm(s))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid extended community: {}", e))?;
 
         let action = match ec_action.operation.as_str() {
-            "add" => Action::SetExtCommunity(ExtCommunityOp::Add(ext_communities)),
-            "remove" => Action::SetExtCommunity(ExtCommunityOp::Remove(ext_communities)),
-            "replace" => Action::SetExtCommunity(ExtCommunityOp::Replace(ext_communities)),
+            "add" => Action::SetExtCommunity(ExtCommunityOp::Add(ext_comms)),
+            "remove" => Action::SetExtCommunity(ExtCommunityOp::Remove(ext_comms)),
+            "replace" => Action::SetExtCommunity(ExtCommunityOp::Replace(ext_comms)),
             _ => {
                 return Err(format!(
                 "invalid extended community operation '{}' (must be 'add', 'remove', or 'replace')",
@@ -1084,19 +1077,19 @@ fn add_actions(
 
     // Large Community
     for lc_action in &actions.large_community {
-        use crate::bgp::wire::large_comm::parse_large_community;
+        use crate::bgp::wire::comm_large::parse_large_comm;
 
-        let large_communities = lc_action
+        let large_comms = lc_action
             .large_communities
             .iter()
-            .map(|s| parse_large_community(s))
+            .map(|s| parse_large_comm(s))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid large community: {}", e))?;
 
         let action = match lc_action.operation.as_str() {
-            "add" => Action::SetLargeCommunity(LargeCommunityOp::Add(large_communities)),
-            "remove" => Action::SetLargeCommunity(LargeCommunityOp::Remove(large_communities)),
-            "replace" => Action::SetLargeCommunity(LargeCommunityOp::Replace(large_communities)),
+            "add" => Action::SetLargeCommunity(LargeCommunityOp::Add(large_comms)),
+            "remove" => Action::SetLargeCommunity(LargeCommunityOp::Remove(large_comms)),
+            "replace" => Action::SetLargeCommunity(LargeCommunityOp::Replace(large_comms)),
             _ => {
                 return Err(format!(
                 "invalid large community operation '{}' (must be 'add', 'remove', or 'replace')",
@@ -1136,7 +1129,7 @@ fn add_actions(
 }
 
 /// Parse community string in format "65000:100" or decimal
-fn parse_community_value(s: &str) -> Result<u32, String> {
+fn parse_comm_value(s: &str) -> Result<u32, String> {
     // Try decimal format first
     if let Ok(val) = s.parse::<u32>() {
         return Ok(val);
@@ -1166,11 +1159,11 @@ mod tests {
     use crate::bgp::policy::Policy;
     use crate::bgp::table::RouteSource;
     use crate::bgp::test_helpers::ebgp_source;
-    use crate::bgp::wire::ext_comm::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
     use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
     };
-    use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
+    use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
     use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
     use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
@@ -1365,20 +1358,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_community_value() {
+    fn test_parse_comm_value() {
         // Decimal format
-        assert_eq!(parse_community_value("65536").unwrap(), 65536);
+        assert_eq!(parse_comm_value("65536").unwrap(), 65536);
 
         // AS:NN format
-        assert_eq!(
-            parse_community_value("65000:100").unwrap(),
-            (65000 << 16) | 100
-        );
+        assert_eq!(parse_comm_value("65000:100").unwrap(), (65000 << 16) | 100);
 
         // Invalid formats
-        assert!(parse_community_value("invalid").is_err());
-        assert!(parse_community_value("65000:").is_err());
-        assert!(parse_community_value(":100").is_err());
+        assert!(parse_comm_value("invalid").is_err());
+        assert!(parse_comm_value("65000:").is_err());
+        assert!(parse_comm_value(":100").is_err());
     }
 
     #[test]
@@ -1866,12 +1856,12 @@ mod tests {
                 true,
             ),
         ];
-        for (name, tunnel_list, ext_communities, condition, want) in cases {
+        for (name, tunnel_list, ext_comms, condition, want) in cases {
             let mut path = ebgp_path();
             if let Some(tunnel_list) = tunnel_list {
                 set_tunnels(&mut path, tunnel_list);
             }
-            path.update_attrs(|attrs| attrs.extended_communities = ext_communities.into());
+            path.update_attrs(|attrs| attrs.extended_communities = ext_comms.into());
             assert_eq!(condition.matches(&test_prefix_key(), &path), want, "{name}");
         }
     }
@@ -1891,7 +1881,7 @@ mod tests {
         path.update_attrs(|attrs| action.edit(attrs));
         assert_eq!(tunnels(&path), Some(vec![ip_in_ip(10).with_color(10)]));
         assert_eq!(
-            path.extended_communities(),
+            path.ext_comms(),
             &vec![route_target, from_encapsulation(IP_IN_IP)]
         );
         assert_eq!(
@@ -1919,7 +1909,7 @@ mod tests {
         });
         path.update_attrs(|attrs| Action::RemoveTunnelEncap.edit(attrs));
         assert_eq!(tunnels(&path), None);
-        assert_eq!(path.extended_communities(), &vec![route_target]);
+        assert_eq!(path.ext_comms(), &vec![route_target]);
         assert!(path.attrs.partial_attrs.is_empty());
     }
 
@@ -1942,10 +1932,7 @@ mod tests {
         let remove = Action::RemoveTunnelType(TunnelType::IpInIp);
         path.update_attrs(|attrs| remove.edit(attrs));
         assert_eq!(tunnels(&path), Some(vec![vxlan(), vxlan()]));
-        assert_eq!(
-            path.extended_communities(),
-            &vec![from_encapsulation(8), route_target]
-        );
+        assert_eq!(path.ext_comms(), &vec![from_encapsulation(8), route_target]);
         assert_eq!(
             path.attrs.partial_attrs,
             vec![attr_type_code::TUNNEL_ENCAPSULATION]

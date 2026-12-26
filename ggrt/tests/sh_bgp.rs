@@ -82,7 +82,7 @@ fn assert_all_modes(ggrt: &Ggrt, cmd: &str, expected: &[&str]) {
 async fn show_bgp_large_table() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
     let num_routes: u32 = 4000;
-    let large_communities: Vec<LargeCommunity> = (0..200)
+    let large_comms: Vec<LargeCommunity> = (0..200)
         .map(|i| LargeCommunity {
             global_admin: 65000,
             local_data_1: i,
@@ -95,7 +95,7 @@ async fn show_bgp_large_table() {
                 prefix: format!("10.{}.{}.0/24", i / 256, i % 256),
                 next_hop: "192.0.2.1".to_string(),
                 origin: Origin::Igp as i32,
-                large_communities: large_communities.clone(),
+                large_communities: large_comms.clone(),
                 ..Default::default()
             }))),
         })

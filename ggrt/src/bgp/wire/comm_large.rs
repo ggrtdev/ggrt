@@ -82,7 +82,7 @@ impl std::fmt::Display for ParseLargeCommunityError {
 
 /// Parse a large community from a string
 /// Format: "GA:LD1:LD2" (e.g., "65536:100:200")
-pub fn parse_large_community(s: &str) -> Result<LargeCommunity, ParseLargeCommunityError> {
+pub fn parse_large_comm(s: &str) -> Result<LargeCommunity, ParseLargeCommunityError> {
     let parts: Vec<&str> = s.split(':').collect();
 
     if parts.len() != 3 {
@@ -150,7 +150,7 @@ mod tests {
         ];
 
         for original in test_cases {
-            let lc = parse_large_community(original).unwrap();
+            let lc = parse_large_comm(original).unwrap();
             let formatted = lc.to_string();
             assert_eq!(original, formatted);
         }
@@ -181,7 +181,7 @@ mod tests {
         ];
 
         for (input, expected_error) in test_cases {
-            assert_eq!(parse_large_community(input), Err(expected_error));
+            assert_eq!(parse_large_comm(input), Err(expected_error));
         }
     }
 

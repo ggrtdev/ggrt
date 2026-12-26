@@ -148,15 +148,15 @@ fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
 }
 
 /// The `index`th /24, through one of `next_hops` next hops in 10.255.0.0/16.
-fn route(index: usize, next_hops: usize) -> KribChange {
-    let next_hop = Ipv4Addr::from(0x0aff_0000 + (index % next_hops) as u32);
+fn route(index: usize, nhs: usize) -> KribChange {
+    let nh = Ipv4Addr::from(0x0aff_0000 + (index % nhs) as u32);
     KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix: IpNetwork::V4(Ipv4Net {
             addr: Ipv4Addr::from(0x1400_0000 + ((index as u32) << 8)),
             prefix_length: 24,
         }),
-        nhs: BTreeMap::from([(NextHop::Recursive(IpAddr::V4(next_hop)), Weight::ONE)]),
+        nhs: BTreeMap::from([(NextHop::Recursive(IpAddr::V4(nh)), Weight::ONE)]),
     })
 }
 
@@ -179,7 +179,7 @@ async fn wait_for_writes(writes: &AtomicUsize, expected: usize) {
         .unwrap_or_else(|_| panic!("{} of {} writes", writes.load(Ordering::Relaxed), expected));
 }
 
-async fn run(next_hops: usize, nh_groups: bool) {
+async fn run(nhs: usize, nh_groups: bool) {
     let writes = Arc::new(AtomicUsize::new(0));
     let (subscribers, mut subscribed): (_, UnboundedReceiver<_>) = mpsc::unbounded_channel();
     let kernel = CountingKernel {
@@ -203,7 +203,7 @@ async fn run(next_hops: usize, nh_groups: bool) {
     for first in (0..PREFIXES).step_by(BATCH) {
         krib.update(
             (first..first + BATCH)
-                .map(|index| route(index, next_hops))
+                .map(|index| route(index, nhs))
                 .collect(),
         );
         wait_for_writes(&writes, first.saturating_sub(MAX_BACKLOG)).await;
@@ -213,7 +213,7 @@ async fn run(next_hops: usize, nh_groups: bool) {
     wait_for_writes(&writes, PREFIXES + group_writes).await;
     println!(
         "RESULT krib next_hops={} nh_groups={} phase=load ms={} rss_mb={}",
-        next_hops,
+        nhs,
         nh_groups,
         started.elapsed().as_millis(),
         rss_mb() - rss_before
@@ -222,7 +222,7 @@ async fn run(next_hops: usize, nh_groups: bool) {
     // (name, another's route that changes, how many of ours go through it)
     let flaps = [
         ("all", "10.255.0.0/16", PREFIXES),
-        ("one", "10.255.0.1/32", PREFIXES / next_hops),
+        ("one", "10.255.0.1/32", PREFIXES / nhs),
     ];
     for (name, prefix, affected) in flaps {
         let mut times = Vec::new();
@@ -253,7 +253,7 @@ async fn run(next_hops: usize, nh_groups: bool) {
         times.sort();
         println!(
             "RESULT krib next_hops={} nh_groups={} phase=flap_{} routes={} min_us={} median_us={} max_us={} rss_mb={}",
-            next_hops,
+            nhs,
             nh_groups,
             name,
             affected,
@@ -267,21 +267,21 @@ async fn run(next_hops: usize, nh_groups: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_krib_1k_next_hops() {
+async fn test_krib_1k_nhs() {
     run(1000, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_krib_1k_next_hops_in_groups() {
+async fn test_krib_1k_nhs_in_groups() {
     run(1000, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_krib_10k_next_hops() {
+async fn test_krib_10k_nhs() {
     run(10_000, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_krib_10k_next_hops_in_groups() {
+async fn test_krib_10k_nhs_in_groups() {
     run(10_000, true).await;
 }

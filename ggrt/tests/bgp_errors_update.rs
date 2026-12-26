@@ -33,14 +33,11 @@ async fn test_update_missing_well_known_attribute() {
     let test_cases = vec![
         (
             "origin",
-            vec![
-                attr_as_path_empty(),
-                attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
-            ],
+            vec![attr_as_path_empty(), attr_nh(Ipv4Addr::new(10, 0, 0, 1))],
         ),
         (
             "as_path",
-            vec![attr_origin_igp(), attr_next_hop(Ipv4Addr::new(10, 0, 0, 1))],
+            vec![attr_origin_igp(), attr_nh(Ipv4Addr::new(10, 0, 0, 1))],
         ),
         ("next_hop", vec![attr_origin_igp(), attr_as_path_empty()]),
         // RFC 4760 Section 3: MP_REACH_NLRI's next hop is not a NEXT_HOP for
@@ -163,7 +160,7 @@ async fn test_update_attribute_flags_error_origin() {
             &[
                 &malformed_attr,
                 &attr_as_path_empty(),
-                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+                &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             ],
             nlri,
             None,
@@ -220,7 +217,7 @@ async fn test_update_attribute_flags_error_med_missing_optional_bit() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             &malformed_attr,
         ],
         nlri,
@@ -406,7 +403,7 @@ async fn test_update_invalid_origin_attribute() {
         &[
             &invalid_origin_attr,
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         nlri,
         None,
@@ -440,8 +437,8 @@ async fn test_update_invalid_origin_attribute() {
 /// RFC 7606: invalid NEXT_HOP -> treat-as-withdraw (session stays up). Same
 /// for an MP_REACH_NLRI next hop (RFC 4760 Section 3).
 #[tokio::test]
-async fn test_update_invalid_next_hop_attribute() {
-    let next_hop = |ip_bytes: &[u8]| {
+async fn test_update_invalid_nh_attribute() {
+    let nh = |ip_bytes: &[u8]| {
         build_attr_bytes(
             attr_flags::TRANSITIVE,
             attr_type_code::NEXT_HOP,
@@ -450,22 +447,22 @@ async fn test_update_invalid_next_hop_attribute() {
         )
     };
     let mp_reach_v6 = |addrs: &[&str]| {
-        let next_hop: Vec<u8> = addrs
+        let nh: Vec<u8> = addrs
             .iter()
             .flat_map(|addr| addr.parse::<Ipv6Addr>().unwrap().octets())
             .collect();
-        attr_mp_reach(2, &next_hop, &[48, 0x20, 0x01, 0x0d, 0xb8, 0, 0x71])
+        attr_mp_reach(2, &nh, &[48, 0x20, 0x01, 0x0d, 0xb8, 0, 0x71])
     };
     let classic_nlri: &[u8] = &[24, 10, 11, 12];
     // (name, next hop attribute, classic NLRI)
     let test_cases = vec![
-        ("0.0.0.0", next_hop(&[0, 0, 0, 0]), classic_nlri),
+        ("0.0.0.0", nh(&[0, 0, 0, 0]), classic_nlri),
         (
             "255.255.255.255",
-            next_hop(&[0xff, 0xff, 0xff, 0xff]),
+            nh(&[0xff, 0xff, 0xff, 0xff]),
             classic_nlri,
         ),
-        ("224.0.0.1", next_hop(&[0xe0, 0, 0, 1]), classic_nlri),
+        ("224.0.0.1", nh(&[0xe0, 0, 0, 1]), classic_nlri),
         (
             "mp 0.0.0.0",
             attr_mp_reach(1, &[0, 0, 0, 0], &[24, 10, 60, 3]),
@@ -485,11 +482,11 @@ async fn test_update_invalid_next_hop_attribute() {
         ),
     ];
 
-    for (name, next_hop_attr, nlri) in test_cases {
+    for (name, nh_attr, nlri) in test_cases {
         let (server, mut peer) = setup_dual_stack_fake_peer().await;
         let msg = build_raw_update(
             &[],
-            &[&attr_origin_igp(), &attr_as_path_empty(), &next_hop_attr],
+            &[&attr_origin_igp(), &attr_as_path_empty(), &nh_attr],
             nlri,
             None,
         );
@@ -521,7 +518,7 @@ async fn test_update_invalid_next_hop_attribute() {
 // RFC 4271 5.1.3 NEXT_HOP semantic validation tests
 
 #[tokio::test]
-async fn test_next_hop_is_local_addr_rejected() {
+async fn test_nh_is_local_addr_rejected() {
     // Server bound to 127.0.0.1, FakePeer sends UPDATE with NEXT_HOP = 127.0.0.1
     let (server, mut peer) = setup_server_and_fake_peer().await;
 
@@ -532,7 +529,7 @@ async fn test_next_hop_is_local_addr_rejected() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 1)), // Server's local addr
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 1)), // Server's local addr
         ],
         nlri,
         None,
@@ -587,7 +584,7 @@ async fn test_update_malformed_as_path() {
             &[
                 &attr_origin_igp(),
                 &malformed_as_path,
-                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+                &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             ],
             nlri,
             None,
@@ -711,8 +708,8 @@ async fn test_update_as_path_first_as_mismatch() {
         .await;
 
         let origin = attr_origin_igp();
-        let next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
-        let mut attrs: Vec<&[u8]> = vec![&origin, &as_path, &next_hop];
+        let nh = attr_nh(Ipv4Addr::new(10, 0, 0, 1));
+        let mut attrs: Vec<&[u8]> = vec![&origin, &as_path, &nh];
         attrs.extend(extra_attrs.iter().map(|attr| attr.as_slice()));
         peer.send_raw(&build_raw_update(&[], &attrs, &[24, 10, 11, 12], None))
             .await;
@@ -724,12 +721,7 @@ async fn test_update_as_path_first_as_mismatch() {
         } else {
             attr_as_path_2byte(vec![65002])
         };
-        let good = build_raw_update(
-            &[],
-            &[&origin, &good_as_path, &next_hop],
-            &[24, 10, 11, 13],
-            None,
-        );
+        let good = build_raw_update(&[], &[&origin, &good_as_path, &nh], &[24, 10, 11, 13], None);
         peer.send_raw(&good).await;
 
         poll_until(
@@ -784,7 +776,7 @@ async fn test_update_optional_attribute_error() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             &invalid_attr,
         ],
         nlri,
@@ -838,7 +830,7 @@ async fn test_update_duplicate_attribute() {
             &attr_origin_igp(),
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         nlri,
         None,
@@ -887,7 +879,7 @@ async fn test_update_no_nlri_valid() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[], // No NLRI
         None,
@@ -924,7 +916,7 @@ async fn test_update_multicast_nlri_ignored() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         multicast_nlri,
         None,
@@ -966,7 +958,7 @@ async fn test_update_ebgp_local_pref_stripped() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             &attr_local_pref(200),
         ],
         nlri,
@@ -1032,7 +1024,7 @@ async fn test_update_multiple_errors_strongest_wins() {
         &[
             &invalid_origin,
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
             &invalid_med,
         ],
         nlri,
@@ -1125,8 +1117,8 @@ async fn test_update_runt_attribute_header() {
         // Build valid attributes, then append trailing runt bytes
         let origin = attr_origin_igp();
         let as_path = attr_as_path_empty();
-        let next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
-        let valid_len = origin.len() + as_path.len() + next_hop.len();
+        let nh = attr_nh(Ipv4Addr::new(10, 0, 0, 1));
+        let valid_len = origin.len() + as_path.len() + nh.len();
         let total_len = (valid_len + trailing.len()) as u16;
 
         // Manually construct the UPDATE body with trailing bytes in the attributes section
@@ -1136,7 +1128,7 @@ async fn test_update_runt_attribute_header() {
         body.extend_from_slice(&total_len.to_be_bytes()); // total attr length (includes runt)
         body.extend_from_slice(&origin);
         body.extend_from_slice(&as_path);
-        body.extend_from_slice(&next_hop);
+        body.extend_from_slice(&nh);
         body.extend_from_slice(&trailing);
         body.extend_from_slice(nlri);
         let msg = build_raw_message(BGP_MARKER, None, 2, &body); // type 2 = UPDATE
@@ -1252,7 +1244,7 @@ async fn test_malformed_attribute_actions() {
 
     let valid_origin = attr_origin_igp();
     let valid_as_path = attr_as_path_2byte(vec![65002]);
-    let valid_next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
+    let valid_nh = attr_nh(Ipv4Addr::new(10, 0, 0, 1));
     let valid_local_pref = attr_local_pref(200);
 
     let mut test_cases = vec![
@@ -1264,7 +1256,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::ORIGIN, 2, &[0, 0]),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
             ],
             treat_as_withdraw: true,
             discarded_attr: None,
@@ -1282,7 +1274,7 @@ async fn test_malformed_attribute_actions() {
                     4,
                     &[0x00, 0x01, 0x00, 0x0a], // segment_type=0 invalid
                 ),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
             ],
             treat_as_withdraw: true,
             discarded_attr: None,
@@ -1313,7 +1305,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
                     attr_type_code::MULTI_EXIT_DISC,
@@ -1332,7 +1324,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::TRANSITIVE,
                     attr_type_code::LOCAL_PREF,
@@ -1351,7 +1343,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::TRANSITIVE,
                     attr_type_code::LOCAL_PREF,
@@ -1370,7 +1362,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::TRANSITIVE,
                     attr_type_code::ATOMIC_AGGREGATE,
@@ -1389,7 +1381,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 attr_as_path_2byte(vec![65002, 0]),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
             ],
             treat_as_withdraw: true,
             discarded_attr: None,
@@ -1402,7 +1394,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AGGREGATOR,
@@ -1421,7 +1413,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AGGREGATOR,
@@ -1440,7 +1432,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 attr_as_path_4byte(vec![65002]),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AGGREGATOR,
@@ -1459,7 +1451,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::AGGREGATOR,
@@ -1478,7 +1470,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::COMMUNITIES,
@@ -1497,7 +1489,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
                     attr_type_code::ORIGINATOR_ID,
@@ -1516,7 +1508,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
                     attr_type_code::ORIGINATOR_ID,
@@ -1535,7 +1527,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
                     attr_type_code::CLUSTER_LIST,
@@ -1554,7 +1546,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
                     attr_type_code::CLUSTER_LIST,
@@ -1573,7 +1565,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::EXTENDED_COMMUNITIES,
@@ -1592,7 +1584,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
                     attr_type_code::LARGE_COMMUNITIES,
@@ -1611,7 +1603,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 attr_originator_id(Ipv4Addr::new(1, 1, 1, 1)),
             ],
             treat_as_withdraw: false,
@@ -1625,7 +1617,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 attr_cluster_list(&[Ipv4Addr::new(1, 1, 1, 1)]),
             ],
             treat_as_withdraw: false,
@@ -1640,7 +1632,7 @@ async fn test_malformed_attribute_actions() {
                 // ORIGIN with OPTIONAL flag set (should be well-known=0)
                 build_attr_bytes(attr_flags::OPTIONAL, attr_type_code::ORIGIN, 1, &[0]),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
             ],
             treat_as_withdraw: true,
             discarded_attr: None,
@@ -1653,7 +1645,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 // ATOMIC_AGGREGATE with OPTIONAL flag set (should be well-known=0)
                 build_attr_bytes(
                     attr_flags::OPTIONAL,
@@ -1673,7 +1665,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 // AGGREGATOR with TRANSITIVE only (missing OPTIONAL)
                 build_attr_bytes(
                     attr_flags::TRANSITIVE,
@@ -1693,7 +1685,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::AS4_PATH, 0, &[]),
             ],
             treat_as_withdraw: true,
@@ -1707,7 +1699,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::TRANSITIVE,
                     attr_type_code::AS4_AGGREGATOR,
@@ -1778,7 +1770,7 @@ async fn test_malformed_attribute_actions() {
             attrs: vec![
                 valid_origin.clone(),
                 valid_as_path.clone(),
-                valid_next_hop.clone(),
+                valid_nh.clone(),
                 build_attr_bytes(
                     attr_flags::OPTIONAL | transitive,
                     attr_type_code::TUNNEL_ENCAPSULATION,
@@ -1819,7 +1811,7 @@ async fn test_malformed_attribute_actions() {
             &[
                 &valid_origin,
                 &install_as_path,
-                &valid_next_hop,
+                &valid_nh,
                 &valid_local_pref,
             ],
             &[24, 10, 11, 12], // 10.11.12.0/24
@@ -1939,7 +1931,7 @@ async fn test_malformed_withdrawn_routes_nlri() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[24, 10, 11, 12], // 10.11.12.0/24
         None,
@@ -1969,7 +1961,7 @@ async fn test_malformed_withdrawn_routes_nlri() {
     let attrs: Vec<Vec<u8>> = vec![
         attr_origin_igp(),
         attr_as_path_2byte(vec![65002]),
-        attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
     ];
     let nlri = vec![24, 10, 11, 12]; // 10.11.12.0/24
 
@@ -2009,7 +2001,7 @@ async fn test_malformed_nlri_field_session_reset() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         bad_nlri,
         None,
@@ -2131,11 +2123,11 @@ async fn setup_addpath_fake_peer() -> (TestServer, FakePeer) {
 }
 
 /// MP_REACH_NLRI attribute with the given AFI, next hop and raw NLRI bytes.
-fn attr_mp_reach(afi: u16, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
+fn attr_mp_reach(afi: u16, nh: &[u8], nlri: &[u8]) -> Vec<u8> {
     let mut value = afi.to_be_bytes().to_vec();
     value.push(1); // SAFI unicast
-    value.push(next_hop.len() as u8);
-    value.extend_from_slice(next_hop);
+    value.push(nh.len() as u8);
+    value.extend_from_slice(nh);
     value.push(0); // Reserved
     value.extend_from_slice(nlri);
     build_attr_bytes(
@@ -2150,10 +2142,10 @@ fn attr_mp_reach(afi: u16, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
 /// take the NEXT_HOP attribute and the MP_REACH_NLRI routes take that
 /// attribute's next hop, whatever its family.
 #[tokio::test]
-async fn test_update_classic_nlri_keeps_next_hop_attr() {
-    let classic_next_hop = Ipv4Addr::new(172, 31, 160, 52);
-    let v4_mp_next_hop = Ipv4Addr::new(172, 31, 160, 51);
-    let v6_mp_next_hop: Ipv6Addr = "fd00:162::51".parse().unwrap();
+async fn test_update_classic_nlri_keeps_nh_attr() {
+    let classic_nh = Ipv4Addr::new(172, 31, 160, 52);
+    let v4_mp_nh = Ipv4Addr::new(172, 31, 160, 51);
+    let v6_mp_nh: Ipv6Addr = "fd00:162::51".parse().unwrap();
     let v6_nlri: &[u8] = &[48, 0x20, 0x01, 0x0d, 0xb8, 0, 0x71];
     let unspecified_with_link_local: Vec<u8> = [Ipv6Addr::UNSPECIFIED, "fe80::1".parse().unwrap()]
         .iter()
@@ -2163,16 +2155,16 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
     let cases = [
         (
             "ipv4 mp_reach",
-            attr_mp_reach(1, &v4_mp_next_hop.octets(), &[24, 10, 60, 3]),
+            attr_mp_reach(1, &v4_mp_nh.octets(), &[24, 10, 60, 3]),
             "10.60.3.0/24",
-            v4_mp_next_hop.to_string(),
+            v4_mp_nh.to_string(),
             None,
         ),
         (
             "ipv6 mp_reach",
-            attr_mp_reach(2, &v6_mp_next_hop.octets(), v6_nlri),
+            attr_mp_reach(2, &v6_mp_nh.octets(), v6_nlri),
             "2001:db8:71::/48",
-            v6_mp_next_hop.to_string(),
+            v6_mp_nh.to_string(),
             None,
         ),
         // RFC 2545 wants a global address, but peers send :: with a link-local.
@@ -2185,7 +2177,7 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
         ),
     ];
 
-    for (name, mp_reach, mp_prefix, mp_next_hop, mp_link_local) in cases {
+    for (name, mp_reach, mp_prefix, mp_nh, mp_link_local) in cases {
         let (server, mut peer) = setup_dual_stack_fake_peer().await;
 
         let msg = build_raw_update(
@@ -2193,7 +2185,7 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_4byte(vec![65002]),
-                &attr_next_hop(classic_next_hop),
+                &attr_nh(classic_nh),
                 &mp_reach,
             ],
             &[24, 10, 60, 103], // 10.60.103.0/24
@@ -2201,11 +2193,11 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
         );
         peer.send_raw(&msg).await;
 
-        let route = |prefix: &str, next_hop: String, link_local: Option<&str>| {
+        let route = |prefix: &str, nh: String, link_local: Option<&str>| {
             expected_route(
                 prefix,
                 PathParams {
-                    next_hop,
+                    next_hop: nh,
                     link_local_next_hop: link_local.map(str::to_string),
                     peer_addr: peer.addr.clone(),
                     as_path: vec![as_sequence(vec![65002])],
@@ -2218,8 +2210,8 @@ async fn test_update_classic_nlri_keeps_next_hop_attr() {
         poll_rib(&[(
             &server,
             vec![
-                route("10.60.103.0/24", classic_next_hop.to_string(), None),
-                route(mp_prefix, mp_next_hop, mp_link_local),
+                route("10.60.103.0/24", classic_nh.to_string(), None),
+                route(mp_prefix, mp_nh, mp_link_local),
             ],
         )])
         .await;
@@ -2272,12 +2264,12 @@ async fn setup_dual_stack_fake_peer() -> (TestServer, FakePeer) {
 async fn test_update_addpath_bare_path_id() {
     // Valid as plain NLRI (four 0.0.0.0/0), so only the ADD-PATH parser rejects it
     let bare_path_id: &[u8] = &[0, 0, 0, 0];
-    let v4_next_hop = Ipv4Addr::new(10, 0, 0, 1).octets();
-    let v6_next_hop = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+    let v4_nh = Ipv4Addr::new(10, 0, 0, 1).octets();
+    let v6_nh = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
     let base_attrs = [
         attr_origin_igp(),
         attr_as_path_2byte(vec![65002]),
-        attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+        attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
     ];
 
     let test_cases: Vec<(&str, Vec<u8>, &[u8], BgpError)> = vec![
@@ -2289,13 +2281,13 @@ async fn test_update_addpath_bare_path_id() {
         ),
         (
             "mp_reach ipv4",
-            attr_mp_reach(1, &v4_next_hop, bare_path_id),
+            attr_mp_reach(1, &v4_nh, bare_path_id),
             &[],
             BgpError::UpdateMessageError(UpdateMessageError::OptionalAttributeError),
         ),
         (
             "mp_reach ipv6",
-            attr_mp_reach(2, &v6_next_hop, bare_path_id),
+            attr_mp_reach(2, &v6_nh, bare_path_id),
             &[],
             BgpError::UpdateMessageError(UpdateMessageError::OptionalAttributeError),
         ),
@@ -2324,7 +2316,7 @@ async fn test_update_batch_validated_per_update() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[24, 10, 0, 0], // 10.0.0.0/24
         None,
@@ -2334,7 +2326,7 @@ async fn test_update_batch_validated_per_update() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002, 65001]), // contains local AS
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[24, 10, 1, 0], // 10.1.0.0/24
         None,
@@ -2399,14 +2391,14 @@ fn mp_unreach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
 /// MP_REACH_NLRI announcing `nlri` in the given family, next hop 10.0.0.1
 /// or 2001:db8::1.
 fn mp_reach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
-    let next_hop = match afi {
+    let nh = match afi {
         Afi::Ipv6 => "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
         _ => Ipv4Addr::new(10, 0, 0, 1).octets().to_vec(),
     };
     let mut value = (afi as u16).to_be_bytes().to_vec();
     value.push(safi as u8);
-    value.push(next_hop.len() as u8);
-    value.extend_from_slice(&next_hop);
+    value.push(nh.len() as u8);
+    value.extend_from_slice(&nh);
     value.push(0); // Reserved
     value.extend_from_slice(nlri);
     build_attr_bytes(
@@ -2585,21 +2577,21 @@ async fn test_update_unnegotiated_nlri_mixed_with_mp() {
 
     let origin = attr_origin_igp();
     let as_path = attr_as_path_2byte(vec![65002]);
-    let next_hop = attr_next_hop(Ipv4Addr::new(10, 0, 0, 1));
+    let nh = attr_nh(Ipv4Addr::new(10, 0, 0, 1));
     let unreach = mp_unreach(Afi::Ipv6, Safi::Unicast, &nlri("2001:db8:1::/48", None));
     let reach = mp_reach(Afi::Ipv6, Safi::Unicast, &nlri("2001:db8:3::/48", None));
     let test_cases = [
         // IPv4 NLRI + IPv6 withdraw: 2001:db8:1::/48 is withdrawn
         build_raw_update(
             &[],
-            &[&origin, &as_path, &next_hop, &unreach],
+            &[&origin, &as_path, &nh, &unreach],
             &nlri("10.1.1.0/24", None),
             None,
         ),
         // IPv4 NLRI + IPv6 announce: 2001:db8:3::/48 is installed
         build_raw_update(
             &[],
-            &[&origin, &as_path, &next_hop, &reach],
+            &[&origin, &as_path, &nh, &reach],
             &nlri("10.1.2.0/24", None),
             None,
         ),

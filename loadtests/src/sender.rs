@@ -42,7 +42,7 @@ pub async fn establish_connection(
     local_asn: u16,
     local_router_id: Ipv4Addr,
     peer_asn: u16,
-    next_hop: Ipv4Addr,
+    nh: Ipv4Addr,
     bind_addr: Option<SocketAddr>,
 ) -> io::Result<SenderConnection> {
     use tokio::net::TcpSocket;
@@ -66,7 +66,7 @@ pub async fn establish_connection(
     Ok(SenderConnection {
         stream,
         local_asn,
-        next_hop,
+        next_hop: nh,
     })
 }
 

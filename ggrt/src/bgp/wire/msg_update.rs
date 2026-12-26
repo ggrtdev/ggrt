@@ -18,80 +18,23 @@ pub use super::msg_update_types::{
     LargeCommunity, NextHopAddr, Origin, PathAttrFlag, PathAttrValue, PathAttribute,
 };
 
-use super::ext_comm::is_encapsulation;
+use super::comm_ext::is_encapsulation;
 use super::ls_attr::LsAttr;
-use super::ls_nlri::{write_ls_nlri_list, LsNlri};
+use super::ls_nlri::LsNlri;
 use super::mp::{Afi, AfiSafi, Safi};
-use super::msg::{Message, MessageFormat, MessageType, MAX_MESSAGE_SIZE, MIN_UPDATE_SIZE};
+use super::msg::{Message, MessageFormat, MessageType};
 use super::msg_notification::{BgpError, UpdateMessageError};
 use super::msg_update_codec::{
     format_bytes_hex, read_path_attributes, validate_well_known_mandatory_attributes,
     write_nlri_list, write_path_attributes,
 };
-use super::msg_update_types::{
-    make_nlri_list, MpReachNlri, MpUnreachNlri, Nlri, AS_TRANS, MAX_2BYTE_ASN,
-};
+use super::msg_update_types::{Nlri, AS_TRANS, MAX_2BYTE_ASN};
 use super::reader::ByteReader;
-use super::tunnel_encap::TunnelEncap;
+use super::tunnel::TunnelEncap;
 use super::utils::{parse_nlri_list, ParserError};
 use crate::bgp::log::{debug, warn};
-use crate::bgp::table::Path;
 use crate::net::IpNetwork;
 use std::collections::HashSet;
-use std::mem;
-use std::slice;
-
-/// MP_UNREACH_NLRI attribute header: flags, type, extended length (2), AFI (2), SAFI (1).
-const MP_UNREACH_HEADER_SIZE: usize = 7;
-
-/// Room left for withdrawn NLRI in one UPDATE: in Withdrawn Routes, or
-/// inside MP_UNREACH_NLRI (RFC 4271 Section 4).
-const WITHDRAWN_ROUTES_BUDGET: usize = (MAX_MESSAGE_SIZE - MIN_UPDATE_SIZE) as usize;
-const MP_UNREACH_BUDGET: usize = WITHDRAWN_ROUTES_BUDGET - MP_UNREACH_HEADER_SIZE;
-
-/// Split `items` in order into chunks whose encoded size fits `budget`. An item
-/// larger than `budget` gets a chunk of its own.
-fn chunk_by_size<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
-    let mut chunks = Vec::new();
-    let mut chunk = Vec::new();
-    let mut used = 0;
-    for item in items {
-        let item_size = size(&item);
-        if !chunk.is_empty() && used + item_size > budget {
-            chunks.push(mem::take(&mut chunk));
-            used = 0;
-        }
-        used += item_size;
-        chunk.push(item);
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    chunks
-}
-
-/// Split NLRI into UPDATEs built by `build` that fit MAX_MESSAGE_SIZE. The
-/// overhead (header, attributes, MP_REACH next hop) is measured from an UPDATE
-/// with one NLRI, plus one octet in case MP_REACH_NLRI needs extended length.
-/// If the attributes alone are too large, each NLRI gets its own UPDATE.
-fn split_announcements<T: Clone>(
-    items: Vec<T>,
-    size: impl Fn(&T) -> usize,
-    build: impl Fn(Vec<T>) -> UpdateMessage,
-) -> Vec<UpdateMessage> {
-    let Some(first) = items.first() else {
-        return Vec::new();
-    };
-    let overhead = build(vec![first.clone()])
-        .serialize()
-        .len()
-        .saturating_sub(size(first));
-    let budget = (MAX_MESSAGE_SIZE as usize).saturating_sub(overhead + 1);
-    chunk_by_size(items, budget, size)
-        .into_iter()
-        .map(build)
-        .collect()
-}
 
 fn malformed_attribute_list() -> ParserError {
     ParserError::BgpError {
@@ -101,330 +44,6 @@ fn malformed_attribute_list() -> ParserError {
 }
 
 impl UpdateMessage {
-    /// Create an UPDATE for IP routes. IPv4 -> traditional NLRI + NEXT_HOP attr,
-    /// IPv6 -> MP_REACH_NLRI. IPv4 with an IPv6 next hop -> MP_REACH_NLRI
-    /// (RFC 8950 Section 4).
-    pub fn new(path: &Path, nlri_list: Vec<IpNetwork>, format: MessageFormat) -> Self {
-        let (ipv4_routes, ipv6_routes): (Vec<_>, Vec<_>) = nlri_list
-            .into_iter()
-            .partition(|p| matches!(p, IpNetwork::V4(_)));
-
-        let mut path_attributes = Self::build_common_path_attrs(path);
-
-        let ipv4_path_id =
-            path.path_id_for(&format.add_path, &AfiSafi::new(Afi::Ipv4, Safi::Unicast));
-        let ipv6_path_id =
-            path.path_id_for(&format.add_path, &AfiSafi::new(Afi::Ipv6, Safi::Unicast));
-
-        // IPv4 routes with an IPv4 next hop use the NEXT_HOP attribute and the
-        // UPDATE's NLRI field (RFC 4271 Section 4.3). Other routes go in
-        // MP_REACH_NLRI (RFC 4760 Section 3, RFC 8950 Section 4).
-        let mut ipv4_nlri = Vec::new();
-        if !ipv4_routes.is_empty() {
-            if matches!(path.next_hop(), NextHopAddr::Ipv4(_)) {
-                path_attributes.push(PathAttribute {
-                    flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
-                    value: PathAttrValue::NextHop(*path.next_hop()),
-                });
-                ipv4_nlri = make_nlri_list(&ipv4_routes, ipv4_path_id);
-            } else {
-                path_attributes.push(PathAttribute {
-                    flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                    value: PathAttrValue::MpReachNlri(MpReachNlri {
-                        afi: Afi::Ipv4,
-                        safi: Safi::Unicast,
-                        next_hop: *path.next_hop(),
-                        nlri: make_nlri_list(&ipv4_routes, ipv4_path_id),
-                        ls_nlri: vec![],
-                    }),
-                });
-            }
-        }
-
-        if !ipv6_routes.is_empty() {
-            path_attributes.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::MpReachNlri(MpReachNlri {
-                    afi: Afi::Ipv6,
-                    safi: Safi::Unicast,
-                    next_hop: *path.next_hop(),
-                    nlri: make_nlri_list(&ipv6_routes, ipv6_path_id),
-                    ls_nlri: vec![],
-                }),
-            });
-        }
-
-        UpdateMessage {
-            withdrawn_routes_len: 0,
-            withdrawn_routes: vec![],
-            total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
-                .len() as u16,
-            path_attributes,
-            nlri_list: ipv4_nlri,
-            format,
-        }
-    }
-
-    /// Announcement UPDATEs of at most MAX_MESSAGE_SIZE octets, with the path
-    /// attributes repeated in each (RFC 4271 Section 4). IPv4 and IPv6 go in
-    /// separate UPDATEs.
-    pub fn new_announces(
-        path: &Path,
-        prefixes: Vec<IpNetwork>,
-        format: MessageFormat,
-    ) -> Vec<Self> {
-        let (ipv4, ipv6): (Vec<_>, Vec<_>) = prefixes
-            .into_iter()
-            .partition(|p| matches!(p, IpNetwork::V4(_)));
-        let build = |chunk: Vec<IpNetwork>| Self::new(path, chunk, format);
-        let mut updates = Vec::new();
-        for (routes, afi) in [(ipv4, Afi::Ipv4), (ipv6, Afi::Ipv6)] {
-            let path_id = path.path_id_for(&format.add_path, &AfiSafi::new(afi, Safi::Unicast));
-            let size = |prefix: &IpNetwork| {
-                write_nlri_list(&make_nlri_list(slice::from_ref(prefix), path_id)).len()
-            };
-            updates.extend(split_announcements(routes, size, build));
-        }
-        updates
-    }
-
-    /// BGP-LS announcement UPDATEs of at most MAX_MESSAGE_SIZE octets.
-    pub fn new_ls_announces(
-        path: &Path,
-        ls_nlri: Vec<LsNlri>,
-        afi_safi: AfiSafi,
-        format: MessageFormat,
-    ) -> Vec<Self> {
-        let size = |nlri: &LsNlri| write_ls_nlri_list(slice::from_ref(nlri)).len();
-        let build = |chunk: Vec<LsNlri>| Self::new_ls(path, chunk, afi_safi, format);
-        split_announcements(ls_nlri, size, build)
-    }
-
-    /// Create an UPDATE for BGP-LS routes. NLRIs go in MP_REACH_NLRI with AFI 16388.
-    pub fn new_ls(
-        path: &Path,
-        ls_nlri: Vec<LsNlri>,
-        afi_safi: AfiSafi,
-        format: MessageFormat,
-    ) -> Self {
-        let mut path_attributes = Self::build_common_path_attrs(path);
-
-        path_attributes.push(PathAttribute {
-            flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-            value: PathAttrValue::MpReachNlri(MpReachNlri {
-                afi: afi_safi.afi,
-                safi: afi_safi.safi,
-                next_hop: *path.next_hop(),
-                nlri: vec![],
-                ls_nlri,
-            }),
-        });
-
-        // BGP-LS Attribute (type 29) -- RFC 9552 Section 8.2.2: omit if absent
-        if let Some(ref ls_attr) = path.attrs.ls_attr {
-            path_attributes.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::LsAttr(LsAttr::clone(ls_attr)),
-            });
-        }
-
-        UpdateMessage {
-            withdrawn_routes_len: 0,
-            withdrawn_routes: vec![],
-            total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
-                .len() as u16,
-            path_attributes,
-            nlri_list: vec![],
-            format,
-        }
-    }
-
-    /// Create a withdrawal UPDATE for IP routes. IPv4 -> traditional withdrawn field,
-    /// IPv6 -> MP_UNREACH_NLRI.
-    pub fn new_withdraw(withdrawn: Vec<Nlri>, format: MessageFormat) -> Self {
-        let (ipv4_withdrawn, ipv6_withdrawn): (Vec<_>, Vec<_>) = withdrawn
-            .into_iter()
-            .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
-
-        let mut path_attributes = vec![];
-
-        if !ipv6_withdrawn.is_empty() {
-            path_attributes.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::MpUnreachNlri(MpUnreachNlri {
-                    afi: Afi::Ipv6,
-                    safi: Safi::Unicast,
-                    withdrawn_routes: ipv6_withdrawn,
-                    ls_withdrawn: vec![],
-                }),
-            });
-        }
-
-        let withdrawn_routes = ipv4_withdrawn;
-
-        UpdateMessage {
-            withdrawn_routes_len: write_nlri_list(&withdrawn_routes).len() as u16,
-            total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
-                .len() as u16,
-            withdrawn_routes,
-            path_attributes,
-            nlri_list: vec![],
-            format,
-        }
-    }
-
-    /// Withdrawal UPDATEs of at most MAX_MESSAGE_SIZE octets (RFC 4271 Section 4).
-    /// IPv4 goes in Withdrawn Routes and IPv6 in MP_UNREACH_NLRI, in separate UPDATEs.
-    pub fn new_withdraws(withdrawn: Vec<Nlri>, format: MessageFormat) -> Vec<Self> {
-        let (ipv4, ipv6): (Vec<_>, Vec<_>) = withdrawn
-            .into_iter()
-            .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
-        let size = |nlri: &Nlri| write_nlri_list(slice::from_ref(nlri)).len();
-        let ipv4 = chunk_by_size(ipv4, WITHDRAWN_ROUTES_BUDGET, size);
-        let ipv6 = chunk_by_size(ipv6, MP_UNREACH_BUDGET, size);
-        ipv4.into_iter()
-            .chain(ipv6)
-            .map(|chunk| Self::new_withdraw(chunk, format))
-            .collect()
-    }
-
-    /// BGP-LS withdrawal UPDATEs of at most MAX_MESSAGE_SIZE octets.
-    pub fn new_ls_withdraws(
-        ls_withdrawn: Vec<LsNlri>,
-        afi_safi: AfiSafi,
-        format: MessageFormat,
-    ) -> Vec<Self> {
-        let size = |nlri: &LsNlri| write_ls_nlri_list(slice::from_ref(nlri)).len();
-        chunk_by_size(ls_withdrawn, MP_UNREACH_BUDGET, size)
-            .into_iter()
-            .map(|chunk| Self::new_ls_withdraw(chunk, afi_safi, format))
-            .collect()
-    }
-
-    /// Create a withdrawal UPDATE for BGP-LS routes via MP_UNREACH_NLRI.
-    pub fn new_ls_withdraw(
-        ls_withdrawn: Vec<LsNlri>,
-        afi_safi: AfiSafi,
-        format: MessageFormat,
-    ) -> Self {
-        let path_attributes = vec![PathAttribute {
-            flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-            value: PathAttrValue::MpUnreachNlri(MpUnreachNlri {
-                afi: afi_safi.afi,
-                safi: afi_safi.safi,
-                withdrawn_routes: vec![],
-                ls_withdrawn,
-            }),
-        }];
-
-        UpdateMessage {
-            withdrawn_routes_len: 0,
-            total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
-                .len() as u16,
-            withdrawn_routes: vec![],
-            path_attributes,
-            nlri_list: vec![],
-            format,
-        }
-    }
-
-    /// Build common path attributes shared by all UPDATE types.
-    fn build_common_path_attrs(path: &Path) -> Vec<PathAttribute> {
-        let mut attrs = vec![
-            PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Origin(path.origin()),
-            },
-            PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::AsPath(AsPath {
-                    segments: path.as_path().to_vec(),
-                }),
-            },
-        ];
-
-        if let Some(pref) = path.local_pref() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::LocalPref(pref),
-            });
-        }
-
-        if let Some(metric) = path.med() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::MultiExtiDisc(metric),
-            });
-        }
-
-        if path.atomic_aggregate() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::AtomicAggregate,
-            });
-        }
-
-        if let Some(ref agg) = path.aggregator() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Aggregator(agg.clone()),
-            });
-        }
-
-        if !path.communities().is_empty() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::Communities(path.communities().to_vec()),
-            });
-        }
-
-        if let Some(originator) = path.originator_id() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::OriginatorId(originator),
-            });
-        }
-
-        if !path.cluster_list().is_empty() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                value: PathAttrValue::ClusterList(path.cluster_list().to_vec()),
-            });
-        }
-
-        if !path.extended_communities().is_empty() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::ExtendedCommunities(path.extended_communities().to_vec()),
-            });
-        }
-
-        if !path.large_communities().is_empty() {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::LargeCommunities(path.large_communities().to_vec()),
-            });
-        }
-
-        if let Some(tunnel_encap) = &path.attrs.tunnel_encap {
-            attrs.push(PathAttribute {
-                flags: PathAttrFlag(PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE),
-                value: PathAttrValue::TunnelEncap(TunnelEncap::clone(tunnel_encap)),
-            });
-        }
-
-        // RFC 4271 Section 5: Partial set by a previous AS stays set
-        for attr in &mut attrs {
-            if path.attrs.partial_attrs.contains(&attr.type_code()) {
-                attr.flags.0 |= PathAttrFlag::PARTIAL;
-            }
-        }
-
-        attrs.extend(path.unknown_attrs().iter().cloned());
-
-        attrs
-    }
-
     pub fn nlri_prefixes(&self) -> Vec<IpNetwork> {
         let mut prefixes: Vec<IpNetwork> = self.nlri_list.iter().map(|nlri| nlri.prefix).collect();
 
@@ -655,10 +274,10 @@ impl UpdateMessage {
     }
 
     /// Remove Encapsulation extended communities (RFC 9012 Section 4.1).
-    pub fn strip_encapsulation_communities(&mut self) {
+    pub fn strip_encapsulation_comms(&mut self) {
         for attr in &mut self.path_attributes {
-            if let PathAttrValue::ExtendedCommunities(communities) = &mut attr.value {
-                communities.retain(|extcomm| !is_encapsulation(*extcomm));
+            if let PathAttrValue::ExtendedCommunities(comms) = &mut attr.value {
+                comms.retain(|extcomm| !is_encapsulation(*extcomm));
             }
         }
     }
@@ -695,10 +314,10 @@ impl UpdateMessage {
     }
 
     /// The NEXT_HOP attribute.
-    pub fn next_hop_attr(&self) -> Option<NextHopAddr> {
+    pub fn nh_attr(&self) -> Option<NextHopAddr> {
         self.path_attributes.iter().find_map(|attr| {
-            if let PathAttrValue::NextHop(ref next_hop) = attr.value {
-                Some(*next_hop)
+            if let PathAttrValue::NextHop(ref nh) = attr.value {
+                Some(*nh)
             } else {
                 None
             }
@@ -706,7 +325,7 @@ impl UpdateMessage {
     }
 
     /// The next hop in MP_REACH_NLRI.
-    pub fn mp_reach_next_hop(&self) -> Option<NextHopAddr> {
+    pub fn mp_reach_nh(&self) -> Option<NextHopAddr> {
         self.path_attributes.iter().find_map(|attr| {
             if let PathAttrValue::MpReachNlri(ref mp_reach) = attr.value {
                 Some(mp_reach.next_hop)
@@ -716,7 +335,7 @@ impl UpdateMessage {
         })
     }
 
-    pub fn next_hop(&self) -> Option<NextHopAddr> {
+    pub fn nh(&self) -> Option<NextHopAddr> {
         // First check for MP_REACH_NLRI
         for attr in &self.path_attributes {
             if let PathAttrValue::MpReachNlri(ref mp_reach) = attr.value {
@@ -726,8 +345,8 @@ impl UpdateMessage {
 
         // Fall back to traditional NEXT_HOP attribute
         self.path_attributes.iter().find_map(|attr| {
-            if let PathAttrValue::NextHop(ref next_hop) = attr.value {
-                Some(*next_hop)
+            if let PathAttrValue::NextHop(ref nh) = attr.value {
+                Some(*nh)
             } else {
                 None
             }
@@ -787,30 +406,30 @@ impl UpdateMessage {
             .collect()
     }
 
-    pub fn communities(&self) -> Option<Vec<u32>> {
+    pub fn comms(&self) -> Option<Vec<u32>> {
         self.path_attributes.iter().find_map(|attr| {
-            if let PathAttrValue::Communities(ref communities) = attr.value {
-                Some(communities.clone())
+            if let PathAttrValue::Communities(ref comms) = attr.value {
+                Some(comms.clone())
             } else {
                 None
             }
         })
     }
 
-    pub fn extended_communities(&self) -> Option<Vec<u64>> {
+    pub fn ext_comms(&self) -> Option<Vec<u64>> {
         self.path_attributes.iter().find_map(|attr| {
-            if let PathAttrValue::ExtendedCommunities(ref ext_communities) = attr.value {
-                Some(ext_communities.clone())
+            if let PathAttrValue::ExtendedCommunities(ref ext_comms) = attr.value {
+                Some(ext_comms.clone())
             } else {
                 None
             }
         })
     }
 
-    pub fn large_communities(&self) -> Option<Vec<LargeCommunity>> {
+    pub fn large_comms(&self) -> Option<Vec<LargeCommunity>> {
         self.path_attributes.iter().find_map(|attr| {
-            if let PathAttrValue::LargeCommunities(ref large_communities) = attr.value {
-                Some(large_communities.clone())
+            if let PathAttrValue::LargeCommunities(ref large_comms) = attr.value {
+                Some(large_comms.clone())
             } else {
                 None
             }
@@ -995,41 +614,6 @@ impl UpdateMessage {
 
         None
     }
-
-    /// Create an End-of-RIB marker (RFC 4724)
-    /// For IPv4 Unicast: empty UPDATE message
-    /// For all other AFI/SAFI: UPDATE with MP_UNREACH_NLRI with empty withdrawn routes
-    pub fn new_eor(afi: Afi, safi: Safi, format: MessageFormat) -> Self {
-        if matches!((afi, safi), (Afi::Ipv4, Safi::Unicast)) {
-            // IPv4 Unicast: empty UPDATE
-            UpdateMessage {
-                withdrawn_routes_len: 0,
-                withdrawn_routes: Vec::new(),
-                total_path_attributes_len: 0,
-                path_attributes: Vec::new(),
-                nlri_list: Vec::new(),
-                format,
-            }
-        } else {
-            // All other AFI/SAFI: MP_UNREACH_NLRI with empty withdrawn routes
-            UpdateMessage {
-                withdrawn_routes_len: 0,
-                withdrawn_routes: Vec::new(),
-                total_path_attributes_len: 0,
-                path_attributes: vec![PathAttribute {
-                    flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
-                    value: PathAttrValue::MpUnreachNlri(MpUnreachNlri {
-                        afi,
-                        safi,
-                        withdrawn_routes: Vec::new(),
-                        ls_withdrawn: Vec::new(),
-                    }),
-                }],
-                nlri_list: Vec::new(),
-                format,
-            }
-        }
-    }
 }
 
 /// Where an UPDATE carries reachable routes. Each has its own next hop
@@ -1044,14 +628,14 @@ pub enum NlriField {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct UpdateMessage {
-    withdrawn_routes_len: u16,
+    pub(super) withdrawn_routes_len: u16,
     /// Each withdrawn route carries its own optional path_id for ADD-PATH
-    withdrawn_routes: Vec<Nlri>,
-    total_path_attributes_len: u16,
-    path_attributes: Vec<PathAttribute>,
-    nlri_list: Vec<Nlri>,
+    pub(super) withdrawn_routes: Vec<Nlri>,
+    pub(super) total_path_attributes_len: u16,
+    pub(super) path_attributes: Vec<PathAttribute>,
+    pub(super) nlri_list: Vec<Nlri>,
     /// Message encoding format based on negotiated capabilities
-    format: MessageFormat,
+    pub(super) format: MessageFormat,
 }
 
 impl Message for UpdateMessage {
@@ -1189,31 +773,26 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::bgp::table::{PathAttrs, RouteSource};
+    use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::ls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
-    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg::AfiSafiMask;
-    use crate::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
-    use crate::bgp::wire::msg_update_codec::{
-        read_path_attribute, write_path_attribute, write_path_attributes, PathAttrResult,
-    };
-    use crate::bgp::wire::msg_update_types::PathId;
-    use crate::bgp::wire::msg_update_types::{AttrType, MpReachNlri, MpUnreachNlri};
+    use crate::bgp::wire::msg_update_codec::{read_path_attribute, write_path_attribute};
+    use crate::bgp::wire::msg_update_types::{AttrType, MpReachNlri, MpUnreachNlri, PathId};
     use crate::bgp::wire::{
         nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT, PATH_ATTR_COMMUNITIES_TWO,
         PATH_ATTR_EXTENDED_COMMUNITIES_TWO,
     };
-    use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
+    use crate::net::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use thin_vec::{thin_vec, ThinVec};
 
     /// Test helper to create a base Path with sensible defaults
-    fn test_path() -> Path {
+    pub(crate) fn test_path() -> Path {
         Path::new(PathAttrs {
             origin: Origin::IGP,
             as_path: ThinVec::new(),
@@ -1549,251 +1128,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_withdraw() {
-        // Create a withdraw message with multiple prefixes
-        let withdrawn_nlri: Vec<Nlri> = vec![
-            nlri_v4(10, 0, 0, 0, 24, None),
-            nlri_v4(192, 168, 1, 0, 24, None),
-        ];
-
-        let withdrawn: Vec<Nlri> = vec![
-            nlri_v4(10, 0, 0, 0, 24, None),
-            nlri_v4(192, 168, 1, 0, 24, None),
-        ];
-
-        let message = UpdateMessage::new_withdraw(withdrawn, DEFAULT_FORMAT);
-
-        // Verify message structure
-        assert_eq!(message.withdrawn_routes, withdrawn_nlri);
-        assert_eq!(message.path_attributes, vec![]);
-        assert_eq!(message.nlri_list, vec![]);
-        assert_eq!(message.total_path_attributes_len, 0);
-
-        // Verify the withdrawn routes length is calculated correctly
-        // 10.0.0.0/24 = 1 byte (prefix length) + 3 bytes (address) = 4 bytes
-        // 192.168.1.0/24 = 1 byte (prefix length) + 3 bytes (address) = 4 bytes
-        // Total = 8 bytes
-        assert_eq!(message.withdrawn_routes_len, 8);
-    }
-
-    #[test]
-    fn test_chunk_by_size() {
-        // Each item is (name, size); expected chunks list item names
-        type Case = (&'static str, Vec<(char, usize)>, Vec<&'static str>);
-        let budget = 10;
-        let cases: Vec<Case> = vec![
-            ("empty", vec![], vec![]),
-            ("all fit", vec![('a', 3), ('b', 3), ('c', 3)], vec!["abc"]),
-            ("exactly budget", vec![('a', 5), ('b', 5)], vec!["ab"]),
-            (
-                "one over",
-                vec![('a', 5), ('b', 5), ('c', 1)],
-                vec!["ab", "c"],
-            ),
-            (
-                "several chunks",
-                vec![('a', 4), ('b', 4), ('c', 4), ('d', 4), ('e', 4)],
-                vec!["ab", "cd", "e"],
-            ),
-            (
-                "keeps order",
-                vec![('a', 6), ('b', 2), ('c', 6), ('d', 2)],
-                vec!["ab", "cd"],
-            ),
-            (
-                "item over budget",
-                vec![('a', 2), ('b', 12), ('c', 2)],
-                vec!["a", "b", "c"],
-            ),
-        ];
-        for (name, items, expected) in cases {
-            let chunks: Vec<String> = chunk_by_size(items, budget, |(_, size)| *size)
-                .into_iter()
-                .map(|chunk| chunk.into_iter().map(|(item, _)| item).collect())
-                .collect();
-            assert_eq!(chunks, expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn test_new_withdraws_fit_max_message_size() {
-        let ipv4 = |i: u32| Nlri {
-            prefix: IpNetwork::V4(Ipv4Net {
-                addr: Ipv4Addr::from(0x0a00_0000 + (i << 8)),
-                prefix_length: 24,
-            }),
-            path_id: None,
-        };
-        let ipv6 = |i: u32| Nlri {
-            prefix: IpNetwork::V6(Ipv6Net {
-                addr: Ipv6Addr::from((0x2001_0db8_u128 << 96) + (u128::from(i) << 80)),
-                prefix_length: 48,
-            }),
-            path_id: Some(PathId::from(i)),
-        };
-        // (IPv4 count, IPv6 count, format, expected UPDATE count)
-        let cases = [
-            (0, 0, DEFAULT_FORMAT, 0),
-            (1, 0, DEFAULT_FORMAT, 1),
-            (1, 1, DEFAULT_FORMAT, 2),
-            (1018, 0, DEFAULT_FORMAT, 1), // 1018 * 4 bytes = 4072, just fits
-            (1019, 0, DEFAULT_FORMAT, 2),
-            (3000, 700, ADDPATH_FORMAT, 5), // 3 IPv4 + 2 IPv6 (11 bytes each with path ID)
-        ];
-        for (v4_count, v6_count, format, expected) in cases {
-            let withdrawn: Vec<Nlri> = (0..v4_count)
-                .map(ipv4)
-                .chain((0..v6_count).map(ipv6))
-                .collect();
-            let updates = UpdateMessage::new_withdraws(withdrawn.clone(), format);
-            assert_eq!(updates.len(), expected, "{v4_count}/{v6_count}");
-
-            let mut sent = Vec::new();
-            for update in &updates {
-                let bytes = update.serialize();
-                assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
-                sent.extend(update.withdrawn_routes());
-            }
-            assert_eq!(sent, withdrawn, "{v4_count}/{v6_count}");
-        }
-    }
-
-    #[test]
-    fn test_new_announces_fit_max_message_size() {
-        let ipv4 = |i: u32| {
-            IpNetwork::V4(Ipv4Net {
-                addr: Ipv4Addr::from(0x0a00_0000 + (i << 8)),
-                prefix_length: 24,
-            })
-        };
-        let ipv6 = |i: u32| {
-            IpNetwork::V6(Ipv6Net {
-                addr: Ipv6Addr::from((0x2001_0db8_u128 << 96) + (u128::from(i) << 80)),
-                prefix_length: 48,
-            })
-        };
-        let v4_next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
-        let v6_next_hop = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
-        // (IPv4 count, IPv6 count, next hop, format, expected UPDATE count)
-        let cases = [
-            (0, 0, v4_next_hop, DEFAULT_FORMAT, 0),
-            (1, 0, v4_next_hop, DEFAULT_FORMAT, 1),
-            // 134 bytes of header and attributes leave room for 990 /24s
-            (990, 0, v4_next_hop, DEFAULT_FORMAT, 1),
-            (991, 0, v4_next_hop, DEFAULT_FORMAT, 2),
-            (5000, 0, v4_next_hop, DEFAULT_FORMAT, 6),
-            (3000, 0, v4_next_hop, ADDPATH_FORMAT, 7), // 8 bytes each with path ID
-            // MP_REACH_NLRI leaves room for 563 /48s (7 bytes each)
-            (0, 563, v6_next_hop, DEFAULT_FORMAT, 1),
-            (0, 564, v6_next_hop, DEFAULT_FORMAT, 2),
-            (0, 700, v6_next_hop, ADDPATH_FORMAT, 2),
-        ];
-        for (v4_count, v6_count, next_hop, format, expected) in cases {
-            let mut path = test_path();
-            path.local_path_id = Some(PathId::from(7));
-            path.update_attrs(|attrs| attrs.next_hop = next_hop);
-            path.update_attrs(|attrs| {
-                attrs.as_path = thin_vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![65001, 65002, 65003],
-                }]
-            });
-            path.update_attrs(|attrs| attrs.communities = (0..20).collect());
-            let prefixes: Vec<IpNetwork> = (0..v4_count)
-                .map(ipv4)
-                .chain((0..v6_count).map(ipv6))
-                .collect();
-            let updates = UpdateMessage::new_announces(&path, prefixes.clone(), format);
-            assert_eq!(updates.len(), expected, "{v4_count}/{v6_count}");
-
-            let mut sent = Vec::new();
-            for update in &updates {
-                let bytes = update.serialize();
-                assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
-                let decoded = UpdateMessage::from_bytes(update.to_bytes(), format, &[]).unwrap();
-                assert_eq!(decoded.communities(), Some(path.communities().to_vec()));
-                sent.extend(decoded.nlri_prefixes());
-            }
-            assert_eq!(sent, prefixes, "{v4_count}/{v6_count}");
-        }
-    }
-
-    #[test]
-    fn test_new_ls_announces_fit_max_message_size() {
-        let ls_family = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-        for (count, expected) in [(0, 0), (1, 1), (500, 4)] {
-            let ls_nlri: Vec<LsNlri> = (0..count)
-                .map(|i: u32| {
-                    build_ls_nlri(
-                        LsNlriType::Node,
-                        LsProtocolId::IsIsL1,
-                        42,
-                        LsDescriptors::Node {
-                            local_node: NodeDescriptor {
-                                igp_router_id: Some(i.to_be_bytes().to_vec()),
-                                ..NodeDescriptor::default()
-                            },
-                        },
-                        None,
-                    )
-                })
-                .collect();
-            let updates = UpdateMessage::new_ls_announces(
-                &test_path(),
-                ls_nlri.clone(),
-                ls_family,
-                DEFAULT_FORMAT,
-            );
-            assert_eq!(updates.len(), expected, "{count}");
-
-            let mut sent = Vec::new();
-            for update in &updates {
-                let bytes = update.serialize();
-                assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
-                let decoded =
-                    UpdateMessage::from_bytes(update.to_bytes(), DEFAULT_FORMAT, &[]).unwrap();
-                sent.extend(decoded.ls_nlri_list());
-            }
-            assert_eq!(sent, ls_nlri, "{count}");
-        }
-    }
-
-    #[test]
-    fn test_new_withdraw_serialization() {
-        // Create a withdraw message
-        let withdrawn: Vec<Nlri> = vec![nlri_v4(10, 0, 0, 0, 24, None)];
-
-        let message = UpdateMessage::new_withdraw(withdrawn, DEFAULT_FORMAT);
-
-        // Serialize the message - created with use_4byte_asn=true
-        let serialized = message.serialize();
-
-        // Verify BGP header
-        assert_eq!(&serialized[0..16], &[0xff; 16]); // Marker
-        let length = u16::from_be_bytes([serialized[16], serialized[17]]);
-        assert_eq!(length, serialized.len() as u16); // Length field matches actual length
-        assert_eq!(serialized[18], 2); // Message type: UPDATE
-
-        // Decode the body
-        let body = &serialized[19..];
-
-        // Withdrawn routes length
-        let withdrawn_len = u16::from_be_bytes([body[0], body[1]]);
-        assert_eq!(withdrawn_len, 4); // 1 byte prefix length + 3 bytes address
-
-        // Withdrawn route data
-        assert_eq!(body[2], 24); // Prefix length
-        assert_eq!(&body[3..6], &[10, 0, 0]); // Address (only significant octets)
-
-        // Total path attributes length
-        let path_attr_len = u16::from_be_bytes([body[6], body[7]]);
-        assert_eq!(path_attr_len, 0);
-
-        // No NLRI
-        assert_eq!(body.len(), 8);
-    }
-
-    #[test]
     fn test_get_local_pref() {
         let mut path = test_path();
         path.update_attrs(|attrs| attrs.local_pref = Some(200));
@@ -1843,7 +1177,7 @@ mod tests {
             assert_eq!(parsed.origin(), Some(origin));
             assert_eq!(parsed.as_path(), Some(vec![]));
             // No IPv4 NLRI -> no NEXT_HOP emitted (RFC 4760 Section 3)
-            assert_eq!(parsed.next_hop(), None);
+            assert_eq!(parsed.nh(), None);
             assert_eq!(parsed.local_pref(), local_pref);
             assert_eq!(parsed.med(), med);
             assert_eq!(parsed.atomic_aggregate(), atomic_aggregate);
@@ -1941,7 +1275,7 @@ mod tests {
 
             // Each NLRI field keeps its own next hop.
             assert_eq!(
-                parsed.mp_reach_next_hop(),
+                parsed.mp_reach_nh(),
                 Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1))),
                 "{}",
                 desc
@@ -1951,7 +1285,7 @@ mod tests {
                 vec![nlri_v4(10, 0, 0, 0, 8, path_id)]
             );
             assert_eq!(
-                parsed.next_hop_attr(),
+                parsed.nh_attr(),
                 Some(NextHopAddr::Ipv4(Ipv4Addr::new(172, 16, 0, 1))),
                 "{}",
                 desc
@@ -1993,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_message_next_hop_with_mp_reach_ignored() {
+    fn test_update_message_nh_with_mp_reach_ignored() {
         // RFC 4760 Section 3: when MP_REACH_NLRI is present, NEXT_HOP is ignored.
         // NEXT_HOP says 10.0.0.1, MP_REACH says 192.168.1.1 -- MP_REACH wins.
         let mp_reach = sample_mp_reach();
@@ -2032,7 +1366,7 @@ mod tests {
         let decoded = UpdateMessage::from_bytes(bytes, DEFAULT_FORMAT, &[]).unwrap();
         // MP_REACH next-hop (192.168.1.1) is used, NEXT_HOP (10.0.0.1) ignored
         assert_eq!(
-            decoded.next_hop(),
+            decoded.nh(),
             Some(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)))
         );
     }
@@ -2067,179 +1401,6 @@ mod tests {
                 other => panic!("{}: expected MalformedAttributeList, got {:?}", name, other),
             }
         }
-    }
-
-    #[test]
-    fn test_attribute_flags_well_known_wrong_optional_bit() {
-        // RFC 7606: flag errors on well-known attrs -> treat-as-withdraw (not session reset)
-        let test_cases = vec![
-            ("origin", AttrType::Origin as u8, vec![0x01, 0x00]),
-            ("as_path", AttrType::AsPath as u8, vec![0x00]),
-            (
-                "next_hop",
-                AttrType::NextHop as u8,
-                vec![0x04, 0x0a, 0x00, 0x00, 0x01],
-            ),
-            (
-                "local_pref",
-                AttrType::LocalPref as u8,
-                vec![0x04, 0x00, 0x00, 0x00, 0x64],
-            ),
-        ];
-
-        for (name, attr_type, attr_data) in test_cases {
-            let mut input = vec![PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE, attr_type];
-            input.extend_from_slice(&attr_data);
-
-            let (result, _) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-            assert!(
-                !matches!(result, PathAttrResult::Parsed(_)),
-                "Failed for {}",
-                name
-            );
-        }
-
-        // ATOMIC_AGGREGATE -> attribute-discard
-        let input = vec![
-            PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE,
-            AttrType::AtomicAggregate as u8,
-            0x00,
-        ];
-        let (result, _) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-        assert!(!matches!(result, PathAttrResult::Parsed(_)));
-    }
-
-    #[test]
-    fn test_attribute_flags_well_known_partial_bit_set() {
-        // RFC 7606: flag errors on well-known attrs -> attribute discarded
-        let test_cases = vec![
-            ("origin", AttrType::Origin as u8, vec![0x01, 0x00]),
-            ("as_path", AttrType::AsPath as u8, vec![0x00]),
-            (
-                "next_hop",
-                AttrType::NextHop as u8,
-                vec![0x04, 0x0a, 0x00, 0x00, 0x01],
-            ),
-            (
-                "local_pref",
-                AttrType::LocalPref as u8,
-                vec![0x04, 0x00, 0x00, 0x00, 0x64],
-            ),
-        ];
-
-        for (name, attr_type, attr_data) in test_cases {
-            let mut input = vec![PathAttrFlag::TRANSITIVE | PathAttrFlag::PARTIAL, attr_type];
-            input.extend_from_slice(&attr_data);
-
-            let (result, _) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-            assert!(
-                !matches!(result, PathAttrResult::Parsed(_)),
-                "Failed for {}",
-                name
-            );
-        }
-
-        // ATOMIC_AGGREGATE -> attribute-discard
-        let input = vec![
-            PathAttrFlag::TRANSITIVE | PathAttrFlag::PARTIAL,
-            AttrType::AtomicAggregate as u8,
-            0x00,
-        ];
-        let (result, _) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-        assert!(!matches!(result, PathAttrResult::Parsed(_)));
-    }
-
-    #[test]
-    fn test_attribute_flags_optional_wrong_flags() {
-        // RFC 7606: flag errors on optional attrs -> attribute discarded
-        let test_cases = vec![
-            (
-                "med_missing_optional",
-                AttrType::MultiExtiDisc as u8,
-                PathAttrFlag::TRANSITIVE,
-                vec![0x04, 0x00, 0x00, 0x00, 0x01],
-            ),
-            (
-                "aggregator_missing_optional",
-                AttrType::Aggregator as u8,
-                PathAttrFlag::TRANSITIVE,
-                vec![0x06, 0x00, 0x10, 0x0a, 0x0b, 0x0c, 0x0d],
-            ),
-        ];
-
-        for (name, attr_type, wrong_flags, attr_data) in test_cases {
-            let mut input = vec![wrong_flags, attr_type];
-            input.extend_from_slice(&attr_data);
-
-            let (result, _) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-            assert!(
-                !matches!(result, PathAttrResult::Parsed(_)),
-                "Failed for {}",
-                name
-            );
-        }
-    }
-
-    #[test]
-    fn test_attribute_flags_extended_length_data() {
-        // RFC 7606: ORIGIN flag error -> attribute discarded
-        let input: &[u8] = &[
-            PathAttrFlag::OPTIONAL | PathAttrFlag::EXTENDED_LENGTH,
-            AttrType::Origin as u8,
-            0x00,
-            0x01,
-            0x00,
-        ];
-
-        let (result, _) = read_path_attribute(input, DEFAULT_FORMAT, &[]).unwrap();
-        assert!(!matches!(result, PathAttrResult::Parsed(_)));
-    }
-
-    #[test]
-    fn test_attribute_flags_aggregator_partial_bit_allowed() {
-        // 2-byte ASN format (6 bytes) requires non-4byte-ASN session
-        let format_2byte = MessageFormat {
-            use_4byte_asn: false,
-            ..DEFAULT_FORMAT
-        };
-
-        let input: &[u8] = &[
-            PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE | PathAttrFlag::PARTIAL,
-            AttrType::Aggregator as u8,
-            0x06,
-            0x00,
-            0x10,
-            0x0a,
-            0x0b,
-            0x0c,
-            0x0d,
-        ];
-
-        let (result, offset) = read_path_attribute(input, format_2byte, &[]).unwrap();
-        let attr = result.unwrap();
-        assert_eq!(
-            attr.flags.0,
-            PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE | PathAttrFlag::PARTIAL
-        );
-        assert_eq!(offset, 9);
-    }
-
-    #[test]
-    fn test_attribute_flags_med_partial_bit_allowed() {
-        let input: &[u8] = &[
-            PathAttrFlag::OPTIONAL | PathAttrFlag::PARTIAL,
-            AttrType::MultiExtiDisc as u8,
-            0x04,
-            0x00,
-            0x00,
-            0x00,
-            0x01,
-        ];
-
-        let (result, offset) = read_path_attribute(input, DEFAULT_FORMAT, &[]).unwrap();
-        let attr = result.unwrap();
-        assert_eq!(attr.flags.0, PathAttrFlag::OPTIONAL | PathAttrFlag::PARTIAL);
-        assert_eq!(offset, 7);
     }
 
     #[test]
@@ -2342,78 +1503,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unrecognized_well_known_attribute() {
-        // Well-known attribute (OPTIONAL=0) with unrecognized type code
-        let flags = PathAttrFlag::TRANSITIVE;
-        let attr_type = 200u8;
-        let attr_len = 2u8;
-        let attr_value = vec![0xaa, 0xbb];
-
-        let mut input = vec![flags, attr_type, attr_len];
-        input.extend_from_slice(&attr_value);
-
-        let result = read_path_attribute(&input, DEFAULT_FORMAT, &[]);
-
-        match result {
-            Err(ParserError::BgpError { error, data }) => {
-                assert_eq!(
-                    error,
-                    BgpError::UpdateMessageError(
-                        UpdateMessageError::UnrecognizedWellKnownAttribute
-                    )
-                );
-                assert_eq!(data, input);
-            }
-            _ => panic!("Expected UnrecognizedWellKnownAttribute error"),
-        }
-    }
-
-    #[test]
-    fn test_unknown_optional_attributes() {
-        let test_cases = vec![
-            (
-                PathAttrFlag::OPTIONAL,
-                200u8,
-                vec![0x01, 0x02, 0x03],
-                PathAttrFlag::OPTIONAL, // Non-transitive: PARTIAL bit NOT set
-            ),
-            (
-                PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE,
-                201u8,
-                vec![0xde, 0xad, 0xbe, 0xef],
-                PathAttrFlag::OPTIONAL | PathAttrFlag::TRANSITIVE | PathAttrFlag::PARTIAL, // Transitive: PARTIAL bit set
-            ),
-        ];
-
-        for (input_flags, attr_type, attr_value, expected_flags) in test_cases {
-            let mut input = vec![input_flags, attr_type, attr_value.len() as u8];
-            input.extend_from_slice(&attr_value);
-
-            let (result, offset) = read_path_attribute(&input, DEFAULT_FORMAT, &[]).unwrap();
-            let attr = result.unwrap();
-
-            assert_eq!(
-                attr,
-                PathAttribute {
-                    flags: PathAttrFlag(expected_flags),
-                    value: PathAttrValue::Unknown {
-                        type_code: attr_type,
-                        flags: expected_flags,
-                        data: attr_value.clone(),
-                    },
-                }
-            );
-            assert_eq!(offset as usize, input.len());
-
-            // Roundtrip test
-            let output = write_path_attribute(&attr, false);
-            let (result, _) = read_path_attribute(&output, DEFAULT_FORMAT, &[]).unwrap();
-            let parsed_attr = result.unwrap();
-            assert_eq!(parsed_attr, attr);
-        }
-    }
-
-    #[test]
     fn test_tunnel_encap_attribute() {
         // RFC 9012 Sections 2 and 13 on a received UPDATE
         let ip_in_ip = |endpoint: [u8; 4]| {
@@ -2506,45 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn test_as_path_leftmost_as() {
-        let test_cases = vec![
-            (vec![], None),
-            (
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![100, 200],
-                }],
-                Some(100),
-            ),
-            (
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![300, 400],
-                }],
-                Some(300),
-            ),
-            (
-                vec![
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![500],
-                    },
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![600],
-                    },
-                ],
-                Some(500),
-            ),
-        ];
-
-        for (segments, expected) in test_cases {
-            let as_path = AsPath { segments };
-            assert_eq!(as_path.leftmost_as(), expected);
-        }
-    }
-
-    #[test]
     fn test_update_message_get_leftmost_as() {
         let mut path = test_path();
         path.update_attrs(|attrs| {
@@ -2571,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_message_with_communities() {
+    fn test_update_message_with_comms() {
         let body = build_update_body(
             &[
                 PATH_ATTR_ORIGIN_IGP,
@@ -2585,7 +1635,7 @@ mod tests {
         let msg = UpdateMessage::from_bytes(body, DEFAULT_FORMAT, &[]).unwrap();
 
         assert_eq!(msg.origin(), Some(Origin::IGP));
-        assert_eq!(msg.communities(), Some(vec![0x00010064, 0xFFFFFF01]));
+        assert_eq!(msg.comms(), Some(vec![0x00010064, 0xFFFFFF01]));
 
         // Verify Communities attribute has OPTIONAL | TRANSITIVE flags
         let comm_attr = msg
@@ -2601,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_message_without_communities() {
+    fn test_update_message_without_comms() {
         let body = build_update_body(
             &[
                 PATH_ATTR_ORIGIN_IGP,
@@ -2613,11 +1663,11 @@ mod tests {
 
         let msg = UpdateMessage::from_bytes(body, DEFAULT_FORMAT, &[]).unwrap();
 
-        assert_eq!(msg.communities(), None);
+        assert_eq!(msg.comms(), None);
     }
 
     #[test]
-    fn test_update_message_with_extended_communities() {
+    fn test_update_message_with_ext_comms() {
         let body = build_update_body(
             &[
                 PATH_ATTR_ORIGIN_IGP,
@@ -2632,7 +1682,7 @@ mod tests {
 
         assert_eq!(msg.origin(), Some(Origin::IGP));
         assert_eq!(
-            msg.extended_communities(),
+            msg.ext_comms(),
             Some(vec![0x0002FDE800000064u64, 0x0102C0A801010064u64])
         );
 
@@ -2657,7 +1707,7 @@ mod tests {
             prefix_length: 32,
         });
 
-        let next_hop = NextHopAddr::Ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let nh = NextHopAddr::Ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
 
         let mut path = test_path();
         path.update_attrs(|attrs| {
@@ -2665,7 +1715,7 @@ mod tests {
                 segment_type: AsPathSegmentType::AsSequence,
                 asn_list: vec![65002],
             }];
-            attrs.next_hop = next_hop;
+            attrs.next_hop = nh;
             attrs.local_pref = Some(100);
         });
         let msg = UpdateMessage::new(&path, vec![ipv6_prefix], DEFAULT_FORMAT);
@@ -2674,13 +1724,13 @@ mod tests {
         let decoded = UpdateMessage::from_bytes(bytes, DEFAULT_FORMAT, &[]).unwrap();
 
         assert_eq!(decoded.nlri_prefixes(), vec![ipv6_prefix]);
-        assert_eq!(decoded.next_hop(), Some(next_hop));
+        assert_eq!(decoded.nh(), Some(nh));
         assert_eq!(decoded.origin(), Some(Origin::IGP));
         assert_eq!(decoded.local_pref(), Some(100));
     }
 
     #[test]
-    fn test_update_message_ipv4_with_ipv6_next_hop() {
+    fn test_update_message_ipv4_with_ipv6_nh() {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let global = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
         let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
@@ -2689,12 +1739,12 @@ mod tests {
             ..DEFAULT_FORMAT
         };
 
-        for next_hop in [
+        for nh in [
             NextHopAddr::Ipv6(global),
             NextHopAddr::Ipv6WithLinkLocal(global, link_local),
         ] {
             let mut path = test_path();
-            path.update_attrs(|attrs| attrs.next_hop = next_hop);
+            path.update_attrs(|attrs| attrs.next_hop = nh);
             let msg = UpdateMessage::new(&path, vec![prefix], format);
 
             // RFC 8950 Section 4: IPv4 NLRI in MP_REACH_NLRI, no NEXT_HOP attribute
@@ -2706,7 +1756,7 @@ mod tests {
 
             let decoded = UpdateMessage::from_bytes(msg.to_bytes(), format, &[]).unwrap();
             assert_eq!(decoded.nlri_prefixes(), vec![prefix]);
-            assert_eq!(decoded.next_hop(), Some(next_hop));
+            assert_eq!(decoded.nh(), Some(nh));
             let mp_reach = decoded
                 .path_attributes
                 .iter()
@@ -2795,7 +1845,7 @@ mod tests {
         assert_eq!(msg.origin(), Some(Origin::IGP));
         assert_eq!(msg.local_pref(), Some(100));
         assert_eq!(msg.med(), Some(50));
-        assert_eq!(msg.communities(), Some(vec![65001]));
+        assert_eq!(msg.comms(), Some(vec![65001]));
     }
 
     #[test]
@@ -2923,50 +1973,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_eor() {
-        let cases = vec![
-            ("IPv4 Unicast - empty UPDATE", Afi::Ipv4, Safi::Unicast),
-            ("IPv6 Unicast - MP_UNREACH_NLRI", Afi::Ipv6, Safi::Unicast),
-            (
-                "IPv4 Multicast - MP_UNREACH_NLRI",
-                Afi::Ipv4,
-                Safi::Multicast,
-            ),
-        ];
-
-        for (desc, afi, safi) in cases {
-            let eor = UpdateMessage::new_eor(afi, safi, DEFAULT_FORMAT);
-
-            // All EOR markers should be recognized as EOR
-            assert!(eor.is_eor(), "{}: should be EOR marker", desc);
-
-            // All should have empty withdrawn and NLRI
-            assert_eq!(eor.withdrawn_routes, vec![], "{}", desc);
-            assert_eq!(eor.nlri_list, vec![], "{}", desc);
-
-            // IPv4 Unicast should have no attributes
-            if matches!((afi, safi), (Afi::Ipv4, Safi::Unicast)) {
-                assert_eq!(eor.path_attributes, vec![], "{}", desc);
-            } else {
-                // Others should have exactly one MP_UNREACH_NLRI attribute
-                assert_eq!(eor.path_attributes.len(), 1, "{}", desc);
-
-                let attr = &eor.path_attributes[0];
-                assert_eq!(attr.flags, PathAttrFlag(PathAttrFlag::OPTIONAL), "{}", desc);
-
-                match &attr.value {
-                    PathAttrValue::MpUnreachNlri(mp_unreach) => {
-                        assert_eq!(mp_unreach.afi, afi, "{}", desc);
-                        assert_eq!(mp_unreach.safi, safi, "{}", desc);
-                        assert_eq!(mp_unreach.withdrawn_routes, vec![], "{}", desc);
-                    }
-                    _ => panic!("{}: expected MP_UNREACH_NLRI", desc),
-                }
-            }
-        }
-    }
-
-    #[test]
     fn test_addpath_roundtrip() {
         let ipv4_prefixes = vec![
             IpNetwork::V4(Ipv4Net {
@@ -2996,10 +2002,10 @@ mod tests {
             ),
         ];
 
-        for (desc, prefixes, next_hop) in cases {
+        for (desc, prefixes, nh) in cases {
             let mut path = test_path();
             path.local_path_id = Some(PathId::from(42));
-            path.update_attrs(|attrs| attrs.next_hop = next_hop);
+            path.update_attrs(|attrs| attrs.next_hop = nh);
 
             let msg = UpdateMessage::new(&path, prefixes.clone(), ADDPATH_FORMAT);
             let expected_nlri: Vec<Nlri> = prefixes
@@ -3015,7 +2021,7 @@ mod tests {
             let decoded = UpdateMessage::from_bytes(bytes, ADDPATH_FORMAT, &[]).unwrap();
 
             assert_eq!(decoded.nlri_list(), expected_nlri, "{}", desc);
-            assert_eq!(decoded.next_hop(), Some(next_hop), "{}", desc);
+            assert_eq!(decoded.nh(), Some(nh), "{}", desc);
         }
     }
 

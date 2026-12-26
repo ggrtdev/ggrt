@@ -273,7 +273,7 @@ impl Rib {
 
     /// Resolves the next hops that changed routes can affect. The routes of
     /// one that resolves differently changed too.
-    pub fn resolve_next_hops(&mut self) {
+    pub fn resolve_nhs(&mut self) {
         // The routes don't change in here, so its answers stay right.
         let mut resolver = Resolver::new(&self.routes, &self.up_ifaces);
         let mut changed_groups = Vec::new();
@@ -310,7 +310,7 @@ impl Rib {
         for nh in nhs {
             self.next_hops.track(*nh);
         }
-        self.resolve_next_hops();
+        self.resolve_nhs();
     }
 
     pub fn untrack_nhs(&mut self, nhs: &[NextHop]) {
@@ -534,8 +534,8 @@ impl Rib {
     /// Handles up to `max` groups that are new or resolve differently. Returns
     /// what to write to the kernel for them.
     pub(super) fn take_group_writes(&mut self, max: usize) -> Vec<GroupWrite> {
-        let next_hops = &self.next_hops;
-        let resolve = |group: &NextHopGroup| resolve_group(next_hops, group);
+        let nhs = &self.next_hops;
+        let resolve = |group: &NextHopGroup| resolve_group(nhs, group);
         let (writes, moved) = self.groups.take_changed(max, resolve);
         self.write_routes_of(&moved);
         writes
@@ -825,11 +825,11 @@ impl Rib {
 }
 
 /// What a group resolves to. None if nothing resolves.
-fn resolve_group(next_hops: &NextHopTable, group: &NextHopGroup) -> Option<ResolvedGroup> {
+fn resolve_group(nhs: &NextHopTable, group: &NextHopGroup) -> Option<ResolvedGroup> {
     let resolved: Vec<(Weight, &Gateways)> = group
         .nhs
         .iter()
-        .filter_map(|(nh, weight)| Some((*weight, next_hops.resolved(nh)?.gateways()?)))
+        .filter_map(|(nh, weight)| Some((*weight, nhs.resolved(nh)?.gateways()?)))
         .collect();
     if resolved.is_empty() {
         return None;
@@ -921,7 +921,7 @@ mod tests {
         let mut rib = Rib::new(20, NextHopMode::Inline);
         rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)));
         rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
-        rib.resolve_next_hops();
+        rib.resolve_nhs();
         rib
     }
 
@@ -958,7 +958,7 @@ mod tests {
 
     /// Prefixes to write, once next hops are resolved.
     fn take_changed_prefixes(rib: &mut Rib) -> Vec<String> {
-        rib.resolve_next_hops();
+        rib.resolve_nhs();
         assert!(rib.take_group_writes(usize::MAX).is_empty());
         let to_write = rib.take_changed_prefixes(usize::MAX);
         let mut to_write: Vec<String> = to_write.iter().map(IpNetwork::to_string).collect();
@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_next_hop_groups() {
+    fn test_nh_groups() {
         let mut rib = rib();
         // (name, changes, groups in use, next hops in use, prefixes to write)
         let steps = [
@@ -1281,7 +1281,7 @@ mod tests {
             ];
             for (change, expected) in steps {
                 rib.apply(vec![change]);
-                rib.resolve_next_hops();
+                rib.resolve_nhs();
                 let mut kinds = Vec::new();
                 while let Some(writes) = rib.take_writes(usize::MAX) {
                     kinds.push(match writes {
@@ -1318,11 +1318,11 @@ mod tests {
 
     #[test]
     fn test_changed_routes() {
-        let via = |prefix: &str, next_hop: &str| {
+        let via = |prefix: &str, nh: &str| {
             KribChange::Set(ProtocolRoute {
                 protocol: Bgp,
                 prefix: net(prefix),
-                nhs: BTreeMap::from([(recursive(next_hop), Weight::ONE)]),
+                nhs: BTreeMap::from([(recursive(nh), Weight::ONE)]),
             })
         };
         let igp = |gateway: &str| kernel_route("10.255.0.0/16", 0, Some(gateway), 1);
@@ -1470,7 +1470,7 @@ mod tests {
 
             // Ours replaces any other route at our metric.
             rib.set_fib_state(&net(prefix), FibState::Installed(None));
-            rib.resolve_next_hops();
+            rib.resolve_nhs();
             let routes = rib.routes.get(&net(prefix)).unwrap().routes();
             let at_our_metric = |route: &&Route| route.metric() == 20;
             assert_eq!(routes.iter().filter(at_our_metric).count(), 1, "{}", name);
@@ -1488,7 +1488,7 @@ mod tests {
         };
         let nh = recursive("10.255.0.5");
         let gateway_of = |rib: &mut Rib| {
-            rib.resolve_next_hops();
+            rib.resolve_nhs();
             let resolved = rib.next_hops.resolved(&nh).unwrap();
             let gateways = resolved.gateways().into_iter().flatten();
             let mut addrs = gateways.map(|(gateway, _)| gateway.addr.to_string());
@@ -1537,7 +1537,7 @@ mod tests {
     /// The gateways of our route for `prefix`, and their interfaces.
     fn gateways(rib: &Rib, prefix: &str) -> Vec<(String, u32)> {
         let nhs = rib.route_nhs(&net(prefix)).into_iter().flatten();
-        nhs.map(|next_hop| next_hop.gateway)
+        nhs.map(|nh| nh.gateway)
             .map(|gateway| (gateway.addr.to_string(), gateway.ifindex.get()))
             .collect()
     }
@@ -1557,7 +1557,7 @@ mod tests {
             rib.replace_kernel_routes(vec![on(1), on(2)]);
             rib.set_up_ifaces(up.into_iter().map(iface_index).collect());
             rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
-            rib.resolve_next_hops();
+            rib.resolve_nhs();
             let expected: Vec<_> = expected
                 .map(|ifindex| ("192.0.2.1".to_string(), ifindex))
                 .into_iter()
@@ -1618,7 +1618,7 @@ mod tests {
             };
             IpNetwork::V4(net.masked(length))
         };
-        let next_hop = |random: &mut StdRng| {
+        let random_nh = |random: &mut StdRng| {
             let addr = IpAddr::V4(Ipv4Addr::new(10, random.gen_range(0..4), 0, 1));
             match random.gen_range(0..12) {
                 0 => recursive("192.0.2.1"),
@@ -1637,7 +1637,7 @@ mod tests {
             let prefix = prefix(&mut random);
             match random.gen_range(0..11) {
                 10 => {
-                    let nh = next_hop(&mut random);
+                    let nh = random_nh(&mut random);
                     if tracked.remove(&nh).is_some() {
                         rib.untrack_nhs(&[nh]);
                     } else {
@@ -1649,7 +1649,7 @@ mod tests {
                     let count = random.gen_range(1..4);
                     let nhs = (0..count).map(|_| {
                         let weight = Weight::new(random.gen_range(1..4)).unwrap();
-                        (next_hop(&mut random), weight)
+                        (random_nh(&mut random), weight)
                     });
                     rib.apply(vec![KribChange::Set(ProtocolRoute {
                         protocol: Bgp,
@@ -1703,7 +1703,7 @@ mod tests {
             }
             // Often several changes are handled at once.
             if random.gen_bool(0.5) {
-                rib.resolve_next_hops();
+                rib.resolve_nhs();
                 assert_consistent(&rib, &format!("step {}", step));
                 for NextHopUpdate { nh, state } in rib.take_changed_nhs() {
                     assert!(tracked.insert(nh, state).is_some(), "step {}", step);
@@ -1733,7 +1733,7 @@ mod tests {
             rib.set_fib_state(&prefix, FibState::NotInstalled);
         }
         rib.replace_kernel_routes(vec![]);
-        rib.resolve_next_hops();
+        rib.resolve_nhs();
         assert_consistent(&rib, "all removed");
         assert_eq!(rib.routes.iter().count(), 0);
         assert_eq!(rib.next_hops.len(), 0);

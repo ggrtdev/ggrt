@@ -58,9 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let next_hop: IpAddr = "192.0.2.1".parse()?;
+    let nh: IpAddr = "192.0.2.1".parse()?;
     let prefix = RouteKey::Prefix("10.0.0.0/24".parse()?);
-    bgp.add_route(prefix, PathAttrs::local(NextHopAddr::from(next_hop)))
+    bgp.add_route(prefix, PathAttrs::local(NextHopAddr::from(nh)))
         .await?;
     println!("announced 10.0.0.0/24");
 

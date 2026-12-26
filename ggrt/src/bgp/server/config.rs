@@ -16,16 +16,17 @@
 //! writes `ggrt.conf`, then applies it in memory. Also converts between
 //! `originate` and `originate-ls` config and Loc-RIB routes.
 
+use super::rpki::rpki_cache_to_transport;
 use super::Error;
-use super::{rpki_cache_to_transport, BgpServer, SERVICE_KIND};
+use super::{BgpServer, SERVICE_KIND};
 use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
 use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
-use crate::bgp::wire::ext_comm::{format_extended_community, parse_extended_community};
-use crate::bgp::wire::large_comm::LargeCommunity;
+use crate::bgp::wire::comm_ext::{format_ext_comm, parse_ext_comm};
+use crate::bgp::wire::comm_large::LargeCommunity;
 use crate::bgp::wire::ls::{LsAttrTlvType, LsTlv};
 use crate::bgp::wire::ls_attr::{
     build_ls_attr, parse_ls_attr, LinkAttrTlv, LsAttrTlv, NodeAttrTlv, PrefixAttrTlv,
@@ -482,7 +483,7 @@ pub(crate) fn originated_routes(config: &BgpConfig) -> Vec<(RouteKey, PathAttrs)
 }
 
 /// The next hop for a global address and an optional link-local one.
-fn next_hop_addr(addr: IpAddr, link_local: Option<Ipv6Addr>) -> Result<NextHopAddr, String> {
+fn nh_addr(addr: IpAddr, link_local: Option<Ipv6Addr>) -> Result<NextHopAddr, String> {
     match (addr, link_local) {
         (IpAddr::V4(v4), None) => Ok(NextHopAddr::Ipv4(v4)),
         (IpAddr::V6(v6), None) => Ok(NextHopAddr::Ipv6(v6)),
@@ -494,8 +495,8 @@ fn next_hop_addr(addr: IpAddr, link_local: Option<Ipv6Addr>) -> Result<NextHopAd
 }
 
 /// The global address and link-local address of a next hop.
-fn split_next_hop(next_hop: NextHopAddr) -> (IpAddr, Option<Ipv6Addr>) {
-    match next_hop {
+fn split_nh(nh: NextHopAddr) -> (IpAddr, Option<Ipv6Addr>) {
+    match nh {
         NextHopAddr::Ipv4(addr) => (IpAddr::V4(addr), None),
         NextHopAddr::Ipv6(addr) => (IpAddr::V6(addr), None),
         NextHopAddr::Ipv6WithLinkLocal(global, link_local) => {
@@ -516,12 +517,12 @@ impl OriginateRoute {
             .nexthop
             .parse()
             .map_err(|_| format!("invalid nexthop '{}'", self.nexthop))?;
-        let next_hop = next_hop_addr(addr, self.link_local)?;
-        let extended_communities = self
+        let nh = nh_addr(addr, self.link_local)?;
+        let ext_comms = self
             .ext_communities
             .iter()
             .map(|value| {
-                parse_extended_community(value)
+                parse_ext_comm(value)
                     .map_err(|err| format!("invalid ext-community '{}': {}", value, err))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -551,7 +552,7 @@ impl OriginateRoute {
                 .aggregator
                 .map(|(asn, ip_addr)| Aggregator { asn, ip_addr }),
             communities: self.communities.clone().into(),
-            extended_communities: extended_communities.into(),
+            extended_communities: ext_comms.into(),
             large_communities: self
                 .large_communities
                 .iter()
@@ -559,7 +560,7 @@ impl OriginateRoute {
                 .collect(),
             originator_id: self.originator_id,
             cluster_list: self.cluster_list.clone().into(),
-            ..PathAttrs::local(next_hop)
+            ..PathAttrs::local(nh)
         };
         if let Some(name) = &self.tunnel_encap {
             let config = tunnel_sets
@@ -586,7 +587,7 @@ impl OriginateRoute {
                     .to_string(),
             );
         }
-        let (nexthop, link_local) = split_next_hop(attrs.next_hop);
+        let (nexthop, link_local) = split_nh(attrs.next_hop);
         Ok(Self {
             prefix: prefix.to_string(),
             nexthop: nexthop.to_string(),
@@ -617,7 +618,7 @@ impl OriginateRoute {
             ext_communities: attrs
                 .extended_communities
                 .iter()
-                .map(|value| format_ext_community(*value))
+                .map(|value| round_trip_ext_comm(*value))
                 .collect(),
             large_communities: attrs
                 .large_communities
@@ -745,7 +746,7 @@ impl OriginateLsRoute {
         };
         let attrs = PathAttrs {
             ls_attr: ls_attr.map(Box::new),
-            ..PathAttrs::local(next_hop_addr(self.nexthop, self.link_local)?)
+            ..PathAttrs::local(nh_addr(self.nexthop, self.link_local)?)
         };
         Ok((nlri, attrs))
     }
@@ -766,7 +767,7 @@ impl OriginateLsRoute {
         let body = canonical_ls_nlri(nlri, 0)?
             .body
             .ok_or("invalid BGP-LS NLRI")?;
-        let (nexthop, link_local) = split_next_hop(attrs.next_hop);
+        let (nexthop, link_local) = split_nh(attrs.next_hop);
         let mut entry = OriginateLsRoute {
             nlri_type: LsNlriKind::Node,
             protocol: body.protocol_id,
@@ -965,9 +966,9 @@ fn attr_item(tlv: &LsAttrTlv) -> LsAttrItem {
 }
 
 /// An extended community in a form that parses back to the same value.
-fn format_ext_community(value: u64) -> String {
-    let text = format_extended_community(value);
-    match parse_extended_community(&text) {
+fn round_trip_ext_comm(value: u64) -> String {
+    let text = format_ext_comm(value);
+    match parse_ext_comm(&text) {
         Ok(parsed) if parsed == value => text,
         _ => format!("0x{:016x}", value),
     }
@@ -976,8 +977,8 @@ fn format_ext_community(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::ext_comm::from_encapsulation;
-    use crate::bgp::wire::tunnel_encap::{Tunnel, TunnelEndpoint, IP_IN_IP};
+    use crate::bgp::wire::comm_ext::from_encapsulation;
+    use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP};
     use crate::conf::bgp::TelemetryConfig;
     use crate::conf::lang_bgp::ORIGINATE_LS_EXAMPLE;
     use std::net::Ipv4Addr;
@@ -1116,7 +1117,7 @@ mod tests {
 
     #[test]
     fn test_originate_round_trip() {
-        let next_hop = NextHopAddr::Ipv6WithLinkLocal(
+        let nh = NextHopAddr::Ipv6WithLinkLocal(
             "2001:db8::1".parse().unwrap(),
             "fe80::1".parse().unwrap(),
         );
@@ -1132,13 +1133,13 @@ mod tests {
             }),
             communities: thin_vec![65000 << 16 | 100, 0xFFFFFF01],
             extended_communities: thin_vec![
-                parse_extended_community("rt:65000:1").unwrap(),
+                parse_ext_comm("rt:65000:1").unwrap(),
                 0x4304_0000_0000_0001,
             ],
             large_communities: thin_vec![LargeCommunity::new(65000, 1, 2)],
             originator_id: Some(Ipv4Addr::new(1, 1, 1, 1)),
             cluster_list: thin_vec![Ipv4Addr::new(2, 2, 2, 2), Ipv4Addr::new(3, 3, 3, 3)],
-            ..PathAttrs::local(next_hop)
+            ..PathAttrs::local(nh)
         };
         let local = PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)));
         for (prefix, attrs) in [("2001:db8:1::/48", attrs), ("10.0.0.0/24", local)] {
@@ -1179,7 +1180,7 @@ mod tests {
         assert_eq!(
             attrs.extended_communities,
             vec![
-                parse_extended_community("rt:65000:1").unwrap(),
+                parse_ext_comm("rt:65000:1").unwrap(),
                 from_encapsulation(IP_IN_IP),
             ]
         );

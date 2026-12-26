@@ -20,13 +20,13 @@ pub const fn from_asn_value(asn: u16, value: u16) -> u32 {
 }
 
 /// Extract ASN from a community value (high 16 bits).
-pub const fn asn(community: u32) -> u16 {
-    (community >> 16) as u16
+pub const fn asn(comm: u32) -> u16 {
+    (comm >> 16) as u16
 }
 
 /// Extract local value from a community value (low 16 bits).
-pub const fn value(community: u32) -> u16 {
-    community as u16
+pub const fn value(comm: u32) -> u16 {
+    comm as u16
 }
 
 pub const NO_EXPORT: u32 = 0xFFFFFF01;
@@ -44,7 +44,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_community_from_asn_value() {
+    fn test_comm_from_asn_value() {
         assert_eq!(from_asn_value(1, 100), 0x00010064);
         assert_eq!(from_asn_value(65001, 200), 0xFDE900C8);
         assert_eq!(from_asn_value(0, 1), 0x00000001);
@@ -52,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn test_community_asn() {
+    fn test_comm_asn() {
         assert_eq!(asn(0x00010064), 1);
         assert_eq!(asn(0xFDE900C8), 65001);
         assert_eq!(asn(NO_EXPORT), 0xFFFF);
@@ -60,7 +60,7 @@ mod tests {
     }
 
     #[test]
-    fn test_community_value() {
+    fn test_comm_value() {
         assert_eq!(value(0x00010064), 100);
         assert_eq!(value(0xFDE900C8), 200);
         assert_eq!(value(NO_EXPORT), 0xFF01);
@@ -68,12 +68,12 @@ mod tests {
     }
 
     #[test]
-    fn test_community_roundtrip() {
+    fn test_comm_roundtrip() {
         let test_cases = [(1, 100), (65001, 200), (0, 1), (65535, 65535)];
         for (test_asn, test_value) in test_cases {
-            let community = from_asn_value(test_asn, test_value);
-            assert_eq!(asn(community), test_asn);
-            assert_eq!(value(community), test_value);
+            let comm = from_asn_value(test_asn, test_value);
+            assert_eq!(asn(comm), test_asn);
+            assert_eq!(value(comm), test_value);
         }
     }
 }

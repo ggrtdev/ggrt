@@ -40,13 +40,17 @@ fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
     list.iter()
         .filter(|prefix| !matches!(prefix.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()))
         .map(|prefix| {
-            Prefix::from_ip(prefix.prefix.addr(), prefix.prefix.prefix_len(), prefix.path_id)
+            Prefix::from_ip(
+                prefix.prefix.addr(),
+                prefix.prefix.prefix_len(),
+                prefix.path_id,
+            )
         })
         .collect()
 }
 
-fn kit_community(community: &Community) -> u32 {
-    match community {
+fn kit_comm(comm: &Community) -> u32 {
+    match comm {
         Community::NoExport => 0xffff_ff01,
         Community::NoAdvertise => 0xffff_ff02,
         Community::NoExportSubConfed => 0xffff_ff03,
@@ -135,7 +139,8 @@ fuzz_target!(|data: &[u8]| {
     }
     // bgpkit-parser guesses ADD-PATH for an NLRI block starting with 0x00;
     // we follow the negotiated capability.
-    let guessed = |prefixes: &HashSet<Prefix>| prefixes.iter().any(|prefix| prefix.path_id.is_some());
+    let guessed =
+        |prefixes: &HashSet<Prefix>| prefixes.iter().any(|prefix| prefix.path_id.is_some());
     if !add_path && (guessed(&kit_announced) || guessed(&kit_withdrawn)) {
         return;
     }
@@ -222,7 +227,7 @@ fuzz_target!(|data: &[u8]| {
     let mut kit_large = Vec::new();
     for community in attrs.iter_communities() {
         match community {
-            MetaCommunity::Plain(c) => kit_communities.push(kit_community(&c)),
+            MetaCommunity::Plain(c) => kit_communities.push(kit_comm(&c)),
             MetaCommunity::Large(c) => {
                 kit_large.push((c.global_admin, c.local_data[0], c.local_data[1]))
             }
@@ -231,12 +236,12 @@ fuzz_target!(|data: &[u8]| {
     }
     differ(
         "communities",
-        ggrt.communities().unwrap_or_default(),
+        ggrt.comms().unwrap_or_default(),
         kit_communities,
         body,
     );
     let ggrt_large: Vec<_> = ggrt
-        .large_communities()
+        .large_comms()
         .unwrap_or_default()
         .iter()
         .map(|c| (c.global_admin, c.local_data_1, c.local_data_2))

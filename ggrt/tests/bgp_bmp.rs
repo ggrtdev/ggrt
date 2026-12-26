@@ -574,7 +574,7 @@ fn same_attr_updates(count: u32, per_update: usize) -> (Vec<u8>, Vec<u8>) {
     let attrs = [
         attr_origin_igp(),
         as_path,
-        attr_next_hop(Ipv4Addr::new(192, 168, 1, 1)),
+        attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
     ];
     let attrs: Vec<&[u8]> = attrs.iter().map(Vec::as_slice).collect();
     let chunks: Vec<Vec<u8>> = prefixes

@@ -117,7 +117,7 @@ impl KribService for KribGrpcService {
         &self,
         _request: Request<proto::ListNextHopsRequest>,
     ) -> Result<Response<Self::ListNextHopsStream>, Status> {
-        let mut nhs = self.krib.next_hops().await.ok_or_else(krib_stopped)?;
+        let mut nhs = self.krib.nhs().await.ok_or_else(krib_stopped)?;
         nhs.sort_unstable_by_key(|info| info.nh);
         let iface_names = self.iface_names().await.ok_or_else(krib_stopped)?;
         let statuses: Vec<_> = nhs

@@ -156,12 +156,12 @@ pub fn generate_test_routes(base_addr: Ipv4Addr, count: usize, prefix_len: u8) -
 /// Create an UPDATE message with the given routes
 pub fn create_update_message(
     routes: Vec<IpNetwork>,
-    next_hop: Ipv4Addr,
+    nh: Ipv4Addr,
     as_path: Vec<u16>,
     origin: Origin,
     med: Option<u32>,
     local_pref: Option<u32>,
-    communities: Vec<u32>,
+    comms: Vec<u32>,
 ) -> Vec<u8> {
     let as_path_segments = if as_path.is_empty() {
         vec![]
@@ -175,13 +175,13 @@ pub fn create_update_message(
     let path = Path::new(PathAttrs {
         origin,
         as_path: as_path_segments.into(),
-        next_hop: NextHopAddr::Ipv4(next_hop),
+        next_hop: NextHopAddr::Ipv4(nh),
         source: RouteSource::Local,
         local_pref,
         med,
         atomic_aggregate: false,
         aggregator: None,
-        communities: communities.into(),
+        communities: comms.into(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),
@@ -286,7 +286,7 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
         .collect();
 
     // Parse next hop
-    let next_hop: Ipv4Addr = proto_path
+    let nh: Ipv4Addr = proto_path
         .next_hop
         .parse()
         .map_err(|_| format!("Invalid next_hop: {}", proto_path.next_hop))?;
@@ -308,18 +308,18 @@ pub fn proto_path_to_rib_path(proto_path: &ggrt::bgp::grpc::proto::Path) -> Resu
     };
 
     // Convert communities
-    let communities: Vec<u32> = proto_path.communities.clone();
+    let comms: Vec<u32> = proto_path.communities.clone();
 
     Ok(Path::new(PathAttrs {
         origin,
         as_path: as_path.into(),
-        next_hop: NextHopAddr::Ipv4(next_hop),
+        next_hop: NextHopAddr::Ipv4(nh),
         source,
         local_pref: proto_path.local_pref,
         med: proto_path.med,
         atomic_aggregate: proto_path.atomic_aggregate,
         aggregator: None,
-        communities: communities.into(),
+        communities: comms.into(),
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),

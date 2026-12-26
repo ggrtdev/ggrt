@@ -18,17 +18,17 @@
 //! of extended communities and the protobuf ExtendedCommunity message format.
 
 use super::proto;
-use crate::bgp::wire::ext_comm::*;
+use crate::bgp::wire::comm_ext::*;
 use std::net::Ipv4Addr;
 
 /// Convert proto ExtendedCommunity to internal u64 representation
 pub(super) fn proto_extcomm_to_u64(proto: &proto::ExtendedCommunity) -> Result<u64, String> {
-    let community = proto
+    let comm = proto
         .community
         .as_ref()
         .ok_or("ExtendedCommunity missing oneof field")?;
 
-    match community {
+    match comm {
         proto::extended_community::Community::TwoOctetAs(ec) => {
             if ec.asn > 65535 {
                 return Err(format!("ASN {} exceeds 16-bit max (65535)", ec.asn));
@@ -171,7 +171,7 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
     let is_transitive = (typ & TYPE_NON_TRANSITIVE_BIT) == 0;
     let base_type = typ & !TYPE_NON_TRANSITIVE_BIT;
 
-    let community = match base_type {
+    let comm = match base_type {
         TYPE_TWO_OCTET_AS => {
             let asn = u16::from_be_bytes([value_bytes[0], value_bytes[1]]);
             let local_admin_bytes = u32::from_be_bytes([
@@ -302,12 +302,12 @@ pub fn u64_to_proto_extcomm(extcomm: u64) -> proto::ExtendedCommunity {
     };
 
     proto::ExtendedCommunity {
-        community: Some(community),
+        community: Some(comm),
     }
 }
 
 /// Convert proto LargeCommunity to internal LargeCommunity struct
-pub(super) fn proto_large_community_to_internal(
+pub(super) fn proto_large_comm_to_internal(
     proto: &proto::LargeCommunity,
 ) -> crate::bgp::wire::msg_update_types::LargeCommunity {
     use crate::bgp::wire::msg_update_types::LargeCommunity;
@@ -315,7 +315,7 @@ pub(super) fn proto_large_community_to_internal(
 }
 
 /// Convert internal LargeCommunity struct to proto LargeCommunity
-pub fn internal_to_proto_large_community(
+pub fn internal_to_proto_large_comm(
     large_comm: &crate::bgp::wire::msg_update_types::LargeCommunity,
 ) -> proto::LargeCommunity {
     proto::LargeCommunity {
@@ -763,64 +763,64 @@ mod tests {
     }
 
     #[test]
-    fn test_large_community_roundtrip() {
+    fn test_large_comm_roundtrip() {
         use crate::bgp::wire::msg_update_types::LargeCommunity;
 
         let original = LargeCommunity::new(65536, 100, 200);
 
         // Internal -> proto
-        let proto_lc = internal_to_proto_large_community(&original);
+        let proto_lc = internal_to_proto_large_comm(&original);
         assert_eq!(proto_lc.global_admin, 65536);
         assert_eq!(proto_lc.local_data_1, 100);
         assert_eq!(proto_lc.local_data_2, 200);
 
         // proto -> Internal
-        let result = proto_large_community_to_internal(&proto_lc);
+        let result = proto_large_comm_to_internal(&proto_lc);
         assert_eq!(original, result);
     }
 
     #[test]
-    fn test_large_community_32bit_asn() {
+    fn test_large_comm_32bit_asn() {
         use crate::bgp::wire::msg_update_types::LargeCommunity;
 
         let original = LargeCommunity::new(4200000000, 1, 2);
 
-        let proto_lc = internal_to_proto_large_community(&original);
+        let proto_lc = internal_to_proto_large_comm(&original);
         assert_eq!(proto_lc.global_admin, 4200000000);
         assert_eq!(proto_lc.local_data_1, 1);
         assert_eq!(proto_lc.local_data_2, 2);
 
-        let result = proto_large_community_to_internal(&proto_lc);
+        let result = proto_large_comm_to_internal(&proto_lc);
         assert_eq!(original, result);
     }
 
     #[test]
-    fn test_large_community_zero() {
+    fn test_large_comm_zero() {
         use crate::bgp::wire::msg_update_types::LargeCommunity;
 
         let original = LargeCommunity::new(0, 0, 0);
 
-        let proto_lc = internal_to_proto_large_community(&original);
+        let proto_lc = internal_to_proto_large_comm(&original);
         assert_eq!(proto_lc.global_admin, 0);
         assert_eq!(proto_lc.local_data_1, 0);
         assert_eq!(proto_lc.local_data_2, 0);
 
-        let result = proto_large_community_to_internal(&proto_lc);
+        let result = proto_large_comm_to_internal(&proto_lc);
         assert_eq!(original, result);
     }
 
     #[test]
-    fn test_large_community_max_values() {
+    fn test_large_comm_max_values() {
         use crate::bgp::wire::msg_update_types::LargeCommunity;
 
         let original = LargeCommunity::new(u32::MAX, u32::MAX, u32::MAX);
 
-        let proto_lc = internal_to_proto_large_community(&original);
+        let proto_lc = internal_to_proto_large_comm(&original);
         assert_eq!(proto_lc.global_admin, u32::MAX);
         assert_eq!(proto_lc.local_data_1, u32::MAX);
         assert_eq!(proto_lc.local_data_2, u32::MAX);
 
-        let result = proto_large_community_to_internal(&proto_lc);
+        let result = proto_large_comm_to_internal(&proto_lc);
         assert_eq!(original, result);
     }
 }

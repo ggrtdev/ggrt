@@ -136,7 +136,7 @@ async fn test_fsm_error_update_in_openconfirm() {
         &[
             &attr_origin_igp(),
             &attr_as_path_empty(),
-            &attr_next_hop(Ipv4Addr::new(10, 0, 0, 1)),
+            &attr_nh(Ipv4Addr::new(10, 0, 0, 1)),
         ],
         &[24, 10, 11, 12], // 10.11.12.0/24
         None,

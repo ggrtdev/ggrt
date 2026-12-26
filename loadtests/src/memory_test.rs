@@ -85,35 +85,30 @@ fn feed_attrs(feed: usize, group: usize) -> (Vec<u16>, Vec<u32>) {
         2000 + (group % 499) as u16,
         30000 + (group % 30011) as u16,
     ];
-    let communities = vec![
+    let comms = vec![
         (u32::from(feed_asn) << 16) | (group % 10) as u32,
         (u32::from(feed_asn) << 16) | (100 + group % 7) as u32,
         (3356 << 16) | (group % 13) as u32,
         (174 << 16) | (group % 101) as u32,
     ];
-    (as_path, communities)
+    (as_path, comms)
 }
 
 /// UPDATEs for one feed. `per_update` prefixes of one attribute set go in
 /// each UPDATE.
-fn feed_updates(
-    feed: usize,
-    table: &[IpNetwork],
-    next_hop: Ipv4Addr,
-    per_update: usize,
-) -> Vec<Vec<u8>> {
+fn feed_updates(feed: usize, table: &[IpNetwork], nh: Ipv4Addr, per_update: usize) -> Vec<Vec<u8>> {
     let mut updates = Vec::new();
     for (group, prefixes) in table.chunks(PREFIXES_PER_ATTRS).enumerate() {
-        let (as_path, communities) = feed_attrs(feed, group);
+        let (as_path, comms) = feed_attrs(feed, group);
         for chunk in prefixes.chunks(per_update) {
             updates.push(create_update_message(
                 chunk.to_vec(),
-                next_hop,
+                nh,
                 as_path.clone(),
                 Origin::IGP,
                 None,
                 None,
-                communities.clone(),
+                comms.clone(),
             ));
         }
     }

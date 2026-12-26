@@ -170,7 +170,7 @@ async fn test_borr_eorr_stale_sweep() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(fake.addr.parse().unwrap()),
+            &attr_nh(fake.addr.parse().unwrap()),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 1],
@@ -449,7 +449,7 @@ async fn test_update_before_borr_marked_stale() {
             &[
                 &attr_origin_igp(),
                 &fake.as_path(),
-                &attr_next_hop(fake.addr.parse().unwrap()),
+                &attr_nh(fake.addr.parse().unwrap()),
                 &attr_local_pref(100),
             ],
             nlri,

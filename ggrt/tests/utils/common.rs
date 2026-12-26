@@ -38,7 +38,7 @@ use ggrt::bgp::grpc::proto::{
     LlgrConfig as ProtoLlgrConfig, LsAttribute, LsNlri, Origin, Path, Peer, PeerStatistics,
     PrefixMatch, PrefixSetData, RibType, Route, SessionConfig, StatementConfig, UnknownAttribute,
 };
-use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_community, u64_to_proto_extcomm};
+use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_comm, u64_to_proto_extcomm};
 use ggrt::bgp::grpc::{BgpClient, BgpGrpcService};
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
@@ -231,11 +231,6 @@ impl TestServer {
             .await
             .unwrap();
     }
-}
-
-/// Helper to check if peer is in a specific BGP state
-pub fn peer_in_state(peer: &Peer, state: BgpState) -> bool {
-    peer.state == state as i32
 }
 
 /// Configuration for peer setup helpers
@@ -1313,47 +1308,6 @@ where
     poll_while(check, stable_duration, fail_message).await;
 }
 
-/// Verify peer statistics
-///
-/// # Arguments
-/// * `server` - Server to query for peer statistics
-/// * `peer_addr` - Address of the peer to check
-/// * `expected_open_sent` - Expected number of OPEN messages sent
-/// * `expected_open_received` - Expected number of OPEN messages received
-/// * `expected_update_sent` - Expected number of UPDATE messages sent
-pub async fn verify_peer_statistics(
-    server: &TestServer,
-    peer_addr: String,
-    expected_open_sent: u64,
-    expected_open_received: u64,
-    expected_update_sent: u64,
-) {
-    let (peer, stats) = server
-        .client
-        .get_peer(peer_addr.clone())
-        .await
-        .expect("Failed to get peer");
-
-    assert!(peer.is_some(), "Peer {} should exist", peer_addr);
-    let stats = stats.expect("Statistics should be present");
-
-    assert_eq!(
-        stats.open_sent, expected_open_sent,
-        "Peer {} should send OPEN {} time(s), got {}",
-        peer_addr, expected_open_sent, stats.open_sent
-    );
-    assert_eq!(
-        stats.open_received, expected_open_received,
-        "Peer {} should receive OPEN {} time(s), got {}",
-        peer_addr, expected_open_received, stats.open_received
-    );
-    assert_eq!(
-        stats.update_sent, expected_update_sent,
-        "Peer {} should send UPDATE {} time(s), got {}",
-        peer_addr, expected_update_sent, stats.update_sent
-    );
-}
-
 /// Parameters for announcing a route.
 ///
 /// ```
@@ -1419,7 +1373,7 @@ pub async fn announce_route(server: &TestServer, params: RouteParams) {
                 large_communities: ip
                     .large_communities
                     .iter()
-                    .map(internal_to_proto_large_community)
+                    .map(internal_to_proto_large_comm)
                     .collect(),
                 originator_id: ip.originator_id,
                 cluster_list: ip.cluster_list,
@@ -2749,13 +2703,13 @@ pub async fn fake_announce_prefix(
     prefix_nlri: &[u8],
     prefix_str: &str,
 ) {
-    let next_hop: Ipv4Addr = fake.addr.parse().unwrap();
+    let nh: Ipv4Addr = fake.addr.parse().unwrap();
     let update = build_raw_update(
         &[],
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(next_hop),
+            &attr_nh(nh),
             &attr_local_pref(100),
         ],
         prefix_nlri,
@@ -2807,12 +2761,12 @@ pub fn build_raw_update(
 }
 
 /// MP_REACH_NLRI for IPv6 Unicast with a 16-byte next hop.
-pub fn attr_mp_reach_ipv6(next_hop: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
+pub fn attr_mp_reach_ipv6(nh: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
     let mut value = Vec::new();
     value.extend_from_slice(&2u16.to_be_bytes()); // AFI = IPv6
     value.push(1); // SAFI = Unicast
     value.push(16); // Next hop length
-    value.extend_from_slice(&next_hop.octets());
+    value.extend_from_slice(&nh.octets());
     value.push(0); // Reserved
     value.extend_from_slice(nlri);
     build_attr_bytes(
@@ -2846,7 +2800,7 @@ pub fn attr_as_path_empty() -> Vec<u8> {
     build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::AS_PATH, 0, &[])
 }
 
-pub fn attr_next_hop(ip: Ipv4Addr) -> Vec<u8> {
+pub fn attr_nh(ip: Ipv4Addr) -> Vec<u8> {
     let octets = ip.octets();
     build_attr_bytes(attr_flags::TRANSITIVE, attr_type_code::NEXT_HOP, 4, &octets)
 }
@@ -2927,9 +2881,9 @@ pub fn attr_as_path_4byte(asns: Vec<u32>) -> Vec<u8> {
     )
 }
 
-pub fn attr_communities(communities: &[u32]) -> Vec<u8> {
+pub fn attr_comms(comms: &[u32]) -> Vec<u8> {
     let mut value = Vec::new();
-    for &comm in communities {
+    for &comm in comms {
         value.extend_from_slice(&comm.to_be_bytes());
     }
     build_attr_bytes(
@@ -2942,19 +2896,19 @@ pub fn attr_communities(communities: &[u32]) -> Vec<u8> {
 
 /// Build a minimal eBGP UPDATE with the given communities and NLRI prefix.
 /// `from_asn` is 2-byte encoded.
-pub fn build_ebgp_update_with_communities(
+pub fn build_ebgp_update_with_comms(
     from_asn: u16,
-    next_hop: Ipv4Addr,
-    communities: &[u32],
+    nh: Ipv4Addr,
+    comms: &[u32],
     nlri: &[u8],
 ) -> Vec<u8> {
     let mut attrs: Vec<Vec<u8>> = vec![
         attr_origin_igp(),
         attr_as_path_2byte(vec![from_asn]),
-        attr_next_hop(next_hop),
+        attr_nh(nh),
     ];
-    if !communities.is_empty() {
-        attrs.push(attr_communities(communities));
+    if !comms.is_empty() {
+        attrs.push(attr_comms(comms));
     }
     let attr_refs: Vec<&[u8]> = attrs.iter().map(|a| a.as_slice()).collect();
     build_raw_update(&[], &attr_refs, nlri, None)

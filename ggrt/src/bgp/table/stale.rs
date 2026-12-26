@@ -43,11 +43,11 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    fn path_with(communities: Vec<u32>) -> Arc<Path> {
+    fn path_with(comms: Vec<u32>) -> Arc<Path> {
         create_test_path_with(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             Ipv4Addr::new(192, 0, 2, 1),
-            |p| p.update_attrs(|attrs| attrs.communities = communities.into()),
+            |p| p.update_attrs(|attrs| attrs.communities = comms.into()),
         )
     }
 
@@ -58,9 +58,9 @@ mod tests {
             (vec![comm::NO_LLGR], true),
             (vec![comm::LLGR_STALE], false),
         ];
-        for (communities, want) in cases {
-            let path = path_with(communities.clone());
-            assert_eq!(has_no_llgr(&path), want, "{communities:?}");
+        for (comms, want) in cases {
+            let path = path_with(comms.clone());
+            assert_eq!(has_no_llgr(&path), want, "{comms:?}");
         }
     }
 
@@ -72,10 +72,10 @@ mod tests {
             (vec![comm::NO_LLGR], vec![comm::NO_LLGR, comm::LLGR_STALE]),
             (vec![comm::LLGR_STALE], vec![comm::LLGR_STALE]),
         ];
-        for (communities, want) in cases {
-            let mut path = path_with(communities.clone());
+        for (comms, want) in cases {
+            let mut path = path_with(comms.clone());
             mark_llgr_stale(Arc::make_mut(&mut path));
-            assert_eq!(path.attrs.communities, want, "{communities:?}");
+            assert_eq!(path.attrs.communities, want, "{comms:?}");
         }
     }
 }

@@ -17,8 +17,6 @@
 //! State is verified via `ggrt::bgp::grpc::BgpClient` and by re-parsing
 //! `ggrt.conf` from disk.
 
-#![allow(dead_code)]
-
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};

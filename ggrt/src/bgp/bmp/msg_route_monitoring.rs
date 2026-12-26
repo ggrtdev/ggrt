@@ -13,11 +13,9 @@
 // limitations under the License.
 
 use super::msg::{Message, MessageType};
-use super::utils::{PeerDistinguisher, PeerHeader};
+use super::utils::PeerHeader;
 use crate::bgp::wire::msg::Message as BgpMessage;
 use crate::bgp::wire::msg_update::UpdateMessage;
-use std::net::IpAddr;
-use std::time::SystemTime;
 
 /// Route Monitoring message - carries BGP UPDATE messages (RFC 7854 Section 5)
 #[derive(Clone, Debug)]
@@ -27,27 +25,9 @@ pub struct RouteMonitoringMessage {
 }
 
 impl RouteMonitoringMessage {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        peer_distinguisher: PeerDistinguisher,
-        peer_addr: IpAddr,
-        peer_as: u32,
-        peer_bgp_id: u32,
-        post_policy: bool,
-        use_4byte_asn: bool,
-        timestamp: Option<SystemTime>,
-        bgp_update: UpdateMessage,
-    ) -> Self {
+    pub fn new(peer_header: PeerHeader, bgp_update: UpdateMessage) -> Self {
         Self {
-            peer_header: PeerHeader::new(
-                peer_distinguisher,
-                peer_addr,
-                peer_as,
-                peer_bgp_id,
-                post_policy,
-                use_4byte_asn,
-                timestamp,
-            ),
+            peer_header,
             bgp_update,
         }
     }
@@ -82,16 +62,14 @@ impl Message for RouteMonitoringMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::bmp::utils::test_peer_header;
     use crate::bgp::wire::msg::{AfiSafiMask, MessageFormat};
-    use std::net::IpAddr;
 
     #[test]
     fn test_route_monitoring_message() {
-        use crate::bgp::bmp::utils::PeerDistinguisher;
         use crate::bgp::wire::msg_update::UpdateMessage;
         use crate::bgp::wire::msg_update_types::Nlri;
         use crate::bgp::wire::nlri_v4;
-        use std::net::Ipv4Addr;
 
         // Create a withdrawal UPDATE message
         let withdrawn: Vec<Nlri> = vec![nlri_v4(10, 0, 0, 0, 24, None)];
@@ -107,16 +85,7 @@ mod tests {
             },
         );
 
-        let msg = RouteMonitoringMessage::new(
-            PeerDistinguisher::Global,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            65001,
-            0x01010101,
-            false,
-            true,
-            Some(SystemTime::now()),
-            update,
-        );
+        let msg = RouteMonitoringMessage::new(test_peer_header(), update);
 
         let serialized = msg.serialize();
         assert_eq!(serialized[0], 3); // Version

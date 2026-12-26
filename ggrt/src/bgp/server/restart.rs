@@ -323,10 +323,10 @@ mod tests {
             server.peers.insert(peer_ip, peer);
             server.refresh_peer_policies(peer_ip);
             let prefix = RouteKey::Prefix("10.1.0.0/24".parse().unwrap());
-            let next_hop = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
+            let nh = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
             let delta = server
                 .rib
-                .add_local_route(prefix, PathAttrs::local(next_hop))
+                .add_local_route(prefix, PathAttrs::local(nh))
                 .unwrap();
             server.apply_delta(delta).await;
             if deferral_secs > 0 {

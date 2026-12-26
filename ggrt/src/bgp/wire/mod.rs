@@ -13,9 +13,9 @@
 // limitations under the License.
 
 pub mod comm;
+pub mod comm_ext;
+pub mod comm_large;
 pub mod evpn_nlri;
-pub mod ext_comm;
-pub mod large_comm;
 pub mod ls;
 pub mod ls_attr;
 pub mod ls_nlri;
@@ -27,15 +27,18 @@ pub mod msg_open;
 pub mod msg_open_types;
 pub mod msg_route_refresh;
 pub mod msg_update;
+mod msg_update_as_path;
 mod msg_update_codec;
+mod msg_update_mp;
+mod msg_update_new;
 pub mod msg_update_types;
 pub mod rd;
 pub mod reader;
-pub mod tunnel_encap;
+pub mod tunnel;
 pub mod utils;
 
 // Re-export AS4_PATH merge function for use by rib module
-pub use msg_update_codec::merge_as_paths;
+pub use msg_update_as_path::merge_as_paths;
 
 #[cfg(test)]
 use crate::net::{IpNetwork, Ipv4Net};

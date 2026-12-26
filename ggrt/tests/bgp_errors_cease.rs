@@ -360,7 +360,7 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
     .await;
 
     // 3 prefixes with our AS in the AS_PATH, then 2 valid ones
-    let next_hop = attr_next_hop(Ipv4Addr::new(127, 0, 0, 2));
+    let nh = attr_nh(Ipv4Addr::new(127, 0, 0, 2));
     for (as_path, nlri) in [
         (
             vec![65002, 65001],
@@ -368,11 +368,7 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
         ),
         (vec![65002], vec![24, 10, 0, 1, 24, 10, 0, 2]),
     ] {
-        let attrs = [
-            attr_origin_igp(),
-            attr_as_path_4byte(as_path),
-            next_hop.clone(),
-        ];
+        let attrs = [attr_origin_igp(), attr_as_path_4byte(as_path), nh.clone()];
         let attrs: Vec<&[u8]> = attrs.iter().map(|attr| attr.as_slice()).collect();
         peer.send_raw(&build_raw_update(&[], &attrs, &nlri, None))
             .await;

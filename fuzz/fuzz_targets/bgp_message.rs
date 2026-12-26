@@ -24,11 +24,11 @@
 // - a message that fit in 4096 bytes still does (RFC 8654).
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use ggrt::bgp::table::{Path, RouteSource};
 use ggrt::bgp::wire::msg::{BgpMessage, MessageFormat};
 use ggrt::bgp::wire::msg_update::{NlriField, UpdateMessage};
 use ggrt_fuzz::{check, decode_update, full, hex, prefix_set};
+use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -59,7 +59,7 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
     );
     same("origin", first.origin(), second.origin());
     same("as_path", first.as_path(), second.as_path());
-    same("next_hop", first.next_hop(), second.next_hop());
+    same("next_hop", first.nh(), second.nh());
     same("med", first.med(), second.med());
     same("local_pref", first.local_pref(), second.local_pref());
     same(
@@ -68,16 +68,12 @@ fn update_checks(fmt: MessageFormat, body: &[u8], first: &UpdateMessage, second:
         second.atomic_aggregate(),
     );
     same("aggregator", first.aggregator(), second.aggregator());
-    same("communities", first.communities(), second.communities());
-    same(
-        "ext_communities",
-        first.extended_communities(),
-        second.extended_communities(),
-    );
+    same("communities", first.comms(), second.comms());
+    same("ext_communities", first.ext_comms(), second.ext_comms());
     same(
         "large_communities",
-        first.large_communities(),
-        second.large_communities(),
+        first.large_comms(),
+        second.large_comms(),
     );
     same(
         "originator_id",

@@ -281,7 +281,7 @@ impl Shell {
             KribCommand::RoutesInState(state) => {
                 cmd_krib::show_routes(client, None, Some(state)).await
             }
-            KribCommand::NextHops => cmd_krib::show_next_hops(client).await,
+            KribCommand::NextHops => cmd_krib::show_nhs(client).await,
         };
         shown.map_err(|err| err.to_string())
     }

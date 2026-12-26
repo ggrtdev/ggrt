@@ -144,12 +144,12 @@ fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
             asn_list: asns,
         });
     }
-    let mut communities = ThinVec::new();
+    let mut comms = ThinVec::new();
     if attrs.llgr_stale {
-        communities.push(LLGR_STALE);
+        comms.push(LLGR_STALE);
     }
     if attrs.reject {
-        communities.push(REJECT);
+        comms.push(REJECT);
     }
     Path::new(PathAttrs {
         origin: match attrs.origin % 3 {
@@ -164,7 +164,7 @@ fn path(peer: u8, path_id: Option<PathId>, attrs: &Attrs) -> Path {
         med: attrs.med.map(|med| u32::from(med % 4)),
         atomic_aggregate: false,
         aggregator: None,
-        communities,
+        communities: comms,
         extended_communities: ThinVec::new(),
         large_communities: ThinVec::new(),
         unknown_attrs: ThinVec::new(),
@@ -260,7 +260,7 @@ impl Model {
             .filter(|(slot, _)| slot.0 == prefix)
             .map(|(&(_, peer, id), path)| (peer, id, path))
             .collect();
-        keep_min(&mut paths, |path| path.communities().contains(&LLGR_STALE));
+        keep_min(&mut paths, |path| path.comms().contains(&LLGR_STALE));
         keep_min(&mut paths, |path| {
             Reverse(path.local_pref().unwrap_or(DEFAULT_LOCAL_PREF))
         });

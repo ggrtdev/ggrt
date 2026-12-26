@@ -21,7 +21,7 @@ use ggrt::bgp::grpc::proto::{
 };
 use ggrt::bgp::rpki::rtr::ErrorCode;
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
-use ggrt::bgp::wire::ext_comm::from_rpki_state_community;
+use ggrt::bgp::wire::comm_ext::from_rpki_state_comm;
 use ggrt::conf::bgp::{
     BgpConfig, GracefulRestartConfig, PeerConfig as ConfPeerConfig, RpkiCacheConfig, TransportType,
 };
@@ -65,12 +65,12 @@ fn rpki_v4_route(prefix: &str, state: RpkiValidation, peer: &TestServer) -> Rout
 }
 
 /// Build an expected IPv6 route with rpki_validation state from a given peer.
-fn rpki_v6_route(prefix: &str, state: RpkiValidation, next_hop: &str, peer: &TestServer) -> Route {
+fn rpki_v6_route(prefix: &str, state: RpkiValidation, nh: &str, peer: &TestServer) -> Route {
     expected_route(
         prefix,
         PathParams {
             rpki_validation: state as i32,
-            next_hop: next_hop.to_string(),
+            next_hop: nh.to_string(),
             ..PathParams::from_peer(peer)
         },
     )
@@ -126,8 +126,8 @@ async fn announce_and_verify_rpki(
     poll_rib(&[(on, vec![rpki_v4_route(prefix, state, from)])]).await;
 }
 
-fn rpki_state_ext_community(state: RpkiState) -> ExtendedCommunity {
-    let ec = from_rpki_state_community(state.to_u8());
+fn rpki_state_ext_comm(state: RpkiState) -> ExtendedCommunity {
+    let ec = from_rpki_state_comm(state.to_u8());
     let bytes = ec.to_be_bytes();
     ExtendedCommunity {
         community: Some(Community::Opaque(Opaque {
@@ -263,7 +263,7 @@ async fn test_rpki_basic_validation_ssh() {
 
 /// RFC 8097: RPKI state extended community send and eBGP stripping.
 #[tokio::test]
-async fn test_rpki_state_community_send_and_strip() {
+async fn test_rpki_state_comm_send_and_strip() {
     let mut cache = FakeTcpCache::listen().await;
 
     let validator = start_test_server(BgpConfig {
@@ -331,7 +331,7 @@ async fn test_rpki_state_community_send_and_strip() {
                     next_hop: validator.addr.to_string(),
                     peer_addr: validator.addr.to_string(),
                     local_pref: Some(100),
-                    extended_communities: vec![rpki_state_ext_community(RpkiState::NotFound)],
+                    extended_communities: vec![rpki_state_ext_comm(RpkiState::NotFound)],
                     ..Default::default()
                 },
             )],
@@ -597,8 +597,8 @@ async fn test_rpki_vrp_update_keeps_update_checks_on_stale_route() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
-            &attr_communities(&[0xFFFF_0000]),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_comms(&[0xFFFF_0000]),
         ],
         &[24, 10, 1, 0],
         None,
@@ -1309,13 +1309,13 @@ async fn test_rpki_ipv6_validation() {
     // 2001:db8:1::/48 from AS 65002 -> Valid (covered, origin matches)
     // 2001:db8:ff:1::/64 from AS 65002 -> Invalid (prefix len exceeds max_length)
     // 2001:a00::/24 from AS 65002 -> NotFound (no covering VRP)
-    let next_hop_v6 = "2001:db8::2".to_string();
+    let nh_v6 = "2001:db8::2".to_string();
     for prefix in ["2001:db8:1::/48", "2001:db8:ff:1::/64", "2001:a00::/24"] {
         announce_route(
             &server2,
             RouteParams::Ip(Box::new(IpRouteParams {
                 prefix: prefix.to_string(),
-                next_hop: next_hop_v6.clone(),
+                next_hop: nh_v6.clone(),
                 ..Default::default()
             })),
         )
@@ -1328,19 +1328,19 @@ async fn test_rpki_ipv6_validation() {
             rpki_v6_route(
                 "2001:a00::/24",
                 RpkiValidation::RpkiNotFound,
-                &next_hop_v6,
+                &nh_v6,
                 &server2,
             ),
             rpki_v6_route(
                 "2001:db8:1::/48",
                 RpkiValidation::RpkiValid,
-                &next_hop_v6,
+                &nh_v6,
                 &server2,
             ),
             rpki_v6_route(
                 "2001:db8:ff:1::/64",
                 RpkiValidation::RpkiInvalid,
-                &next_hop_v6,
+                &nh_v6,
                 &server2,
             ),
         ],

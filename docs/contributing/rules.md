@@ -15,8 +15,9 @@ write tests is in [Testing](testing.md).
 
 - A directory is a subsystem, like `bgp` or `bgp/wire`. Start flat, and add
   subdirectories only when a protocol gets as big as BGP. Don't nest deeper.
-- Split a big file into siblings with the same prefix, like `lang_bgp.rs` and
-  `lang_bgp_peer.rs`, not into a new directory.
+- Split a big file into siblings with the same prefix, not into a new directory.
+  The group comes first, so that related files sort together: `comm.rs`,
+  `comm_ext.rs` and `comm_large.rs`, not `ext_comm.rs` and `large_comm.rs`.
 - Dependencies go one way: protocols use `krib`, and everything can use `conf`,
   `net` and `telemetry`. Protocols never import each other.
 
@@ -28,8 +29,8 @@ write tests is in [Testing](testing.md).
   `if self.session_num == 0`.
 - Use short names for files, modules, functions and variables, and always the
   same short form: `nh` (next hop), `comm` (community), `attr`, `msg`, `stmt`,
-  `iface`, `idx`, `dest`, `stats`, `rd` (route distinguisher), `ls` (BGP-LS),
-  `mp` (multiprotocol).
+  `iface`, `idx`, `dest`, `stats`, `rd` (route distinguisher), `ls`
+  (BGP-LS), `mp` (multiprotocol).
 - Don't repeat the directory in a file name: `bgp/wire/ls.rs`, not
   `bgp/wire/bgpls.rs`.
 - Spell out type names: `NextHopGroup`, not `NhGroup`. Also spell out what users

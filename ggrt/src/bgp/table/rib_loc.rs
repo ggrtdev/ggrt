@@ -354,14 +354,14 @@ mod tests {
     fn test_add_and_remove_local_route() {
         let mut loc_rib = Rib::default();
         let prefix = create_test_prefix();
-        let next_hop = Ipv4Addr::new(192, 0, 2, 1);
+        let nh = Ipv4Addr::new(192, 0, 2, 1);
 
         let key = RouteKey::Prefix(prefix);
         loc_rib
             .add_local_route(
                 key.clone(),
                 PathAttrs {
-                    next_hop: NextHopAddr::Ipv4(next_hop),
+                    next_hop: NextHopAddr::Ipv4(nh),
                     origin: Origin::IGP,
                     as_path: ThinVec::new(),
                     source: RouteSource::Local,
@@ -396,13 +396,13 @@ mod tests {
     fn test_add_local_route_with_custom_local_pref() {
         let mut loc_rib = Rib::default();
         let prefix = create_test_prefix();
-        let next_hop = Ipv4Addr::new(192, 0, 2, 1);
+        let nh = Ipv4Addr::new(192, 0, 2, 1);
 
         loc_rib
             .add_local_route(
                 RouteKey::Prefix(prefix),
                 PathAttrs {
-                    next_hop: NextHopAddr::Ipv4(next_hop),
+                    next_hop: NextHopAddr::Ipv4(nh),
                     origin: Origin::IGP,
                     as_path: ThinVec::new(),
                     source: RouteSource::Local,

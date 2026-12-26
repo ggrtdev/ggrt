@@ -30,11 +30,11 @@ use ggrt::bgp::grpc::proto::{
 use ggrt::bgp::rpki::vrp::{RpkiValidation as RpkiState, Vrp};
 use ggrt::bgp::server::BgpServer;
 use ggrt::bgp::wire::comm;
-use ggrt::bgp::wire::ext_comm::{
-    from_encapsulation, from_rpki_state_community, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
+use ggrt::bgp::wire::comm_ext::{
+    from_encapsulation, from_rpki_state_comm, from_two_octet_as, SUBTYPE_ROUTE_TARGET,
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, UpdateMessage};
-use ggrt::bgp::wire::tunnel_encap::{
+use ggrt::bgp::wire::tunnel::{
     Encapsulation, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType, IP_IN_IP, VXLAN,
 };
 use ggrt::conf::bgp::{
@@ -134,7 +134,7 @@ async fn test_export_policy_prefix_match() {
 }
 
 #[tokio::test]
-async fn test_export_policy_large_community_match() {
+async fn test_export_policy_large_comm_match() {
     use ggrt::bgp::grpc::proto::{self, defined_set_config};
     use ggrt::bgp::wire::msg_update_types::LargeCommunity;
 
@@ -292,7 +292,7 @@ async fn test_export_policy_large_community_match() {
 }
 
 #[tokio::test]
-async fn test_export_policy_ext_community_match_and_set() {
+async fn test_export_policy_ext_comm_match_and_set() {
     use ggrt::bgp::grpc::proto::{self, defined_set_config};
 
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
@@ -635,8 +635,8 @@ async fn test_import_policy_rpki_validation() {
     .await;
 }
 
-fn rpki_state_ext_community(state: RpkiState) -> ExtendedCommunity {
-    let ec = from_rpki_state_community(state.to_u8());
+fn rpki_state_ext_comm(state: RpkiState) -> ExtendedCommunity {
+    let ec = from_rpki_state_comm(state.to_u8());
     let bytes = ec.to_be_bytes();
     ExtendedCommunity {
         community: Some(Community::Opaque(Opaque {
@@ -668,7 +668,7 @@ async fn test_rpki_state_community_set_policy() {
     let [server1, server2] = chain_servers([server1, server2], PeerConfig::default()).await;
 
     // Define ext community set for RPKI state valid
-    let rpki_valid_ec = from_rpki_state_community(0);
+    let rpki_valid_ec = from_rpki_state_comm(0);
     server2
         .client
         .add_defined_set(
@@ -754,7 +754,7 @@ async fn test_rpki_state_community_set_policy() {
                 peer_addr: server1.addr.to_string(),
                 local_pref: Some(100),
                 rpki_validation: RpkiValidation::RpkiValid as i32,
-                extended_communities: vec![rpki_state_ext_community(RpkiState::Valid)],
+                extended_communities: vec![rpki_state_ext_comm(RpkiState::Valid)],
                 ..Default::default()
             },
         )],
@@ -1346,17 +1346,7 @@ async fn test_policy_tunnel_encap() {
         ),
     ];
 
-    for (
-        name,
-        import,
-        export,
-        tunnels,
-        ext_communities,
-        want_tunnels,
-        want_ext,
-        want_communities,
-    ) in cases
-    {
+    for (name, import, export, tunnels, ext_comms, want_tunnels, want_ext, want_comms) in cases {
         let text = format!(
             "service bgp {{
   asn 65001
@@ -1433,13 +1423,10 @@ async fn test_policy_tunnel_encap() {
         let mut attrs = vec![
             attr_origin_igp(),
             attr_as_path_2byte(vec![65002]),
-            attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+            attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
         ];
-        if !ext_communities.is_empty() {
-            let value: Vec<u8> = ext_communities
-                .iter()
-                .flat_map(|ec| ec.to_be_bytes())
-                .collect();
+        if !ext_comms.is_empty() {
+            let value: Vec<u8> = ext_comms.iter().flat_map(|ec| ec.to_be_bytes()).collect();
             attrs.push(build_attr_bytes(
                 flags,
                 attr_type_code::EXTENDED_COMMUNITIES,
@@ -1468,11 +1455,11 @@ async fn test_policy_tunnel_encap() {
             "{name}"
         );
         assert_eq!(
-            update.extended_communities(),
+            update.ext_comms(),
             (!want_ext.is_empty()).then_some(want_ext),
             "{name}"
         );
-        assert_eq!(update.communities(), want_communities, "{name}");
+        assert_eq!(update.comms(), want_comms, "{name}");
     }
 }
 
@@ -1550,7 +1537,7 @@ async fn test_policy_tunnel_encap_partial() {
             &[
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65002]),
-                &attr_next_hop(Ipv4Addr::new(10, 0, 0, 2)),
+                &attr_nh(Ipv4Addr::new(10, 0, 0, 2)),
             ],
             &[24, 192, 168, 1],
             None,
@@ -1627,7 +1614,7 @@ async fn test_originate_tunnel_encap() {
             "{endpoint}"
         );
         assert_eq!(
-            update.extended_communities(),
+            update.ext_comms(),
             Some(vec![from_encapsulation(IP_IN_IP)]),
             "{endpoint}"
         );

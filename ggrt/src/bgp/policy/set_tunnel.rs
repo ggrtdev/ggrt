@@ -15,8 +15,8 @@
 //! Tunnel-sets: tunnels that policy and origination attach (RFC 9012).
 
 use crate::bgp::table::PathAttrs;
-use crate::bgp::wire::ext_comm::{from_encapsulation, is_encapsulation};
-use crate::bgp::wire::tunnel_encap::{
+use crate::bgp::wire::comm_ext::{from_encapsulation, is_encapsulation};
+use crate::bgp::wire::tunnel::{
     Encapsulation, LabelHandling, PrefixSid, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType,
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_MPLS,
 };
@@ -53,9 +53,9 @@ impl TunnelSet {
         for tunnel in &config.tunnels {
             let tunnel_type = wire_tunnel_type(tunnel.tunnel_type);
             if is_barebones(tunnel) {
-                let community = from_encapsulation(tunnel_type.code());
-                if !set.encap_communities.contains(&community) {
-                    set.encap_communities.push(community);
+                let comm = from_encapsulation(tunnel_type.code());
+                if !set.encap_communities.contains(&comm) {
+                    set.encap_communities.push(comm);
                 }
                 continue;
             }
@@ -250,7 +250,7 @@ fn label_handling(handling: TunnelLabelHandling) -> LabelHandling {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::wire::tunnel_encap::{IP_IN_IP, VXLAN};
+    use crate::bgp::wire::tunnel::{IP_IN_IP, VXLAN};
     use crate::conf::lang_bgp::{LabelRange, MacAddr};
 
     fn addr(text: &str) -> TunnelEndpointConfig {

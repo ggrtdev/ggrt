@@ -100,13 +100,13 @@ async fn setup_llgr(gr_restart_time: u16, llgr_stale_time: u32) -> (TestServer, 
 
 /// Helper: announce 10.0.0.0/24 from a FakePeer and wait for it to appear
 /// with the next hop.
-async fn announce_default_route(server: &TestServer, fake: &mut FakePeer, next_hop: Ipv4Addr) {
+async fn announce_default_route(server: &TestServer, fake: &mut FakePeer, nh: Ipv4Addr) {
     let update = build_raw_update(
         &[],
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(next_hop),
+            &attr_nh(nh),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 0],
@@ -123,7 +123,7 @@ async fn announce_default_route(server: &TestServer, fake: &mut FakePeer, next_h
                 .is_ok_and(|routes| {
                     routes.iter().any(|r| {
                         route_has_prefix(r, "10.0.0.0/24")
-                            && r.paths.iter().any(|p| p.next_hop == next_hop.to_string())
+                            && r.paths.iter().any(|p| p.next_hop == nh.to_string())
                     })
                 })
         },
@@ -247,7 +247,7 @@ async fn test_llgr_phase_skipped() {
 
 /// LLGR_STALE tagged on clean routes, NO_LLGR routes swept at GR->LLGR transition.
 #[tokio::test]
-async fn test_llgr_stale_community() {
+async fn test_llgr_stale_comm() {
     let (server, mut fake) = setup_llgr(1, 10).await;
 
     // Announce prefix A (clean) - 10.0.0.0/24
@@ -256,7 +256,7 @@ async fn test_llgr_stale_community() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 0],
@@ -270,9 +270,9 @@ async fn test_llgr_stale_community() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
             &attr_local_pref(100),
-            &attr_communities(&[NO_LLGR]),
+            &attr_comms(&[NO_LLGR]),
         ],
         &[24, 10, 1, 0],
         None,
@@ -466,7 +466,7 @@ async fn test_llgr_peer_recovery() {
         &[
             &attr_origin_igp(),
             &fake2.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
             &attr_local_pref(100),
         ],
         &[24, 10, 0, 0],
@@ -675,9 +675,9 @@ async fn test_llgr_stale_received_from_peer() {
         &[
             &attr_origin_igp(),
             &fake.as_path(),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 4)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 4)),
             &attr_local_pref(100),
-            &attr_communities(&[LLGR_STALE]),
+            &attr_comms(&[LLGR_STALE]),
         ],
         &[24, 10, 0, 0],
         None,
@@ -999,7 +999,7 @@ async fn test_llgr_survives_vrp_update() {
         &[
             &attr_origin_igp(),
             &attr_as_path_2byte(vec![65002]),
-            &attr_next_hop(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
         ],
         &[24, 10, 0, 0, 24, 10, 2, 0],
         None,
