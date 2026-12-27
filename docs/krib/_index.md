@@ -1,5 +1,6 @@
 ---
 title: krib
+linkTitle: Kernel (krib)
 weight: 3
 sidebar:
   open: true
@@ -10,4 +11,5 @@ follows its interfaces and next hops.
 
 - [Design](design.md): how krib works inside.
 - [Configuration](configuration.md): turn on kernel installs, and what to expect from them.
+- [gRPC API](grpc.md): every krib call.
 - [Future Work](future-work.md): what isn't built yet.

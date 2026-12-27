@@ -1,14 +1,14 @@
 ---
 title: Getting Started
 weight: 1
+sidebar:
+  top: true
 ---
 
-ggrt has two daemons, a shell and a library:
+ggrt turns a Linux machine into a router. Run one program, `ggrtd`, and that's it.
 
-- **ggrtd** - the router. Runs the rib and every protocol with a `service` block in `ggrt.conf`, in one process.
-- **ggbgpd** - BGP and the rib alone, if BGP is all you run. Same `ggrt.conf`, same ggsh. Reads `ggrt.conf`, listens for peers and gRPC, streams to BMP collectors.
-- **ggsh** - gg shell. Interactive and scripting client; speaks gRPC to the daemon, which owns and rewrites `ggrt.conf`.
-- **ggrt** - Rust library. Runs BGP and the rib inside your own program.
+- `ggrtd` is the router. It reads its settings from a file, `ggrt.conf`.
+- `ggsh` is its shell. Use it to see what the router is doing and to change its settings.
 
 ## Run It
 
@@ -21,8 +21,18 @@ service bgp {
   listen-addr 0.0.0.0:17900
 }
 EOF
-./ggbgpd --config ggrt.conf &
+./ggrtd --config ggrt.conf &
+sleep 1
 ./ggsh show bgp summary
 ```
 
-Next, [add a peer](../bgp/configuration.md#peer-block) and [install routes in the kernel](../krib/configuration.md).
+This starts a BGP router with AS number 65000 and no peers yet, and asks it for its peers. It doesn't change the kernel's routes.
+
+Next, [install ggrt](installation.md), [add a peer](../bgp/configuration.md#peer-block) and [install routes in the kernel](../krib/configuration.md).
+
+## Other ways to run it
+
+- **Only BGP**: run `ggbgpd` instead of `ggrtd`. It's in the same download, and uses the same `ggrt.conf` and ggsh. It can also install routes in the kernel, and you choose whether it does:
+  - On, for a router that forwards traffic: add a [`service krib`](../krib/configuration.md) block to `ggrt.conf`.
+  - Off, for a route server that only passes routes between its peers: leave the block out.
+- **Inside your own program**: ggrt is also a [Rust library](library.md).

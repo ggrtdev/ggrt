@@ -3,7 +3,17 @@ title: Policy
 weight: 3
 ---
 
-Policies decide which routes are accepted from a peer and which are advertised back. They live inside `service bgp { ... }` and reference reusable defined-sets (prefix lists, neighbor sets, AS-path patterns, communities).
+Policies decide which routes are accepted from a peer and which are advertised to it:
+
+```mermaid
+flowchart LR
+  a["from peer A"] --> imp["A's import policy"]
+  imp --> loc["our routes"]
+  loc --> exp["B's export policy"]
+  exp --> b["to peer B"]
+```
+
+They live inside `service bgp { ... }` and reference reusable defined-sets (prefix lists, neighbor sets, AS-path patterns, communities).
 
 ## Defined Sets
 
@@ -36,16 +46,6 @@ ext-community-set rt-set {
 large-community-set lc-set {
   65000:100:200
 }
-
-tunnel-set edge-tunnels {
-  tunnel ip-in-ip {
-    endpoint 10.0.0.10
-    color 10
-  }
-  tunnel ip-in-ip {
-    endpoint next-hop
-  }
-}
 ```
 
 `prefix-list` entries can take an optional masklength qualifier:
@@ -53,27 +53,8 @@ tunnel-set edge-tunnels {
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
 
-A `tunnel-set` is not matched against: it lists the tunnels that `set tunnel-encap` and `originate` attach. Each `tunnel <type>` block names a tunnel type (`ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`) and takes:
-
-| Line | Tunnel types | Description |
-|---|---|---|
-| `endpoint <addr\|next-hop>` | all | Required. Tunnel egress endpoint. |
-| `color <N>` | all | Color, may repeat. |
-| `protocol <ipv4\|ipv6\|mpls>` | all | Allowed payload, may repeat. IP-in-IP takes only `ipv4` and `ipv6`, MPLS-in-GRE and MPLS-in-UDP only `mpls`. |
-| `ds <N>` | all | DS byte of the outer IP header. |
-| `vn-id <N>` | VXLAN, NVGRE | VNI or VSID, up to 24 bits. |
-| `mac <aa:bb:cc:dd:ee:ff>` | VXLAN, NVGRE | Inner destination MAC address. |
-| `label-handling <payload\|vn-id>` | VXLAN, NVGRE | Where the route's MPLS label goes. |
-| `session-id <N>` | L2TPv3 | Not 0. |
-| `cookie <0x...>` | L2TPv3 | Up to 8 bytes. Needs `session-id`. |
-| `key <N>` | GRE, MPLS-in-GRE | GRE key. |
-| `udp-port <N>` | VXLAN, MPLS-in-UDP | UDP destination port. |
-| `label <N>` | all | MPLS label to push, may repeat, topmost first. |
-| `label-index <N>`, `srgb <first>-<last>` | all | Prefix-SID label index and SRGB ranges. `srgb` may repeat. |
-
-A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
-
-See [Tunnel Encapsulation](tunnel-encapsulation.md).
+A `tunnel-set` isn't matched against: it lists tunnels to attach to routes. See
+[Tunnel Encapsulation](tunnel-encapsulation.md#tunnel-sets).
 
 ## Policy Blocks
 
@@ -107,6 +88,18 @@ policy import-from-customer {
 ```
 
 A policy is evaluated top to bottom; the first matching statement with `accept` or `reject` decides the route. A statement matches when all its match clauses hold. If no statement decides, the policy's `default` applies, wherever it is in the policy. A policy can have only one `default`.
+
+```mermaid
+flowchart TD
+  route["route"] --> s1{"statement 1 matches?"}
+  s1 -->|"yes: apply its set clauses"| d1{"accept or reject?"}
+  s1 -->|no| s2["next statement, same steps"]
+  d1 -->|neither| s2
+  d1 -->|yes| done["decided"]
+  s2 -->|none left| def{"default accepts or rejects?"}
+  def -->|yes| done
+  def -->|"no, or no default"| none["as without a policy"]
+```
 
 Each kind of `match` clause can appear once per statement. To require several communities, use a `community-set` with `all`. `set community`, `set ext-community` and `set large-community` can repeat and apply in order, e.g. remove one extended community and then add another. Other `set` clauses appear once.
 

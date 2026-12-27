@@ -1,9 +1,9 @@
 ---
 title: ggsh
-weight: 4
+weight: 5
 ---
 
-`ggsh` is the gg shell - an interactive tool for inspecting and reconfiguring a running `ggbgpd`. It only speaks gRPC to the daemon. It never reads or writes `ggrt.conf`: the daemon owns the file.
+`ggsh` is the gg shell - an interactive tool for inspecting and reconfiguring a running `ggrtd` or `ggbgpd`. It only speaks gRPC to the daemon. It never reads or writes `ggrt.conf`: the daemon owns the file.
 
 ## Invocation
 
@@ -22,7 +22,7 @@ ggsh --bgp-addr unix:/tmp/peer1.sock show bgp summary
 The daemon only serves local clients. To manage a remote router, forward its socket over SSH:
 
 ```bash
-ssh -N -L /tmp/router1.sock:/run/ggrt/ggbgpd.sock router1 &
+ssh -N -L /tmp/router1.sock:/run/ggrt/ggrtd.sock router1 &
 ggsh --bgp-addr unix:/tmp/router1.sock show bgp summary
 ```
 

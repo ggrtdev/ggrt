@@ -1,6 +1,6 @@
 ---
-title: Architecture
-weight: 2
+title: Design
+weight: 3
 ---
 
 How BGP, krib and the daemons fit together.
@@ -15,10 +15,14 @@ ggsh.
 
 ```mermaid
 flowchart TD
-  clients["ggsh / gRPC clients"] --> bgp["BGP tasks"]
-  clients -->|"show routes, next hops"| krib["krib task"]
-  bgp -->|best routes| krib
-  krib -->|interfaces, next hop states| bgp
+  clients["ggsh / gRPC clients"] <-->|local socket| grpc
+  peers["BGP peers"] <-->|TCP| bgp
+  subgraph daemon["ggrtd or ggbgpd"]
+    grpc["gRPC server"] -->|"config, show commands"| bgp["BGP tasks"]
+    grpc -->|"config, show routes, next hops"| krib["krib tasks"]
+    bgp -->|"best routes, next hops to track"| krib
+    krib -->|"next hop states, interfaces"| bgp
+  end
   krib -->|installs| kernel["kernel"]
   kernel -->|events| krib
 ```
@@ -28,7 +32,7 @@ flowchart TD
 - **krib** follows the kernel's links and addresses, picks a route per
   prefix across protocols, and installs it. See [krib](#krib).
 
-For the inside of BGP, see [BGP Architecture](../bgp/architecture.md).
+For the inside of BGP, see [BGP Design](../bgp/design.md), and for krib, [krib Design](../krib/design.md).
 
 ## Metrics
 
@@ -59,6 +63,21 @@ routes and sessions, isn't saved.
 A change is checked in full before anything happens. If it's valid, it's
 written to the file and then applied. If it isn't, nothing changes. The
 previous file is kept as `ggrt.conf.prev`.
+
+```mermaid
+sequenceDiagram
+  participant ggsh
+  participant daemon
+  participant file as ggrt.conf
+  ggsh->>daemon: configure: get the config
+  daemon-->>ggsh: running config
+  Note over ggsh: edit a copy
+  ggsh->>daemon: commit
+  Note over daemon: check all of it
+  daemon->>file: write, keep the old one as ggrt.conf.prev
+  Note over daemon: apply: peers, policies, routes
+  daemon-->>ggsh: done
+```
 
 `ggsh configure` edits a copy of the config. If someone else changed the
 config in the meantime, `commit` doesn't overwrite their change: ggsh

@@ -42,7 +42,7 @@ flowing. BGP peers with graceful restart keep sending us traffic too, for up
 to our `restart-time` (120 seconds by default). When we start again, we keep
 the routes until our peers have sent theirs, or until
 `selection-deferral-time` in
-[`service bgp`](../bgp/configuration.md#server-settings) has passed. Then we
+[`service bgp`](../bgp/graceful-restart.md#configuration) has passed. Then we
 delete those that no peer sent again. We don't wait for peers without
 graceful restart.
 

@@ -2,9 +2,7 @@
 
 A memory-safe, fast, observable routing stack written in Rust. It runs [AS4242423930](https://dn42.roggnet.com/) on dn42.
 
-* **ggrtd** - the router: the rib and every protocol in `ggrt.conf`, in one process
-* **ggbgpd** - just BGP and the rib, if BGP is all you run
-* **ggsh** - shell for managing them
+Run `ggrtd`, the router, and manage it with `ggsh`, its shell. That's all you need. If you only want BGP, you can run `ggbgpd` instead of `ggrtd`.
 
 ## Get Started
 
@@ -17,7 +15,8 @@ service bgp {
   listen-addr 0.0.0.0:17900
 }
 EOF
-./ggbgpd --config ggrt.conf &
+./ggrtd --config ggrt.conf &
+sleep 1
 ./ggsh show bgp summary
 ```
 

@@ -12,13 +12,58 @@ kernel. It is one task with two parts:
   selects a route per prefix, resolves its next hops and installs it in
   the kernel. Installs are on only with a `service krib { }` block.
 
+### Tasks and channels
+
+krib's task holds all of krib's routes and interfaces. Everything else runs in
+other tasks and sends it messages:
+
 ```mermaid
 flowchart TD
-  bgp["BGP (OSPF, static later)"] -->|routes| krib["krib: interfaces, rib, next hop resolution"]
-  krib -->|interfaces, next hop states| bgp
-  krib -->|our routes| kernel["Kernel trait: Linux (netlink), FreeBSD, memory (tests)"]
-  kernel -->|links, addresses, routes| krib
+  ggsh["ggsh"] <-->|gRPC| grpc["gRPC service"]
+  grpc -->|ConfigOp| config["config task: service krib in ggrt.conf"]
+  config -->|"KribOp: retain-fib"| krib["krib task: interfaces, rib"]
+  grpc -->|"KribOp: list routes, next hops"| krib
+  bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
+  krib -->|"KribEvent: next hop states, interfaces"| bgp
+  watcher["kernel watcher"] -->|"KribOp: KernelEvent"| krib
+  krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
+  kernel -->|"event socket: changes by others"| watcher
 ```
+
+| Channel | From | To | Carries |
+|---|---|---|---|
+| `KribOp` | BGP, gRPC, config task, kernel watcher | krib task | Everything krib is asked or told. One queue, handled in order. |
+| `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
+| `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
+| Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
+
+- The first three are unbounded, so sending never waits. Only a question waits,
+  for its reply.
+- The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
+  routing socket. On both, krib reads interfaces with `getifaddrs`.
+
+### Inside the krib task
+
+These are plain function calls, not channels. For example, BGP sends
+`10.0.0.0/24` with next hop `10.255.0.1`. The rib finds the gateway `192.0.2.1`
+for it, and the task writes the route to the kernel:
+
+```mermaid
+flowchart TD
+  queue["KribOp queue"] --> routes
+  subgraph rib["Rib: decides what to write"]
+    routes["route table: ours and the kernel's"] --> resolver["resolver: next hop to gateways"]
+    resolver --> nhs["next hop table"]
+    nhs --> groups["group table"]
+  end
+  nhs -->|changed states| events["KribEvent"]
+  groups -->|group writes| mgr["NextHopManager: ids of next hop objects"]
+  routes -->|route writes| trait["Kernel trait: Linux, FreeBSD, memory (tests)"]
+  mgr --> trait
+```
+
+[Writes](#writes) has the order of these steps, and
+[Next hop groups](#next-hop-groups) says what a group is.
 
 - Protocols reach krib only through `KribClient`: plain data on a
   channel, no shared state.
@@ -325,7 +370,7 @@ When we stop or crash, our routes and next hop objects stay in the kernel, and
 traffic keeps flowing (RFC 4724 Section 4.1). With `retain-fib false`, a stop
 deletes them. When krib finds them at the next start, it keeps them until BGP
 has its routes again. BGP first waits for the routes of its peers
-([Restarting](../bgp/architecture.md#restarting)):
+([Graceful Restart](../bgp/graceful-restart.md#when-we-restart)):
 
 1. krib marks the routes it finds as stale, and keeps using the next hop
    objects with their ids.
@@ -369,7 +414,7 @@ example above have the same next hop, and OSPF reaches it through gateway
 | `10.0.1.0/24`, stale | `192.0.2.1` | `192.0.2.1`, until BGP sends it again or we delete it |
 
 BGP tells its peers that the routes were kept, so that they go on sending us
-traffic: see [Restarting](../bgp/architecture.md#restarting).
+traffic: see [Graceful Restart](../bgp/graceful-restart.md#when-we-restart).
 
 ## Next hop groups
 

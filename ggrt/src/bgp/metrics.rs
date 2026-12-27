@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Metric names emitted by ggbgpd. Public contract (see docs/ggrt/architecture.md);
+//! Metric names emitted by ggbgpd. Public contract (see docs/ggrt/design.md);
 //! renames are breaking changes. Names are PascalCase (CloudWatch
 //! convention) and end in their unit as a full word (Count, Seconds,
 //! Milliseconds, Bytes), except cumulative counters which end in Total
