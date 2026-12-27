@@ -15,8 +15,9 @@
 //! `FakePeer`: a peer that sends exactly what the test tells it to.
 
 use super::common::{
-    afi_safi_ipv4_unicast, afi_safi_ipv6_unicast, apply_export_accept_all, poll_until,
-    route_has_prefix, setup_server_with_passive_peer, TestServer,
+    afi_safi_ipv4_unicast, afi_safi_ipv6_unicast, apply_export_accept_all, apply_permit_all,
+    bgp_config, poll_until, route_has_prefix, setup_server_with_passive_peer, start_test_server,
+    TestServer,
 };
 use super::raw_msg::{
     attr_as_path_2byte, attr_as_path_4byte, attr_local_pref, attr_nh, attr_origin_igp,
@@ -56,6 +57,43 @@ pub async fn setup_server_and_fake_peer() -> (TestServer, FakePeer) {
     let peer =
         FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
             .await;
+    (server, peer)
+}
+
+/// Server with an eBGP FakePeer at 127.0.0.2 that negotiated IPv4 and IPv6
+/// unicast.
+pub async fn setup_dual_stack_fake_peer() -> (TestServer, FakePeer) {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_permit_all(&server, "127.0.0.2").await;
+    let peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(65002),
+        ]),
+    )
+    .await;
     (server, peer)
 }
 

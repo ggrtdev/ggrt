@@ -91,5 +91,8 @@ A malformed attribute doesn't reset the session (RFC 7606):
   ones (`fe80::/10`) are ignored and logged (RFC 4271 Section 6.3). Otherwise a
   peer announcing `fe80::/64` could take over our traffic to a neighbor at
   `fe80::2`. The other routes in the UPDATE are kept.
+- The value of the trailing bits of a prefix is irrelevant (RFC 4271
+  Section 4.3, RFC 4760 Section 5), so we set them to zero: a peer that sends
+  `10.3.58.0/20` announces or withdraws `10.3.48.0/20`.
 - Routes for an address family that wasn't negotiated are dropped before
   they are parsed. An unknown AFI or SAFI code still resets the session.

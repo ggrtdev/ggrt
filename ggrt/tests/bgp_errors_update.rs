@@ -25,7 +25,7 @@ use ggrt::bgp::wire::msg::BGP_MARKER;
 use ggrt::bgp::wire::msg_notification::{BgpError, MessageHeaderError, UpdateMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, Origin};
 use ggrt::conf::bgp::{Afi, Safi};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// RFC 7606: missing well-known mandatory attribute -> treat-as-withdraw (session stays up)
 #[tokio::test]
@@ -2291,43 +2291,6 @@ async fn test_update_classic_nlri_keeps_nh_attr() {
     }
 }
 
-/// Server with an eBGP FakePeer at 127.0.0.2 that negotiated IPv4 and IPv6
-/// unicast.
-async fn setup_dual_stack_fake_peer() -> (TestServer, FakePeer) {
-    let server = start_test_server(bgp_config(
-        65001,
-        "127.0.0.1:0",
-        Ipv4Addr::new(1, 1, 1, 1),
-        90,
-    ))
-    .await;
-    server
-        .client
-        .add_peer(
-            "127.0.0.2".to_string(),
-            Some(SessionConfig {
-                afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-    apply_permit_all(&server, "127.0.0.2").await;
-    let peer = FakePeer::connect_and_handshake(
-        Some("127.0.0.2"),
-        &server,
-        65002,
-        Ipv4Addr::new(2, 2, 2, 2),
-        Some(vec![
-            build_multiprotocol_capability_ipv4_unicast(),
-            build_multiprotocol_capability_ipv6_unicast(),
-            build_capability_4byte_asn(65002),
-        ]),
-    )
-    .await;
-    (server, peer)
-}
-
 /// RFC 7911: ADD-PATH NLRI that ends right after the path ID -> NOTIFICATION, no panic.
 #[tokio::test]
 async fn test_update_addpath_bare_path_id() {
@@ -2428,84 +2391,11 @@ async fn test_update_batch_validated_per_update() {
     .await;
 }
 
-/// A prefix in NLRI encoding, with an ADD-PATH path ID if given.
-fn nlri(prefix: &str, path_id: Option<u32>) -> Vec<u8> {
-    let (addr, len) = prefix.split_once('/').unwrap();
-    let len: u8 = len.parse().unwrap();
-    let octets = match addr.parse::<IpAddr>().unwrap() {
-        IpAddr::V4(addr) => addr.octets().to_vec(),
-        IpAddr::V6(addr) => addr.octets().to_vec(),
-    };
-    let mut bytes = path_id
-        .map(|id| id.to_be_bytes().to_vec())
-        .unwrap_or_default();
-    bytes.push(len);
-    bytes.extend_from_slice(&octets[..len.div_ceil(8) as usize]);
-    bytes
-}
-
-/// MP_UNREACH_NLRI withdrawing `nlri` from the given family.
-fn mp_unreach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
-    let mut value = (afi as u16).to_be_bytes().to_vec();
-    value.push(safi as u8);
-    value.extend_from_slice(nlri);
-    build_attr_bytes(
-        attr_flags::OPTIONAL,
-        attr_type_code::MP_UNREACH_NLRI,
-        value.len() as u8,
-        &value,
-    )
-}
-
-/// MP_REACH_NLRI announcing `nlri` in the given family, next hop 10.0.0.1
-/// or 2001:db8::1.
-fn mp_reach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
-    let nh = match afi {
-        Afi::Ipv6 => "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
-        _ => Ipv4Addr::new(10, 0, 0, 1).octets().to_vec(),
-    };
-    let mut value = (afi as u16).to_be_bytes().to_vec();
-    value.push(safi as u8);
-    value.push(nh.len() as u8);
-    value.extend_from_slice(&nh);
-    value.push(0); // Reserved
-    value.extend_from_slice(nlri);
-    build_attr_bytes(
-        attr_flags::OPTIONAL,
-        attr_type_code::MP_REACH_NLRI,
-        value.len() as u8,
-        &value,
-    )
-}
-
-/// UPDATE withdrawing `prefix` from the given family.
-fn withdraw(afi: Afi, safi: Safi, prefix: &str, path_id: Option<u32>) -> Vec<u8> {
-    let mp_unreach = mp_unreach(afi, safi, &nlri(prefix, path_id));
-    build_raw_update(&[], &[&mp_unreach], &[], None)
-}
-
 /// UPDATE announcing `prefix` in the given family.
 fn announce(afi: Afi, safi: Safi, prefix: &str, path_id: Option<u32>) -> Vec<u8> {
     let mp_reach = mp_reach(afi, safi, &nlri(prefix, path_id));
     let attrs = [attr_origin_igp(), attr_as_path_2byte(vec![65002])];
     build_raw_update(&[], &[&attrs[0], &attrs[1], &mp_reach], &[], None)
-}
-
-async fn route_prefixes(server: &TestServer) -> Vec<String> {
-    let routes = server
-        .client
-        .list_routes(ListRoutesRequest::default())
-        .await
-        .unwrap();
-    let mut prefixes: Vec<String> = routes
-        .into_iter()
-        .filter_map(|route| match route.key {
-            Some(route::Key::Prefix(prefix)) => Some(prefix),
-            _ => None,
-        })
-        .collect();
-    prefixes.sort();
-    prefixes
 }
 
 /// RFC 4760 Section 6: MP_REACH_NLRI / MP_UNREACH_NLRI for a family that
