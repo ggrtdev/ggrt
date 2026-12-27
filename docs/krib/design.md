@@ -827,6 +827,23 @@ The session's interface: the peer's interface (`fe80::2%eth1`), else the
 one with our session address. While the session is down, the last
 session's.
 
+If several interfaces have that address, we take the one that the kernel's route
+to the peer uses. For example, with the routes `172.20.0.20 dev wg0` and
+`172.20.0.30 dev wg1`:
+
+| Interface | Our address | Peer |
+|---|---|---|
+| wg0 | 172.20.0.1 | 172.20.0.20 |
+| wg1 | 172.20.0.1 | 172.20.0.30 |
+
+The session to 172.20.0.30 is on wg1.
+
+If the main table has no route to the peer, we can't tell, and we don't guess. A
+session that is up keeps its interface. A new session has no address for us to
+send as next hop for the other family, and if the peer connected before, its
+link-local next hops stay on the last session's interface. On FreeBSD this is
+always so, since we [don't read its routes yet](future-work.md#freebsd-route-writes).
+
 The interface can change while the session stays up: someone moves our address
 from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
 index. When a link or address changes, krib sends BGP all interfaces. BGP finds

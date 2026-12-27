@@ -450,7 +450,19 @@ async fn test_link_local_nh_follows_session_iface() {
     };
     poll_kernel(&kernel, installed_on(1)).await;
 
+    // The kernel's route to the peer goes through interface 6.
+    let peer_route = FibRoute {
+        nhs: vec![FibNextHop {
+            via: Via::Interface(InterfaceIndex::new(6).unwrap()),
+            weight: Weight::ONE,
+        }],
+        ..other_route("127.0.0.2/32", None)
+    };
+    kernel.add_other_route(peer_route, false);
+
     let addr = "127.0.0.1";
+    let wg0 = iface(5, "wg0", &[addr]);
+    let wg1 = iface(6, "wg1", &[addr]);
     // (name, interfaces, index of the one the route goes through)
     let steps = [
         (
@@ -458,7 +470,12 @@ async fn test_link_local_nh_follows_session_iface() {
             vec![iface(1, "lo", &[]), iface(2, "eth1", &[addr])],
             Some(2),
         ),
-        ("eth1 deleted", vec![iface(1, "lo", &[])], None),
+        (
+            "the peer is on wg1",
+            vec![iface(1, "lo", &[]), wg0.clone(), wg1.clone()],
+            Some(6),
+        ),
+        ("tunnels deleted", vec![iface(1, "lo", &[])], None),
         (
             "eth1 created again",
             vec![iface(1, "lo", &[]), iface(3, "eth1", &[addr])],
@@ -482,7 +499,7 @@ async fn test_link_local_nh_follows_session_iface() {
     // through the new interface once the peer is back, without a new UPDATE.
     drop(peer);
     poll_peer_not_established(&server, "127.0.0.2").await;
-    kernel.set_ifaces(vec![iface(3, "eth1", &[]), iface(4, "eth2", &[addr])]);
+    kernel.set_ifaces(vec![iface(3, "eth1", &[]), wg0, wg1]);
     poll_while(
         || async { kernel.routes() == installed_on(3) },
         Duration::from_secs(1),
@@ -490,7 +507,7 @@ async fn test_link_local_nh_follows_session_iface() {
     )
     .await;
     let _peer = connect().await;
-    poll_kernel(&kernel, installed_on(4)).await;
+    poll_kernel(&kernel, installed_on(6)).await;
 }
 
 /// Another program's route out of interface 1, through `gateway` if any.

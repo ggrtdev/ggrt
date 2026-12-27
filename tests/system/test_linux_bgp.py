@@ -106,6 +106,51 @@ def test_local_next_hop(
     poll_until(received, f"{prefix} not received via {nh}")
 
 
+def test_tunnels_with_same_address(topo: Topo) -> None:
+    """r1 has two tunnels with the same IPv4 address:
+
+    r1's tunnel    r1's addresses            peer
+    to-alice-gre   172.20.0.1, fd42:20::1    alice, 172.20.0.20, fd42:20::2
+    to-bob-gre     172.20.0.1, fd42:30::1    bob, 172.20.0.30, fd42:30::2
+
+    r1 sends both an IPv6 route with next-hop-self. alice must install it via
+    fd42:20::1, and bob via fd42:30::1.
+    """
+    r1, alice, bob = topo.router("r1"), topo.router("alice"), topo.router("bob")
+    # (peer, its address, IPv6 prefix of the tunnel)
+    tunnels = [(alice, "172.20.0.20", "fd42:20::"), (bob, "172.20.0.30", "fd42:30::")]
+    for peer, peer_addr, net in tunnels:
+        topo.add_link(r1, peer)
+        r1_end = r1.links[-1]
+        r1.ip(f"link add to-{peer.name}-gre type gre local {r1_end.addr} remote {peer.addr}")
+        r1.ip(f"addr add 172.20.0.1/32 peer {peer_addr}/32 dev to-{peer.name}-gre")
+        r1.ip(f"addr add {net}1/64 dev to-{peer.name}-gre nodad")
+        r1.ip(f"link set to-{peer.name}-gre up")
+        peer.ip(f"link add to-r1-gre type gre local {peer.addr} remote {r1_end.addr}")
+        peer.ip(f"addr add {peer_addr}/32 peer 172.20.0.1/32 dev to-r1-gre")
+        peer.ip(f"addr add {net}2/64 dev to-r1-gre nodad")
+        peer.ip("link set to-r1-gre up")
+
+    prefix = "2001:db8:99::/48"
+    family_conf = block("family ipv6 unicast")
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {prefix} nexthop 2001:db8:ffff::1",
+        *(
+            peer_conf(peer.name, peer_addr, "next-hop-self true", family_conf)
+            for peer, peer_addr, _ in tunnels
+        ),
+    ))
+    for peer, peer_addr, net in tunnels:
+        peer.start("ggrtd", "service krib {}\n" + bgp_conf(
+            peer_addr, peer_conf("r1", "172.20.0.1", family_conf),
+        ))
+        poll_until(
+            lambda: peer.has_our_route(prefix, f"{net}1", "to-r1-gre"),
+            f"{peer.name} did not install {prefix} via {net}1",
+        )
+
+
 @pytest.mark.parametrize("multihop", [None, "true"])
 def test_multihop(topo: Topo, multihop: str | None) -> None:
     """eBGP through a router in between. Unset, `multihop` is false: we send

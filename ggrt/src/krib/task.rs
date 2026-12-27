@@ -16,6 +16,7 @@
 //! the kernel.
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -166,9 +167,12 @@ impl<B: Kernel> KribTask<B> {
                 let found = self.ifaces.iter().find(|iface| iface.name == name);
                 let _ = reply.send(found.cloned());
             }
-            KribOp::InterfaceWithAddr(addr, reply) => {
-                let found = self.ifaces.iter().find(|iface| iface.addrs.contains(&addr));
-                let _ = reply.send(found.cloned());
+            KribOp::GetSessionInterface {
+                local_addr,
+                peer_addr,
+                reply,
+            } => {
+                let _ = reply.send(self.session_iface(local_addr, peer_addr));
             }
             KribOp::FibLookup(addr, reply) => {
                 let _ = reply.send(self.rib.kernel_lookup(addr));
@@ -240,6 +244,22 @@ impl<B: Kernel> KribTask<B> {
             }
         }
         false
+    }
+
+    /// Answers `KribOp::GetSessionInterface`.
+    fn session_iface(&self, local_addr: IpAddr, peer_addr: IpAddr) -> Option<InterfaceInfo> {
+        let with_addr: Vec<&InterfaceInfo> = self
+            .ifaces
+            .iter()
+            .filter(|iface| iface.addrs.contains(&local_addr))
+            .collect();
+        if let [iface] = with_addr[..] {
+            return Some(iface.clone());
+        }
+        let route = self.rib.kernel_lookup(peer_addr)?;
+        let on_route =
+            |iface: &&InterfaceInfo| route.nhs.iter().any(|nh| nh.via.ifindex() == iface.index);
+        with_addr.into_iter().find(on_route).cloned()
     }
 
     async fn handle_kernel_event(&mut self, event: KernelEvent) {
@@ -2076,7 +2096,17 @@ mod tests {
         kernel.set_ifaces(vec![
             iface(1, "lo", &["127.0.0.1"]),
             iface(2, "eth0", &["10.0.0.1", "fe80::1"]),
+            iface(3, "wg0", &["172.20.0.1", "fd00::1"]),
+            iface(4, "wg1", &["172.20.0.1", "fd00::1"]),
+            iface(5, "wg2", &["172.20.0.1", "fd00::1"]),
         ]);
+        for (prefix, ifindex) in [
+            ("172.20.0.20/32", 3),
+            ("172.20.0.30/32", 4),
+            ("fd00::40/128", 5),
+        ] {
+            kernel.add_other_route(connected_route(prefix, ifindex), false);
+        }
         let krib = start(kernel.clone(), RouteInstall::Off).await.unwrap();
 
         let by_name = [("eth0", Some(2)), ("eth1", None)];
@@ -2084,14 +2114,36 @@ mod tests {
             let found = krib.iface(name).await.map(|iface| iface.index.get());
             assert_eq!(found, expected, "{}", name);
         }
-        let with_addr = [("127.0.0.1", Some(1)), ("10.0.0.9", None)];
-        for (addr, expected) in with_addr {
-            let found = krib
-                .iface_with_addr(addr.parse().unwrap())
-                .await
-                .map(|iface| iface.index.get());
-            assert_eq!(found, expected, "{}", addr);
+        let session_iface = |local_addr: &str, peer_addr: &str| {
+            let krib = krib.clone();
+            let addrs = (local_addr.parse().unwrap(), peer_addr.parse().unwrap());
+            async move {
+                let found = krib.get_session_iface(addrs.0, addrs.1).await;
+                found.map(|iface| iface.index.get())
+            }
+        };
+        // (our address, peer, expected)
+        let cases = [
+            ("127.0.0.1", "127.0.0.2", Some(1)),
+            ("10.0.0.9", "10.0.0.2", None),
+            // On one interface: the route to the peer doesn't matter.
+            ("10.0.0.1", "172.20.0.20", Some(2)),
+            // On three tunnels: the one the peer is on.
+            ("172.20.0.1", "172.20.0.20", Some(3)),
+            ("172.20.0.1", "172.20.0.30", Some(4)),
+            ("fd00::1", "fd00::40", Some(5)),
+            // No route, or one through an interface without the address.
+            ("172.20.0.1", "172.20.0.50", None),
+            ("172.20.0.1", "192.0.2.1", None),
+        ];
+        for (local_addr, peer_addr, expected) in cases {
+            let found = session_iface(local_addr, peer_addr).await;
+            assert_eq!(found, expected, "{} to {}", local_addr, peer_addr);
         }
+
+        // The kernel tells us about a new route to a peer.
+        kernel.add_other_route(connected_route("172.20.0.50/32", 5), true);
+        assert_eq!(session_iface("172.20.0.1", "172.20.0.50").await, Some(5));
 
         // A change is read again before the next lookup.
         kernel.set_ifaces(vec![iface(3, "eth0", &["10.0.0.2"])]);

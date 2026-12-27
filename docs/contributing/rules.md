@@ -83,6 +83,14 @@ In comments and docs:
 - Readers care about behavior, not code: don't name source files, functions or
   types, and don't describe how the code works or what a file contains.
   Pointing at examples and test helpers is fine. Specs may also name types.
+- Explain the problem first, then what we do about it. A reader who doesn't know
+  the problem can't follow the solution.
+- Use a concrete example with real names and addresses. Write "wg0 goes to Alice
+  and wg1 to Bob, and both have 172.20.0.1", not "several interfaces can have the
+  session's address". Put the values in a table if there are more than a few.
+- If a sentence is unclear, explain it better. Don't just shorten or delete it.
+- Design pages are for contributors. Don't link to them to explain something in
+  user docs: explain it on the page itself.
 - Be exact about edge cases. Write "if the kernel still has at least one of our
   routes", not "if the kernel still has our routes".
 - Say what happens, not only what doesn't. "We don't wait" leaves the reader

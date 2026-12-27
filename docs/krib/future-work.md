@@ -20,7 +20,8 @@ multipath, VRFs, redistribution and the [other items](#later).
 - No route metric, so a prefix holds one route. Someone else's route
   there gives `EEXIST`: we report `Exists` and never replace it.
 - Reading routes: a `sysctl NET_RT_DUMP`, and route events on the socket
-  we already watch, skipping our own (`rtm_pid`).
+  we already watch, skipping our own (`rtm_pid`). This also finds the right
+  tunnel for a peer when several have the same IPv4 address.
 - Tests: `tests/system/test_linux_krib.py` run in `make test-freebsd`. Needs root in
   the FreeBSD CI VM.
 

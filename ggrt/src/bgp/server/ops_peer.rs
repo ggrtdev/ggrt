@@ -152,8 +152,8 @@ impl BgpServer {
         negotiated_capabilities: PeerCapabilities,
     ) {
         let local_addr = conn_info.local_addr;
-        let iface = self.find_session_iface(peer_ip, local_addr).await;
-        let nhs = self.session_nhs(peer_ip, local_addr, iface.as_ref());
+        let iface = self.find_session_iface(local_addr, peer_ip).await;
+        let nhs = self.session_nhs(local_addr, peer_ip, iface.as_ref());
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.conn.bgp_id = Some(conn_info.received_open.bgp_identifier);
@@ -166,36 +166,35 @@ impl BgpServer {
         }
     }
 
-    /// The interface a session to `peer_ip` from our `local_addr` runs on.
-    /// The peer's interface (`fe80::2%eth1`) comes first: our link-local
-    /// address can be on several links. Else the interface that has our
-    /// address.
+    /// The interface that the session between `local_addr` and `peer_addr` runs
+    /// on. If the config names it (`fe80::2%eth1`), it is that one. If not, krib
+    /// finds it by the addresses.
     pub(super) async fn find_session_iface(
         &self,
-        peer_ip: IpAddr,
         local_addr: IpAddr,
+        peer_addr: IpAddr,
     ) -> Option<InterfaceInfo> {
         match self
             .config
-            .find_peer(peer_ip)
+            .find_peer(peer_addr)
             .and_then(|cfg| cfg.interface())
         {
             Some(name) => self.krib.iface(name).await,
-            None => self.krib.iface_with_addr(local_addr).await,
+            None => self.krib.get_session_iface(local_addr, peer_addr).await,
         }
     }
 
-    /// Our next hops for a session to `peer_ip` from our `local_addr` over
+    /// Our next hops for a session to `peer_addr` from our `local_addr` over
     /// `iface`.
     pub(super) fn session_nhs(
         &self,
-        peer_ip: IpAddr,
         local_addr: IpAddr,
+        peer_addr: IpAddr,
         iface: Option<&InterfaceInfo>,
     ) -> LocalNextHops {
         let on_named_iface = self
             .config
-            .find_peer(peer_ip)
+            .find_peer(peer_addr)
             .is_some_and(|cfg| cfg.interface().is_some());
         let link_local = iface
             .filter(|_| on_named_iface)
@@ -496,8 +495,8 @@ mod tests {
                 .insert_peer(PeerConfig::new(addr, Asn::new(65001).unwrap()))
                 .unwrap();
             let local_addr = "fe80::1".parse().unwrap();
-            let iface = server.find_session_iface(peer_ip, local_addr).await;
-            let nhs = server.session_nhs(peer_ip, local_addr, iface.as_ref());
+            let iface = server.find_session_iface(local_addr, peer_ip).await;
+            let nhs = server.session_nhs(local_addr, peer_ip, iface.as_ref());
             assert_eq!(
                 nhs,
                 LocalNextHops {
