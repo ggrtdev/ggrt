@@ -330,10 +330,9 @@ async fn test_max_prefix_over_limit_keeps_accepted_prefixes() {
     }
 }
 
-/// Routes we treat as withdraw don't count toward max-prefix.
-#[tokio::test]
-async fn test_max_prefix_ignores_withdrawn_routes() {
-    let server = start_test_server(test_config(65001, 1)).await;
+/// Connect a FakePeer (127.0.0.2, AS 65002) whose session is closed over
+/// `limit` prefixes.
+async fn connect_limited_peer(server: &TestServer, limit: u32) -> FakePeer {
     server
         .client
         .add_peer(
@@ -341,7 +340,7 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
             Some(SessionConfig {
                 passive_mode: Some(true),
                 max_prefix: Some(MaxPrefixSetting {
-                    limit: 2,
+                    limit,
                     action: MaxPrefixAction::Terminate as i32,
                 }),
                 ..Default::default()
@@ -349,15 +348,22 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
         )
         .await
         .unwrap();
-    apply_permit_all(&server, "127.0.0.2").await;
-    let mut peer = FakePeer::connect_and_handshake(
+    apply_permit_all(server, "127.0.0.2").await;
+    FakePeer::connect_and_handshake(
         Some("127.0.0.2"),
-        &server,
+        server,
         65002,
         Ipv4Addr::new(2, 2, 2, 2),
         Some(vec![build_capability_4byte_asn(65002)]),
     )
-    .await;
+    .await
+}
+
+/// Routes we treat as withdraw don't count toward max-prefix.
+#[tokio::test]
+async fn test_max_prefix_ignores_withdrawn_routes() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let mut peer = connect_limited_peer(&server, 2).await;
 
     // 3 prefixes with our AS in the AS_PATH, then 2 valid ones
     let nh = attr_nh(Ipv4Addr::new(127, 0, 0, 2));
@@ -385,6 +391,47 @@ async fn test_max_prefix_ignores_withdrawn_routes() {
         "Timeout waiting for the 2 valid routes",
     )
     .await;
+}
+
+/// When max-prefix closes a session, other peers must lose all of its routes.
+#[tokio::test]
+async fn test_max_prefix_terminate_propagates_last_update() {
+    let server = start_test_server(test_config(65001, 1)).await;
+    let downstream = start_test_server(test_config(65003, 3)).await;
+    server.add_peer(&downstream).await;
+    downstream.add_peer(&server).await;
+    apply_permit_all_routes(&server, &downstream).await;
+    let mut peer = connect_limited_peer(&server, 1).await;
+
+    let origin = attr_origin_igp();
+    let as_path = attr_as_path_4byte(vec![65002]);
+    let nh = attr_nh(Ipv4Addr::new(127, 0, 0, 2));
+    let attrs: [&[u8]; 3] = [&origin, &as_path, &nh];
+
+    let old_prefix = [24, 10, 0, 0];
+    peer.send_raw(&build_raw_update(&[], &attrs, &old_prefix, None))
+        .await;
+    poll_rib(&[(
+        &downstream,
+        vec![expected_route(
+            "10.0.0.0/24",
+            PathParams {
+                as_path: vec![as_sequence(vec![65001, 65002])],
+                ..PathParams::from_peer(&server)
+            },
+        )],
+    )])
+    .await;
+
+    // Withdraw 10.0.0.0/24 and go over the limit
+    let new_prefixes = [24, 10, 0, 1, 24, 10, 0, 2];
+    peer.send_raw(&build_raw_update(&old_prefix, &attrs, &new_prefixes, None))
+        .await;
+    assert_eq!(
+        peer.read_notification().await.error(),
+        &BgpError::Cease(CeaseSubcode::MaxPrefixesReached)
+    );
+    poll_route_withdrawal(&[&downstream]).await;
 }
 
 /// RemovePeer sends Cease/PeerDeconfigured and closes the connection. During

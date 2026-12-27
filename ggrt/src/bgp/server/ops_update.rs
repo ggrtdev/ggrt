@@ -319,6 +319,9 @@ impl BgpServer {
         checks.withdraw_invalid(&mut routes);
 
         let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
+        // Before max-prefix: closing the session only withdraws routes that are
+        // still in the Loc-RIB
+        self.apply_delta(delta).await;
         if self
             .enforce_max_prefix(peer_ip, &over_limit, &max_prefix)
             .await
@@ -327,7 +330,6 @@ impl BgpServer {
         }
 
         info!(%peer_ip, "UPDATE processing complete");
-        self.apply_delta(delta).await;
 
         // BMP route monitoring (uses validated routes, not pre-validation snapshot)
         if let (Some(asn), Some(bgp_id)) = bmp_peer {
