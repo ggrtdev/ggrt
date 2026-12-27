@@ -29,7 +29,7 @@ use super::nh::NextHopManager;
 use super::rib::{KernelWrites, Rib, RouteWrite};
 use super::tbl_group::{GroupWrite, NextHopMode};
 use super::tbl_route::FibState;
-use super::{KribClient, KribEvent, KribOp, KribStats, RouteInstall};
+use super::{KernelNextHops, KribClient, KribEvent, KribOp, KribStats, RouteInstall};
 use crate::net::IpNetwork;
 
 /// Most groups or routes written to the kernel at once. Ops are handled
@@ -356,6 +356,13 @@ impl<B: Kernel> KribTask<B> {
     }
 
     async fn write_groups(&mut self, groups: Vec<GroupWrite>) {
+        let gateways = groups.iter().flat_map(|write| {
+            let (GroupWrite::Create { resolved, .. } | GroupWrite::Replace { resolved, .. }) =
+                write;
+            resolved.gateways.keys().map(|gateway| gateway.addr)
+        });
+        let first = self.rib.withdrawn_covering(gateways);
+        self.delete_withdrawn(first).await;
         for write in groups {
             let result = self.nh_mgr.write_group(&mut self.kernel, &write).await;
             self.rib.group_written(write, result);
@@ -382,6 +389,17 @@ impl<B: Kernel> KribTask<B> {
             }
         }
 
+        let gateways = adds.iter().flat_map(|route| {
+            let nhs = match &route.nhs {
+                KernelNextHops::Group(_) => &[],
+                KernelNextHops::Inline(nhs) => nhs.as_slice(),
+            };
+            nhs.iter().map(|nh| nh.gateway.addr)
+        });
+        let first = self.rib.withdrawn_covering(gateways);
+        self.delete_withdrawn(first).await;
+        deletes.retain(|(prefix, _)| self.rib.fib_state(prefix).is_installed());
+
         let results = self.kernel.add_routes(metric, &adds).await;
         let written = adds.iter().zip(results).map(|(route, result)| {
             let installed = FibState::Installed(route.nhs.nh_group());
@@ -406,6 +424,16 @@ impl<B: Kernel> KribTask<B> {
         }
         failed_installs.log(&self.rib);
         self.delete(deletes).await;
+    }
+
+    async fn delete_withdrawn(&mut self, prefixes: HashSet<IpNetwork>) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let deletes = prefixes
+            .into_iter()
+            .map(|prefix| (prefix, FibState::NotInstalled));
+        self.delete(deletes.collect()).await;
     }
 
     /// Deletes our routes for these prefixes, each then set to its state. A
@@ -513,9 +541,9 @@ mod tests {
 
     use crate::krib::iface::iface_index;
     use crate::krib::{
-        FibNextHop, FibRouteKind, Gateway, KernelNextHop, KernelNextHops, KernelRoute, KribChange,
-        MemoryKernel, NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteFamilies,
-        RouteLookup, RouteProtocol, Via, Weight,
+        FibNextHop, FibRouteKind, Gateway, KernelNextHop, KernelRoute, KribChange, MemoryKernel,
+        NextHop, NextHopState, NextHopUpdate, ProtocolRoute, RouteFamilies, RouteLookup,
+        RouteProtocol, Via, Weight,
     };
 
     const INSTALL: RouteInstall = RouteInstall::On {
@@ -1633,6 +1661,44 @@ mod tests {
             task.rib.fib_state(&prefix),
             &FibState::Failed(KernelError::Unreachable)
         );
+    }
+
+    /// Linux refuses an IPv6 gateway behind another gateway, so a withdrawn
+    /// route that covers it has to be deleted first.
+    #[tokio::test]
+    async fn test_withdrawn_route_covers_gateway() {
+        const LEAF: &str = "2001:db8:100::/48";
+        const COVER: &str = "2001:db8:1::1/128";
+        const ROUTER1: &str = "2001:db8:1::1";
+        const ROUTER2: &str = "2001:db8:1::2";
+        let leaf = KribChange::Set(ProtocolRoute {
+            protocol: RouteProtocol::Bgp,
+            prefix: net(LEAF),
+            nhs: BTreeMap::from([(NextHop::Recursive(ROUTER1.parse().unwrap()), Weight::ONE)]),
+        });
+        // (changes, gateways in the kernel after them)
+        let steps = [
+            (
+                vec![leaf, set(COVER, ROUTER2)],
+                vec![(LEAF, ROUTER2), (COVER, ROUTER2)],
+            ),
+            (vec![remove(COVER)], vec![(LEAF, ROUTER1)]),
+        ];
+        for kernel in [MemoryKernel::new(), MemoryKernel::with_nh_groups()] {
+            let kernel = connect(kernel);
+            kernel.add_other_route(connected_route("2001:db8:1::/64", 2), false);
+            let mut task = new_task(&kernel).await;
+            for (changes, gateways) in steps.clone() {
+                task.handle_op(KribOp::BestRouteChange(changes)).await;
+                write_all(&mut task).await;
+                let expected: BTreeMap<String, Vec<String>> = gateways
+                    .into_iter()
+                    .map(|(prefix, gateway)| (prefix.to_string(), vec![gateway.to_string()]))
+                    .collect();
+                assert_eq!(route_gateways(&kernel), expected);
+            }
+            assert!(task.install_failures.is_empty());
+        }
     }
 
     #[tokio::test]

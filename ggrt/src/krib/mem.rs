@@ -14,6 +14,7 @@
 
 //! In-memory kernel, for tests and dry runs.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::iface::InterfaceInfo;
 use super::kernel::{
     fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, KernelEventSender,
-    NextHopGroupId, NextHopId, NextHopObject,
+    NextHopGroupId, NextHopId, NextHopObject, Via,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
@@ -225,6 +226,36 @@ impl MemoryKernel {
 }
 
 impl MemoryState {
+    /// Fails for an IPv6 gateway that is itself reached through a gateway, like
+    /// Linux.
+    fn check_gateway(&self, gateway: &Gateway) -> Result<(), KernelError> {
+        let IpAddr::V6(addr) = gateway.addr else {
+            return Ok(());
+        };
+        if gateway.onlink || addr.is_unicast_link_local() {
+            return Ok(());
+        }
+        // Ours always have a gateway.
+        let ours = self
+            .routes
+            .iter()
+            .map(|(prefix, (_, metric))| (*prefix, *metric, true));
+        let others = self.others.values().map(|route| {
+            let mut nhs = route.nhs.iter();
+            let via_gateway = nhs.any(|nh| matches!(nh.via, Via::Gateway(_)));
+            (route.prefix, route.metric, via_gateway)
+        });
+        let host = IpNetwork::host(gateway.addr);
+        let route = ours
+            .chain(others)
+            .filter(|(prefix, ..)| prefix.contains(&host))
+            .max_by_key(|(prefix, metric, _)| (prefix.prefix_len(), Reverse(*metric)));
+        match route {
+            Some((_, _, true)) => Err(KernelError::Unreachable),
+            _ => Ok(()),
+        }
+    }
+
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
             .retain(|events_tx| events_tx.send(event.clone()));
@@ -302,9 +333,16 @@ impl Kernel for MemoryKernel {
                     return Err(error.clone());
                 }
                 let objects = state.nh_objects.as_ref();
-                if let KernelNextHops::Group(id) = route.nhs {
-                    if !objects.is_some_and(|objects| objects.groups.contains_key(&id)) {
-                        return Err(KernelError::Io(libc::EINVAL));
+                match &route.nhs {
+                    KernelNextHops::Group(id) => {
+                        if !objects.is_some_and(|objects| objects.groups.contains_key(id)) {
+                            return Err(KernelError::Io(libc::EINVAL));
+                        }
+                    }
+                    KernelNextHops::Inline(nhs) => {
+                        for nh in nhs {
+                            state.check_gateway(&nh.gateway)?;
+                        }
                     }
                 }
                 state.route_writes += 1;
@@ -367,6 +405,7 @@ impl Kernel for MemoryKernel {
         if let Some(error) = state.gateway_errors.get(&gateway.addr) {
             return Err(error.clone());
         }
+        state.check_gateway(gateway)?;
         let objects = state.nh_objects.as_mut().ok_or(KernelError::Unsupported)?;
         objects.nhs.insert(id, *gateway);
         Ok(())
