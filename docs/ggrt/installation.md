@@ -78,6 +78,7 @@ sudo ggsh show bgp summary
 - The daemon runs as root, to listen on port 179 and to change the kernel's routes. Only root can use its socket, so ggsh needs `sudo`.
 - `ggrtd` is the only daemon you need. If you only want BGP, you can run `ggbgpd` instead, with the same `ggrt.conf`. Don't run both.
 - Logs are JSON, one message per line: `journalctl -u ggrtd`. Set how much is logged with [`log-level`](../bgp/configuration.md#server-settings).
+- If logs can't be written, for example because the disk is full, those log lines are lost and the daemon keeps routing.
 
 Next, [add a peer](../bgp/configuration.md#peer-block).
 
