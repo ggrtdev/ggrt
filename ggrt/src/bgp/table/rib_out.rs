@@ -21,10 +21,19 @@ use std::slice;
 use std::sync::Arc;
 
 /// A path we sent.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SentPath {
     path_id: Option<PathId>,
     attrs: Interned<PathAttrs>,
+}
+
+impl From<&Path> for SentPath {
+    fn from(path: &Path) -> Self {
+        SentPath {
+            path_id: path.local_path_id,
+            attrs: path.attrs.clone(),
+        }
+    }
 }
 
 /// The paths sent for one route. Most routes have one.
@@ -92,10 +101,7 @@ impl AdjRibOut {
     /// Record a sent path, in place of a sent path with the same local
     /// path ID.
     pub fn insert_path(&mut self, key: RouteKey, path: &Path) {
-        let sent = SentPath {
-            path_id: path.local_path_id,
-            attrs: path.attrs.clone(),
-        };
+        let sent = SentPath::from(path);
         match self.paths.get_mut(&key) {
             Some(paths) => paths.insert(sent),
             None => {
@@ -112,6 +118,14 @@ impl AdjRibOut {
         {
             self.paths.remove(key);
         }
+    }
+
+    /// Whether we sent `route`: the same path ID with the same attributes.
+    pub fn contains(&self, route: &RoutePath) -> bool {
+        let sent = SentPath::from(route.path.as_ref());
+        self.paths
+            .get(&route.key)
+            .is_some_and(|paths| paths.as_slice().contains(&sent))
     }
 
     /// Path IDs sent at `key` that are not in `active`.
@@ -236,6 +250,28 @@ mod tests {
         assert_eq!(ids(&rib), vec![Some(PathId::from(2))]);
         rib.remove_path(&key, Some(PathId::from(2)));
         assert!(rib.is_empty());
+    }
+
+    #[test]
+    fn test_contains() {
+        let route = |prefix: &str, path_id: u32, med: u32| {
+            let mut path = Path::clone(&make_path(PathId::from(path_id)));
+            path.update_attrs(|attrs| attrs.med = Some(med));
+            RoutePath::new(route_key_v4(prefix), path)
+        };
+        let mut rib = AdjRibOut::new();
+        let sent = route("10.0.0.0/24", 1, 10);
+        rib.insert_path(sent.key.clone(), &sent.path);
+
+        let cases = [
+            ("same path", route("10.0.0.0/24", 1, 10), true),
+            ("other attributes", route("10.0.0.0/24", 1, 20), false),
+            ("other path ID", route("10.0.0.0/24", 2, 10), false),
+            ("other prefix", route("10.0.1.0/24", 1, 10), false),
+        ];
+        for (name, route, expected) in cases {
+            assert_eq!(rib.contains(&route), expected, "case: {name}");
+        }
     }
 
     #[test]

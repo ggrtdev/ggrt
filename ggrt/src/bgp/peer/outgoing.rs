@@ -354,7 +354,7 @@ fn nh_encodable(batch: &AnnouncementBatch, format: MessageFormat) -> bool {
 /// attributes are too large for that (RFC 4271 Section 9.2) or their next hop
 /// can't be encoded for the peer.
 fn encode_announcements(
-    ctx: &PeerExportContext,
+    peer_addr: IpAddr,
     routes: &[RoutePath],
     format: MessageFormat,
 ) -> EncodedUpdates {
@@ -364,7 +364,7 @@ fn encode_announcements(
     };
     for batch in batch_announcements(routes, &format.add_path) {
         if !nh_encodable(&batch, format) {
-            error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
+            error!(%peer_addr, count = batch.keys.len(),
                    next_hop = %batch.path.nh(),
                    "IPv6 next hop for IPv4 routes not negotiated, not advertising");
             encoded.skip(batch, &format.add_path);
@@ -379,7 +379,7 @@ fn encode_announcements(
             .iter()
             .any(|update| update.len() > MAX_MESSAGE_SIZE as usize)
         {
-            error!(peer_addr = %ctx.peer_addr, count = batch.keys.len(),
+            error!(%peer_addr, count = batch.keys.len(),
                    max_size = MAX_MESSAGE_SIZE,
                    "path attributes exceed maximum UPDATE size, not advertising");
             encoded.skip(batch, &format.add_path);
@@ -390,20 +390,40 @@ fn encode_announcements(
     encoded
 }
 
-fn send_announcements(ctx: &PeerExportContext, updates: Vec<Vec<u8>>, count: usize) {
+/// Send encoded UPDATEs, which announce `count` routes.
+fn send_updates(
+    peer_addr: IpAddr,
+    peer_tx: &mpsc::UnboundedSender<PeerOp>,
+    session_num: SessionNum,
+    updates: Vec<Vec<u8>>,
+    count: usize,
+) {
     let sent = updates.len();
     for update in updates {
-        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
-            session_num: ctx.session_num,
+        if let Err(e) = peer_tx.send(PeerOp::SendUpdate {
+            session_num,
             update,
         }) {
-            error!(peer_addr = %ctx.peer_addr, error = %e, "failed to send UPDATE to peer");
+            error!(%peer_addr, error = %e, "failed to send UPDATE to peer");
             return;
         }
     }
     if sent > 0 {
-        info!(count, updates = sent, peer_addr = %ctx.peer_addr, "propagated routes to peer");
+        info!(count, updates = sent, %peer_addr, "propagated routes to peer");
     }
+}
+
+/// Encode routes into UPDATEs and send them.
+pub fn announce_routes(
+    peer_addr: IpAddr,
+    peer_tx: &mpsc::UnboundedSender<PeerOp>,
+    session_num: SessionNum,
+    routes: &[RoutePath],
+    format: MessageFormat,
+) {
+    let encoded = encode_announcements(peer_addr, routes, format);
+    let count = routes.len() - encoded.skipped.len();
+    send_updates(peer_addr, peer_tx, session_num, encoded.updates, count);
 }
 
 /// Select paths for export to a peer, applying export policy.
@@ -477,6 +497,9 @@ fn build_withdrawals_for_route(
 /// Unified for both ADD-PATH and non-ADD-PATH peers. The only difference is:
 /// - Candidate selection: all paths (ADD-PATH) vs best path only
 /// - Withdrawal NLRIs: path_id included (ADD-PATH) vs omitted
+///
+/// A path that adj-rib-out already holds with the same attributes is not
+/// announced again.
 pub fn propagate_routes_to_peer(
     ctx: &PeerExportContext,
     delta: &RouteDelta,
@@ -504,9 +527,11 @@ pub fn propagate_routes_to_peer(
             .collect();
         let announcements: Vec<RoutePath> = selected
             .iter()
-            .flat_map(|(_, export_paths)| export_paths.iter().cloned())
+            .flat_map(|(_, export_paths)| export_paths.iter())
+            .filter(|route| !adj_rib_out.contains(route))
+            .cloned()
             .collect();
-        let encoded = encode_announcements(ctx, &announcements, ctx.send_format);
+        let encoded = encode_announcements(ctx.peer_addr, &announcements, ctx.send_format);
 
         let mut withdrawals: Vec<Withdrawal> = Vec::new();
         for (route_key, mut export_paths) in selected {
@@ -535,7 +560,13 @@ pub fn propagate_routes_to_peer(
 
         send_withdrawals(ctx, withdrawals, ctx.send_format);
         let count = announcements.len() - encoded.skipped.len();
-        send_announcements(ctx, encoded.updates, count);
+        send_updates(
+            ctx.peer_addr,
+            ctx.peer_tx,
+            ctx.session_num,
+            encoded.updates,
+            count,
+        );
     }
 }
 
@@ -786,7 +817,7 @@ pub(crate) mod tests {
             tunnel_encap_send: false,
         };
         let filtered = compute_routes_for_peer(&routes, &ctx);
-        let encoded = encode_announcements(&ctx, &filtered, ctx.send_format);
+        let encoded = encode_announcements(ctx.peer_addr, &filtered, ctx.send_format);
 
         assert!(encoded.updates.is_empty());
         assert_eq!(
@@ -828,7 +859,7 @@ pub(crate) mod tests {
                 },
                 ..ctx.send_format
             };
-            let encoded = encode_announcements(&ctx, &routes, format);
+            let encoded = encode_announcements(ctx.peer_addr, &routes, format);
             assert_eq!(!encoded.updates.is_empty(), expected, "{name}");
             assert_eq!(encoded.skipped.is_empty(), expected, "{name}");
         }

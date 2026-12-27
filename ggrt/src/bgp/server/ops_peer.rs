@@ -368,7 +368,7 @@ impl BgpServer {
         negotiated_afi_safis.retain(|afi_safi| !self.restart_mgr.is_deferred(afi_safi));
         for afi_safi in &negotiated_afi_safis {
             let start = Instant::now();
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
             self.telemetry.metric(
                 metrics::INITIAL_ADVERTISEMENT_MILLISECONDS,
                 start.elapsed().as_millis() as u64,
