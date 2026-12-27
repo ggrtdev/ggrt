@@ -16,9 +16,11 @@ use super::krib::forwarding_nh;
 use super::{bmp_route_format, BgpServer, BmpOp, LocalNextHops};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::outgoing::{
-    batch_announcements, propagate_routes_to_peer, PeerExportContext,
+    announce_routes, batch_announcements, propagate_routes_to_peer, PeerExportContext,
 };
-use crate::bgp::table::{split_withdrawals, Path, RouteDelta, RouteKey, RoutePath, Withdrawal};
+use crate::bgp::table::{
+    split_withdrawals, Path, Route, RouteDelta, RouteKey, RoutePath, Withdrawal,
+};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
@@ -141,9 +143,10 @@ impl BgpServer {
         }
     }
 
-    pub(super) fn resend_routes_to_peer(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
+    /// Send the peer the routes of a family that its Adj-RIB-Out doesn't hold.
+    pub(super) fn send_routes_to_peer(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
         let Some(peer_info) = self.peers.get(&peer_ip) else {
-            warn!(%peer_ip, "resend routes for unknown peer");
+            warn!(%peer_ip, "send routes to unknown peer");
             return;
         };
 
@@ -194,7 +197,7 @@ impl BgpServer {
         };
 
         let Some(peer_cfg) = self.config.find_peer(peer_ip) else {
-            warn!(%peer_ip, "resend routes: peer config missing");
+            warn!(%peer_ip, "send routes: peer config missing");
             return;
         };
         let ctx = PeerExportContext {
@@ -232,7 +235,35 @@ impl BgpServer {
         let (loc_rib, adj_rib_out) = self.rib.export_tables(peer_ip);
         propagate_routes_to_peer(&ctx, &delta, &loc_rib, adj_rib_out);
 
-        info!(%peer_ip, ?afi, "resent routes to peer");
+        info!(%peer_ip, ?afi, "sent routes to peer");
+    }
+
+    /// Send the peer its Adj-RIB-Out of a family again (RFC 2918 Section 4).
+    pub(super) fn resend_routes_to_peer(&self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
+        let Some(peer) = self.peers.get(&peer_ip) else {
+            return;
+        };
+        let (Some(conn), Some(adj_rib_out)) = (peer.established_conn(), self.rib.adj_out(peer_ip))
+        else {
+            return;
+        };
+        let routes: Vec<RoutePath> = adj_rib_out
+            .get_routes(Some(AfiSafi::new(afi, safi)))
+            .into_iter()
+            .flat_map(|Route { key, paths }| {
+                paths.into_iter().map(move |path| RoutePath {
+                    key: key.clone(),
+                    path,
+                })
+            })
+            .collect();
+        announce_routes(
+            peer_ip,
+            &peer.peer_tx,
+            conn.session_num,
+            &routes,
+            conn.send_format(),
+        );
     }
 
     pub(super) fn send_bmp_route_monitoring(

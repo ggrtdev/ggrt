@@ -223,7 +223,7 @@ impl BgpServer {
             if !capabilities.is_some_and(|caps| caps.supports_afi_safi(&afi_safi)) {
                 continue;
             }
-            self.resend_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
+            self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
             if let Some(peer) = self.peers.get(&peer_ip) {
                 let _ = peer.peer_tx.send(PeerOp::LocalRibSent {
                     session_num: peer.conn.session_num,

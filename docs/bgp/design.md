@@ -171,8 +171,8 @@ flowchart TD
 5. It goes into the Loc-RIB, and the route's paths are ranked again.
 6. If the best path changed, krib gets the new one, and each peer's export
    policy decides what to send it. Its Adj-RIB-Out records what was sent, so we
-   know what to withdraw later. Peers with [ADD-PATH](add-path.md) are sent
-   every path that changed, not only the best.
+   know what to withdraw later and don't send the same path again. Peers with
+   [ADD-PATH](add-path.md) are sent every path that changed, not only the best.
 
 ### Why keep the Adj-RIB-In
 

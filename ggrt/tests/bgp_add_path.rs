@@ -19,7 +19,9 @@ use ggrt::bgp::grpc::proto::{
     remove_route_request, route, AddPathSendMode, AfiSafiConfig, BgpState, ListRoutesRequest,
     Origin, RemoveRouteRequest, ResetType, RibType, Route, SessionConfig,
 };
+use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg::Message;
+use ggrt::bgp::wire::msg_update_types::PathId;
 use std::net::Ipv4Addr;
 
 /// ADD-PATH config: send all paths + receive path IDs
@@ -1000,4 +1002,83 @@ async fn test_addpath_ibgp() {
         }],
     )])
     .await;
+}
+
+/// When one path of a prefix changes, an ADD-PATH peer is sent that path only.
+///
+///   FakePeer source --[iBGP, 2 paths]--> Server --[eBGP + ADD-PATH send]--> FakePeer sink
+#[tokio::test]
+async fn test_addpath_send_skips_unchanged_paths() {
+    let (server, mut source) =
+        setup_fakepeer_addpath(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), None).await;
+
+    let mut sink = FakePeer::new("127.0.0.3:0", 65002).await;
+    server
+        .client
+        .add_peer(
+            "127.0.0.3".to_string(),
+            Some(SessionConfig {
+                port: Some(sink.port() as u32),
+                add_path_send: Some(AddPathSendMode::AddPathSendAll.into()),
+                min_route_advertisement_interval_secs: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    apply_export_accept_all(&server, "127.0.0.3").await;
+    sink.accept_and_handshake(
+        65002,
+        Ipv4Addr::new(3, 3, 3, 3),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_capability_4byte_asn(65002),
+            build_addpath_capability_ipv4_unicast(),
+        ]),
+    )
+    .await;
+
+    let path_update = |path_id: u32, comm: u32, prefix: &[u8]| {
+        build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_empty(),
+                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_local_pref(100),
+                &attr_comms(&[comm]),
+            ],
+            &addpath_nlri(path_id, prefix),
+            None,
+        )
+    };
+    let prefix = &[24, 10, 0, 0];
+    let marker = &[24, 10, 0, 1];
+
+    source.send_raw(&path_update(1, 1, prefix)).await;
+    expect_path(&mut sink, "10.0.0.0/24", 1).await;
+    source.send_raw(&path_update(2, 2, prefix)).await;
+    let changed_id = expect_path(&mut sink, "10.0.0.0/24", 2).await;
+
+    for comm in 3..6 {
+        source.send_raw(&path_update(2, comm, prefix)).await;
+        let path_id = expect_path(&mut sink, "10.0.0.0/24", comm).await;
+        assert_eq!(path_id, changed_id);
+    }
+
+    // Nothing but the marker follows the last change or an identical path.
+    source.send_raw(&path_update(1, 1, prefix)).await;
+    source.send_raw(&path_update(1, 9, marker)).await;
+    expect_path(&mut sink, "10.0.1.0/24", 9).await;
+}
+
+/// The next UPDATE `sink` gets must announce one path of `prefix`, with
+/// community `comm`. Returns its path ID.
+async fn expect_path(sink: &mut FakePeer, prefix: &str, comm: u32) -> PathId {
+    let update = sink.read_update().await;
+    let nlri_list = update.nlri_list();
+    assert_eq!(nlri_list.len(), 1, "{nlri_list:?}");
+    assert_eq!(nlri_list[0].prefix.to_string(), prefix);
+    assert_eq!(update.comms(), Some(vec![Community(comm)]));
+    nlri_list[0].path_id.unwrap()
 }
