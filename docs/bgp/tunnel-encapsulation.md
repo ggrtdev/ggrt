@@ -1,6 +1,8 @@
 ---
 title: Tunnel Encapsulation
-weight: 4
+weight: 11
+sidebar:
+  group: Features
 ---
 
 A route can say how to reach its destination through a tunnel: "send
@@ -152,9 +154,6 @@ policy to-edge {
 originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
 ```
 
-Each `tunnel <type>` block takes a type from the table at the top. See
-[Policy](policy.md#defined-sets) for the parameters each type takes.
-
 `set tunnel-encap` replaces the route's tunnels. A tunnel with only an
 endpoint of `next-hop` is sent as the Encapsulation extended community, as
 RFC 9012 Section 4.1 requires. See
@@ -163,3 +162,25 @@ RFC 9012 Section 4.1 requires. See
 `endpoint next-hop` follows the next hop as it is sent: with
 `next-hop-self`, the tunnel ends at this router. ggrt doesn't rewrite
 endpoints.
+
+### Tunnel sets
+
+A `tunnel-set` lists the tunnels that `set tunnel-encap` in a policy and `originate` attach. Each `tunnel <type>` block names a tunnel type (`ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`) and takes:
+
+| Line | Tunnel types | Description |
+|---|---|---|
+| `endpoint <addr\|next-hop>` | all | Required. Tunnel egress endpoint. |
+| `color <N>` | all | Color, may repeat. |
+| `protocol <ipv4\|ipv6\|mpls>` | all | Allowed payload, may repeat. IP-in-IP takes only `ipv4` and `ipv6`, MPLS-in-GRE and MPLS-in-UDP only `mpls`. |
+| `ds <N>` | all | DS byte of the outer IP header. |
+| `vn-id <N>` | VXLAN, NVGRE | VNI or VSID, up to 24 bits. |
+| `mac <aa:bb:cc:dd:ee:ff>` | VXLAN, NVGRE | Inner destination MAC address. |
+| `label-handling <payload\|vn-id>` | VXLAN, NVGRE | Where the route's MPLS label goes. |
+| `session-id <N>` | L2TPv3 | Not 0. |
+| `cookie <0x...>` | L2TPv3 | Up to 8 bytes. Needs `session-id`. |
+| `key <N>` | GRE, MPLS-in-GRE | GRE key. |
+| `udp-port <N>` | VXLAN, MPLS-in-UDP | UDP destination port. |
+| `label <N>` | all | MPLS label to push, may repeat, topmost first. |
+| `label-index <N>`, `srgb <first>-<last>` | all | Prefix-SID label index and SRGB ranges. `srgb` may repeat. |
+
+A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.

@@ -1,11 +1,11 @@
 ---
 title: Metrics
-weight: 5
+weight: 7
 ---
 
 ## Overview
 
-ggbgpd emits operational metrics through pluggable sinks. The same set of
+The daemon emits operational metrics through pluggable sinks. The same set of
 metrics is rendered in three formats:
 
 - **JSON** - one self-contained JSON line per metric, for platform-side

@@ -75,12 +75,14 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
 and `contributing`. Each `_index.md` is only an index: one line and links.
 
 - [docs/ggrt/](docs/ggrt/_index.md) - what all protocols share:
-  configuration file, ggsh, metrics, Rust library, and
-  [architecture](docs/ggrt/architecture.md).
+  installation, configuration file, ggsh, gRPC API, metrics, embedding in Rust, and
+  [design](docs/ggrt/design.md).
 - [docs/bgp/](docs/bgp/_index.md) - BGP
-  [configuration](docs/bgp/configuration.md), [policy](docs/bgp/policy.md)
-  and [architecture](docs/bgp/architecture.md): server and peer tasks, FSM,
-  collisions, RIB and ADD-PATH, BMP.
+  [configuration](docs/bgp/configuration.md), [policy](docs/bgp/policy.md),
+  [design](docs/bgp/design.md) (server and peer tasks, tables, how a route
+  flows), and a page per feature: [sessions](docs/bgp/sessions.md) (FSM,
+  collisions), [graceful restart](docs/bgp/graceful-restart.md), ADD-PATH,
+  next hop, RPKI, BMP, BGP-LS and tunnels.
 - [docs/krib/](docs/krib/_index.md) - krib
   [configuration](docs/krib/configuration.md), and its specs:
   [design](docs/krib/design.md) (kernel installs, interfaces, the rib, next

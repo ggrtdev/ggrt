@@ -1,6 +1,6 @@
 ---
-title: Rust Library
-weight: 6
+title: Embed in Rust
+weight: 8
 ---
 
 The `ggrt` crate runs BGP inside your own program. There is no daemon, config file or gRPC: you start a server and manage it with typed calls.

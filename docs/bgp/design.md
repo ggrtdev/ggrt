@@ -1,0 +1,219 @@
+---
+title: Design
+weight: 1
+---
+
+This page is about how BGP works inside `ggrtd`. `ggbgpd` runs the same BGP.
+For how it fits with krib and the daemons, see
+[ggrt Design](../ggrt/design.md). Each feature has its own page, listed
+under [BGP](_index.md).
+
+## Tasks and channels
+
+The server task holds all of BGP's routes, policies and config. BGP's other tasks
+send it messages. The BGP box has all of BGP's tasks:
+
+```mermaid
+flowchart TD
+  ggsh["ggsh"] <-->|gRPC| grpc
+  subgraph bgp["BGP"]
+    grpc["gRPC service"] -->|MgmtOp| server["server task: routes, policies, config"]
+    server -->|PeerOp| peer["peer tasks, one per peer"]
+    peer -->|ServerOp| server
+    server -->|BmpOp| bmp["BMP tasks, one per collector"]
+    server -->|RpkiOp| rtr["RPKI manager task"]
+    rtr -->|"ServerOp: VRP changes"| server
+  end
+  peer <-->|TCP| remote["peers"]
+  bmp -->|TCP| collectors["BMP collectors"]
+  rtr <-->|RTR| caches["RPKI caches"]
+  server -->|"KribOp: best routes"| krib["krib"]
+  krib -->|"KribEvent: next hop states"| server
+```
+
+krib is outside the box because it isn't part of BGP: it has its own task and its
+own routes, and BGP only exchanges messages with it. It does run in the same
+process. See [krib Design](../krib/design.md).
+
+| Channel | From | To | Carries |
+|---|---|---|---|
+| `MgmtOp` | gRPC, library users | server | Requests: add a peer, show routes, commit a config. At most 100 wait, then the sender waits. |
+| `ServerOp` | peer, BMP, RPKI and Prometheus tasks, timers | server | Received routes, session changes, expired timers, VRP changes, and requests for statistics. |
+| `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
+| `KribOp` | server | krib | Best routes, and next hops to track. |
+| `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
+| `BmpOp` | server | every BMP task | Peer Up, Peer Down and received routes. |
+| `RpkiOp` | server | RPKI manager | Caches to add and remove, and requests for their state. |
+| Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. Lists of routes and peers are streamed. |
+
+- **The server** decides which routes are best and what each peer is sent. It is
+  a single task, so it needs no locks. It runs on its own thread, so sessions
+  stay up while it works through a large table.
+- **A peer task** runs one BGP session: connecting, the OPEN handshake,
+  keepalives, and reading and writing messages. It holds no routes. It lives as
+  long as the peer is configured and reconnects after failures. See
+  [Peer Sessions](sessions.md).
+- The server accepts all incoming connections, and hands each to the task of
+  the peer it comes from.
+- All channels but `MgmtOp` are unbounded, so sending never waits. What keeps a
+  fast peer from filling up `ServerOp` is a limit on its route updates, see
+  below.
+
+### Inside a peer task
+
+Each TCP connection has its own read and write tasks, so a slow socket doesn't
+hold up keepalives and timers:
+
+```mermaid
+flowchart LR
+  subgraph conn["one TCP connection"]
+    read["read task"]
+    write["write task"]
+  end
+  socket["TCP socket"] --> read
+  read -->|"messages, at most 16 wait"| peer["peer task: FSM, timers"]
+  peer -->|"messages to send"| write
+  write --> socket
+  peer -->|"ServerOp: routes, at most 4 updates"| server["server task"]
+  server -->|"PeerOp: UPDATEs"| peer
+```
+
+- **A peer that sends too fast.** Each peer has 4 route update permits. Every
+  batch of routes it sends to the server takes one, and gives it back once the
+  server has handled it. With no permit free, the peer task stops reading its
+  connection, so TCP flow control slows the peer down, and other peers' routes
+  wait behind at most 4 of its updates. Keepalives and timers keep running, and
+  messages left unread still count as received for the hold timer.
+- **A NOTIFICATION** drops the messages still waiting and goes out next. We keep
+  trying to send it for 10 seconds, even after the session is closed.
+
+## Routes
+
+### Terms
+
+- A **prefix** is a block of addresses, like `10.0.0.0/24`.
+- A **path** is one way to reach a prefix: who sent it and its attributes
+  (AS path, next hop, MED, ...).
+- A **route** is a prefix and all the paths we know for it.
+
+A peer usually sends one path per prefix. With ADD-PATH it can send
+several.
+
+### The tables
+
+BGP has three kinds of table (RFC 4271 Section 3.2):
+
+- **Adj-RIB-In**, one per peer: what the peer sent us, as it sent it.
+- **Loc-RIB**, one: every path from every peer that passed import policy,
+  plus our own routes. Each route keeps its best path first.
+- **Adj-RIB-Out**, one per peer: what we sent that peer.
+
+Say A and B both send `10.0.0.0/24`, A also sends `10.0.1.0/24`, which import
+policy rejects, and we pass routes on to C:
+
+```mermaid
+flowchart LR
+  subgraph table["route table, one per address family"]
+    subgraph r1["10.0.0.0/24"]
+      in1["received: path from A, path from B"]
+      loc1["accepted: path from A (best), path from B"]
+    end
+    subgraph r2["10.0.1.0/24"]
+      in2["received: path from A"]
+      loc2["accepted: none"]
+    end
+  end
+  subgraph out["C's Adj-RIB-Out"]
+    out1["10.0.0.0/24: path from A"]
+  end
+  in1 -->|import| loc1
+  in2 -->|rejected| loc2
+  loc1 -->|export| out1
+```
+
+- We keep one route table per address family. The Adj-RIBs-In and the Loc-RIB
+  are views of it: all `received` paths from A are A's Adj-RIB-In, and all
+  `accepted` paths are the Loc-RIB.
+- IPv4 and IPv6 tables are prefix tries.
+- Each peer's Adj-RIB-Out is a table of its own.
+- Each peer also has an index of the prefixes it sent, so work on one peer's
+  routes costs only as much as that peer's table.
+
+### How a route flows
+
+These are steps inside the server task, not channels:
+
+```mermaid
+flowchart TD
+  from["UPDATE from A"] --> checks{"valid?"}
+  checks -->|"no: treat as withdrawn"| gone["remove A's path"]
+  checks -->|yes| in["A's Adj-RIB-In"]
+  in --> policy{"import policy"}
+  policy -->|"reject: stays only in the Adj-RIB-In"| gone2["not in the Loc-RIB"]
+  policy -->|accept| nh{"next hop reachable?"}
+  nh -->|no| gone2
+  nh -->|yes| loc["Loc-RIB: rank the paths"]
+  loc -->|best path changed| krib["send it to krib"]
+  loc -->|"export policy of C"| out["C's Adj-RIB-Out, UPDATE to C"]
+```
+
+1. A path arrives from A. It is checked for AS path loops, a next hop that is
+   our own address, a wrong first AS and route reflector loops. A path that
+   fails is treated as withdrawn.
+2. It is stored in A's Adj-RIB-In as received.
+3. A's import policy accepts, changes or rejects it. The path's RPKI state is
+   set first, so that the policy can match it.
+4. With `service krib`, we check that its next hop can be reached. If it
+   can't, the path stays in the Adj-RIB-In and isn't used. When the next hop
+   becomes reachable, the path moves on to step 5. We don't wait for krib to
+   send the state of a new next hop: until it does, the peer's old path stays
+   in use.
+5. It goes into the Loc-RIB, and the route's paths are ranked again.
+6. If the best path changed, krib gets the new one, and each peer's export
+   policy decides what to send it. Its Adj-RIB-Out records what was sent, so we
+   know what to withdraw later. Peers with [ADD-PATH](add-path.md) are sent
+   every path that changed, not only the best.
+
+### Why keep the Adj-RIB-In
+
+The Adj-RIB-In holds what a peer sent before import policy changed or rejected
+it. So we can run the import steps again without asking the peer to resend:
+
+```mermaid
+flowchart LR
+  rpki["VRPs changed"] -->|"prefixes under the VRPs"| again["import again from the Adj-RIB-In"]
+  nh["next hop changed"] -->|"prefixes with that next hop"| again
+  policy["peer's import policy changed"] -->|"all of the peer's prefixes"| again
+  again --> loc["Loc-RIB"]
+  loc -->|only what changed| rest["krib and peers"]
+```
+
+We also use it to:
+
+- show what a peer sent (`ggsh`), and send it to a new BMP collector.
+- remember which routes are stale during a
+  [graceful restart](graceful-restart.md) or route refresh.
+
+A peer's accepted paths always come from its received paths: every one of them
+has a received path at the same prefix. Received paths can be more, such as
+paths the import policy rejected.
+
+### Best path
+
+The first rule that tells two paths apart decides (RFC 4271 Section 9.1):
+
+```mermaid
+flowchart TD
+  llgr["not LLGR_STALE"] --> lp["highest LOCAL_PREF"]
+  lp --> aspath["shortest AS_PATH"]
+  aspath --> origin["lowest ORIGIN: igp, egp, incomplete"]
+  origin --> med["lowest MED, same neighbor AS only"]
+  med --> source["our own route, then eBGP, then iBGP"]
+  source --> igp["closest next hop, by IGP metric"]
+  igp --> id["tie breakers, from the lowest BGP ID"]
+```
+
+- MED is only compared between paths from the same neighbor AS, so paths are
+  ranked within each neighbor AS first, then merged.
+- krib tells BGP the IGP metric of each next hop. Without `service krib` we don't
+  know it, so that rule is skipped.

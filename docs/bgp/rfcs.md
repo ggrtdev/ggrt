@@ -1,6 +1,6 @@
 ---
 title: Supported RFCs
-weight: 5
+weight: 14
 ---
 
 - **RFC 1997** - BGP Communities Attribute
@@ -10,16 +10,16 @@ weight: 5
 - **RFC 4360** - BGP Extended Communities Attribute
 - **RFC 4456** - BGP Route Reflection
 - **RFC 4486** - Subcodes for BGP Cease Notification Message
-- **RFC 4724** - Graceful Restart Mechanism for BGP
+- **RFC 4724** - Graceful Restart Mechanism for BGP ([details](graceful-restart.md))
 - **RFC 4760** - Multiprotocol Extensions for BGP-4
 - **RFC 5082** - The Generalized TTL Security Mechanism (GTSM)
 - **RFC 6286** - Autonomous-System-Wide Unique BGP Identifier for BGP-4
 - **RFC 6793** - BGP Support for Four-Octet Autonomous System (AS) Number Space
-- **RFC 6811** - BGP Prefix Origin Validation (RPKI)
+- **RFC 6811** - BGP Prefix Origin Validation (RPKI) ([details](rpki.md))
 - **RFC 7313** - Enhanced Route Refresh Capability for BGP-4
 - **RFC 7606** - Revised Error Handling for BGP UPDATE Messages
-- **RFC 7854** - BGP Monitoring Protocol (BMP)
-- **RFC 7911** - Advertisement of Multiple Paths in BGP (ADD-PATH)
+- **RFC 7854** - BGP Monitoring Protocol (BMP) ([details](bmp.md))
+- **RFC 7911** - Advertisement of Multiple Paths in BGP (ADD-PATH) ([details](add-path.md))
 - **RFC 7947** - Internet Exchange BGP Route Server
 - **RFC 8092** - BGP Large Communities Attribute
 - **RFC 8097** - BGP Prefix Origin Validation State Extended Community
@@ -28,5 +28,5 @@ weight: 5
 - **RFC 8326** - Graceful BGP Session Shutdown
 - **RFC 8950** - Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop
 - **RFC 9012** - The BGP Tunnel Encapsulation Attribute ([details](tunnel-encapsulation.md))
-- **RFC 9494** - Long-Lived Graceful Restart for BGP
-- **RFC 9552** - Distribution of Link-State and Traffic Engineering Information Using BGP
+- **RFC 9494** - Long-Lived Graceful Restart for BGP ([details](graceful-restart.md))
+- **RFC 9552** - Distribution of Link-State and Traffic Engineering Information Using BGP ([details](bgp-ls.md))

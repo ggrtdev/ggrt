@@ -5,8 +5,17 @@ weight: 2
 
 All BGP settings go inside `service bgp { ... }` in `ggrt.conf`. For the
 file itself and its syntax, see [Configuration](../ggrt/configuration.md).
-Policies and sets are in [Policy](policy.md), and the `telemetry` block in
-[Metrics](../ggrt/metrics.md#configuration).
+These blocks have their own pages:
+
+| Block | Page |
+|---|---|
+| `policy`, `prefix-list` and other sets | [Policy](policy.md) |
+| `tunnel-set` | [Tunnel Encapsulation](tunnel-encapsulation.md#tunnel-sets) |
+| `graceful-restart`, `llgr` | [Graceful Restart](graceful-restart.md#configuration) |
+| `rpki-cache` | [RPKI](rpki.md#configuration) |
+| `bmp-server` | [BMP](bmp.md) |
+| `bgp-ls`, `originate-ls` | [BGP-LS](bgp-ls.md) |
+| `telemetry` | [Metrics](../ggrt/metrics.md#configuration) |
 
 ## Server Settings
 
@@ -30,8 +39,6 @@ service bgp {
   }
 }
 ```
-
-`selection-deferral-time` is the Selection_Deferral_Timer of RFC 4724. It matters only with `service krib`, when we start and our routes from before are still in the kernel. See [Restarting](architecture.md#restarting).
 
 `listen-addr` is only where we accept connections. A `listen-addr` of `[::]` accepts both IPv4 and IPv6 peers. To set the source IP of the connections we open, use `local-addr` on the peer.
 
@@ -115,13 +122,9 @@ To peer with an IPv6 link-local address, add the interface it is on after a `%`,
 | `min-route-advertisement-interval-secs` | u64 | MRAI. |
 | `allow-automatic-stop` | bool | FSM `AutomaticStop` enabled. |
 | `send-notification-without-open` | bool | Send NOTIFICATION before OPEN. |
-| `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911), for IPv4 and IPv6. |
+| `add-path-receive` | bool | Accept multiple paths per prefix (RFC 7911), for IPv4 and IPv6. See [ADD-PATH](add-path.md). |
 | `max-prefix` | `<N> [action terminate\|discard]` | Prefix limit for families without their own. |
 | `add-path-send` | `all\|disabled` | ADD-PATH send mode for families without their own. |
-
-`graceful-restart { ... }` in a peer sets Graceful Restart (RFC 4724): `enabled` (default `true`) and `restart-time` in seconds (default 120, at most 4095).
-
-`llgr { ... }` sets Long-Lived Graceful Restart (RFC 9494): `enabled` (default `true`), `stale-time` in seconds, and one `family <afi> <safi>` line per family. LLGR needs Graceful Restart. An `llgr` block in `service bgp` applies to every peer without its own.
 
 Some changes to a peer reset its session, see [Commit Constraints](../ggrt/ggsh.md#commit-constraints).
 
@@ -142,8 +145,6 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 | `add-path-send disabled` | Send only the best path (default). |
 
 `max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
-
-For BGP-LS, enable `family ls link-state` on the peer.
 
 ## Originate
 
@@ -176,102 +177,7 @@ After `nexthop`, a line can set any of these path attributes:
 | `cluster-list` | Comma-separated IPv4 addresses |
 | `tunnel-encap` | Name of a `tunnel-set`, whose tunnels are attached (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
 
-AddRoute and RemoveRoute change these lines: an added route is saved as an `originate` line (replacing the line for the same prefix), and a removed one loses its line, so routes added through the API survive a restart. BGP-LS routes are saved the same way as `originate-ls` blocks, see [BGP-LS](#bgp-ls).
-
-## RPKI Cache
-
-Connect to RPKI-to-Router (RTR) caches for origin validation (RFC 6811, RFC 8210):
-
-```
-rpki-cache 10.0.0.2:323 {
-  preference 0
-  transport tcp
-  retry-interval 600
-  refresh-interval 3600
-  expire-interval 7200
-}
-
-rpki-cache rpki-cache.example.com:22 {
-  preference 1
-  transport ssh
-  ssh-username rpki
-  ssh-private-key-file /etc/ggrt/rpki.key
-  ssh-known-hosts-file /etc/ggrt/known_hosts
-}
-```
-
-Caches are organized into preference tiers. ggbgpd uses the lowest tier that has a cache with current data. While no cache in a tier has data (its caches are down, silent, have no data yet, or their data expired), the next tier runs too. Once a better tier has data, worse tiers are stopped. Per-peer `send-rpki-community true` attaches the validation result to outbound routes.
-
-If a cache doesn't answer a query, or an SSH login, within `retry-interval` seconds, ggbgpd drops the connection and reconnects.
-
-## BMP Server
-
-Stream BGP events to an external BMP collector (RFC 7854):
-
-```
-bmp-server 127.0.0.1:11019 {
-  statistics-timeout 60
-}
-```
-
-`statistics-timeout 0` disables the periodic statistics report.
-
-## BGP-LS
-
-RFC 9552 BGP Link-State carries IGP topology information over BGP. Enable AF on each peer with `family ls link-state` and configure the global block:
-
-```
-bgp-ls {
-  instance-id 1
-  max-ls-entries 100000
-}
-```
-
-`instance-id` is the Identifier of the BGP-LS routes we originate. `max-ls-entries` caps the BGP-LS routes we keep (default 0, no limit).
-
-### Originate BGP-LS routes
-
-An `originate-ls` block originates one BGP-LS route. The type is `node`, `link`, `prefix-v4` or `prefix-v6`:
-
-```
-originate-ls link {
-  protocol ospfv2
-  nexthop 10.0.0.1
-  local-node {
-    as 65001
-    igp-router-id 0x0a000001
-  }
-  remote-node {
-    as 65001
-    igp-router-id 0x0a000002
-  }
-  link {
-    local-id 1
-    remote-id 2
-    ipv4-interface 10.0.0.1
-    ipv4-neighbor 10.0.0.2
-  }
-  attribute {
-    igp-metric 10
-    max-bandwidth 125000000
-    srlg 1,2
-    tlv 1099 0x0a0b
-  }
-}
-```
-
-| Line or block | Value |
-|---|---|
-| `protocol` | Required. `isis-l1`, `isis-l2`, `ospfv2`, `direct`, `static`, `ospfv3` or a number |
-| `nexthop`, `link-local` | Next hop, `0.0.0.0` when left out. `link-local` as for `originate` |
-| `local-node`, `remote-node` | `as`, `bgp-ls-id`, `ospf-area-id`, `igp-router-id` (hex). `remote-node` is for links only |
-| `link` | Links only. `local-id` and `remote-id` (together), `ipv4-interface`, `ipv4-neighbor`, `ipv6-interface`, `ipv6-neighbor`, `multi-topology-id` |
-| `prefix` | Prefixes only. `multi-topology-id`, `ospf-route-type`, `ip-reachability` (e.g. `10.1.0.0/16`) |
-| `attribute` | The BGP-LS attribute, one TLV per line, in order. Leave the block out to send no attribute |
-
-The `attribute` block takes the node, link and prefix attributes of RFC 9552 Section 5.3: `node-flags`, `node-opaque`, `node-name`, `isis-area-id`, `local-ipv4-router-id`, `local-ipv6-router-id`, `remote-ipv4-router-id`, `remote-ipv6-router-id`, `admin-group`, `max-bandwidth`, `max-reservable-bandwidth`, `unreserved-bandwidth` (8 values), `te-default-metric`, `link-protection`, `mpls-protocol-mask`, `igp-metric`, `srlg`, `link-opaque`, `link-name`, `igp-flags`, `route-tag`, `extended-route-tag`, `prefix-metric`, `ospf-forwarding-address` and `prefix-opaque`. Bandwidths are in bytes per second. Lists are comma-separated, and opaque values and router IDs are hex (`0x...`).
-
-The sub-blocks also take `tlv <type> <hex>` lines, for TLVs without a keyword.
+AddRoute and RemoveRoute change these lines: an added route is saved as an `originate` line (replacing the line for the same prefix), and a removed one loses its line, so routes added through the API survive a restart. BGP-LS routes are saved the same way as `originate-ls` blocks, see [BGP-LS](bgp-ls.md#originate-bgp-ls-routes).
 
 ## Complete Example
 
