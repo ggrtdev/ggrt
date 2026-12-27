@@ -210,10 +210,13 @@ flowchart TD
   origin --> med["lowest MED, same neighbor AS only"]
   med --> source["our own route, then eBGP, then iBGP"]
   source --> igp["closest next hop, by IGP metric"]
-  igp --> id["tie breakers, from the lowest BGP ID"]
+  igp --> id["tie breakers, from the lowest BGP ID to the lowest peer address"]
 ```
 
 - MED is only compared between paths from the same neighbor AS, so paths are
   ranked within each neighbor AS first, then merged.
+- Two sessions to the same router over two links have the same BGP ID. If the
+  router is 10.0.1.1 on one link and 10.0.2.1 on the other, the path from
+  10.0.1.1 wins.
 - krib tells BGP the IGP metric of each next hop. Without `service krib` we don't
   know it, so that rule is skipped.

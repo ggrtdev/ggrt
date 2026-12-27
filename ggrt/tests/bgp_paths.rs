@@ -2195,6 +2195,7 @@ async fn test_best_path_selection() {
     // Each case uses a unique prefix so all cases coexist without interference.
     //
     // s1: router_id=1.1.1.1, s2: router_id=2.2.2.2, s3: router_id=3.3.3.3
+    // s4: router_id=1.1.1.1, peers only with s3
     let [server1, server2, server3] = mesh_servers(
         [
             start_test_server(test_config(65001, 1)).await,
@@ -2204,6 +2205,14 @@ async fn test_best_path_selection() {
         PeerConfig::default(),
     )
     .await;
+    let server4 = start_test_server(bgp_config(
+        65001,
+        "127.0.0.4:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    peer_servers(&server4, &server3).await;
 
     struct Case {
         name: &'static str,
@@ -2405,7 +2414,47 @@ async fn test_best_path_selection() {
             s2_cluster_list: vec![],
             s1_wins: false,
         },
+        // Lower peer address wins (s1 and s4 have the same BGP ID)
+        Case {
+            name: "peer_addr",
+            prefix: "10.10.0.0/24",
+            s1_next_hop: "192.168.1.10",
+            s1_origin: Origin::Igp,
+            s1_as_path: vec![],
+            s1_local_pref: Some(100),
+            s1_med: None,
+            s1_communities: vec![],
+            s1_originator_id: None,
+            s1_cluster_list: vec![],
+            s2_next_hop: "192.168.2.10",
+            s2_origin: Origin::Igp,
+            s2_as_path: vec![],
+            s2_local_pref: Some(100),
+            s2_med: None,
+            s2_communities: vec![],
+            s2_originator_id: None,
+            s2_cluster_list: vec![],
+            s1_wins: true,
+        },
     ];
+
+    // Announce from s4 first
+    announce_and_verify_route(
+        &server4,
+        &[&server3],
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.10.0.0/24".to_string(),
+            next_hop: "192.168.4.10".to_string(),
+            local_pref: Some(100),
+            ..Default::default()
+        })),
+        PathParams {
+            as_path: vec![],
+            next_hop: "192.168.4.10".to_string(),
+            ..PathParams::from_peer(&server4)
+        },
+    )
+    .await;
 
     // Announce all routes from s1, then all from s2
     for case in &cases {
