@@ -32,8 +32,8 @@ use ggrt::krib::{self, KribClient, RouteInstall};
 use std::error::Error;
 use std::ffi::c_char;
 use std::fs;
-use std::future::Future;
-use std::io;
+use std::future::{pending, Future};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process;
@@ -108,10 +108,38 @@ pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), 
         .json()
         .with_current_span(false)
         .with_span_events(FmtSpan::NONE)
+        .with_writer(|| LogWriter {
+            out: io::stdout(),
+            err: io::stderr(),
+        })
         .init();
 
     let runtime = Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(serve(config, grpc_socket, server, krib_body))
+}
+
+/// Writes the log to `out`. A failed write is reported on `err` and not
+/// returned: the logger would print it with eprintln!, which panics when stderr
+/// fails too.
+struct LogWriter<O, E> {
+    out: O,
+    err: E,
+}
+
+impl<O: Write, E: Write> Write for LogWriter<O, E> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Err(e) = self.out.write_all(buf) {
+            let _ = writeln!(self.err, "failed to write log: {e}");
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Err(e) = self.out.flush() {
+            let _ = writeln!(self.err, "failed to flush log: {e}");
+        }
+        Ok(())
+    }
 }
 
 async fn serve(
@@ -161,6 +189,10 @@ async fn serve(
             error!(error = %reason, "gRPC server ended; shutting down");
             Err(format!("gRPC server ended: {reason}").into())
         }
+        _ = bgp_stopped(bgp.as_ref()) => {
+            error!("BGP server ended; shutting down");
+            Err("BGP server ended".into())
+        }
         _ = wait_for_signal(&mut sigterm, &mut sigint) => Ok(()),
     };
 
@@ -206,6 +238,14 @@ async fn serve_grpc(socket: UnixListener, krib: KribGrpcService, bgp: Option<Bgp
     match served {
         Ok(()) => "stopped".to_string(),
         Err(e) => e.to_string(),
+    }
+}
+
+/// Waits until the BGP server is gone. Never returns without BGP.
+async fn bgp_stopped(bgp: Option<&Bgp>) {
+    match bgp {
+        Some(bgp) => bgp.stopped().await,
+        None => pending().await,
     }
 }
 
@@ -295,4 +335,40 @@ async fn start_krib(route_install: RouteInstall) -> Result<KribClient, String> {
     let krib_error = |e| format!("krib: {}", e);
     let kernel = BsdKernel::new().map_err(krib_error)?;
     krib::start(kernel, route_install).await.map_err(krib_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenWriter;
+
+    impl Write for BrokenWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn test_log_writer_failed_write() {
+        let mut err = Vec::new();
+        let mut log = LogWriter {
+            out: BrokenWriter,
+            err: &mut err,
+        };
+        log.write_all(b"line\n").unwrap();
+        let reported = String::from_utf8(err).unwrap();
+        assert!(reported.contains("failed to write log"), "{reported}");
+
+        let mut log = LogWriter {
+            out: BrokenWriter,
+            err: BrokenWriter,
+        };
+        log.write_all(b"line\n").unwrap();
+        log.flush().unwrap();
+    }
 }
