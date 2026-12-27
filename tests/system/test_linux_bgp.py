@@ -151,6 +151,26 @@ def test_tunnels_with_same_address(topo: Topo) -> None:
         )
 
 
+def add_loopbacks_and_tunnel(topo: Topo, route_to_r2: str) -> tuple[Router, Router]:
+    """Add r1 and r2 with loopback addresses, and r1's loopback address on gre1 too.
+
+    r1 reaches r2's loopback through `route_to_r2`, a prefix or `default`.
+    """
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2)
+    r1.ip("addr add 172.20.0.1/32 dev lo")
+    r1.ip("addr add fd42:10::1/128 dev lo")
+    r1.ip(f"link add gre1 type gre local {r1.addr} remote 192.0.2.1")
+    r1.ip("addr add 172.20.0.1/32 dev gre1")
+    r1.ip("addr add fd42:30::1/64 dev gre1 nodad")
+    r1.ip("link set gre1 up")
+    r1.ip(f"route add {route_to_r2} via {r2.addr}")
+    r2.ip("addr add 172.20.0.2/32 dev lo")
+    r2.ip(f"route add 172.20.0.1/32 via {r1.addr}")
+    r2.ip(f"route add fd42:10::1/128 via {r1.addr_v6}")
+    return r1, r2
+
+
 def test_loopback_address_also_on_tunnel(topo: Topo) -> None:
     """r1 and r2 peer between loopbacks. r1's loopback address is also on a tunnel:
 
@@ -162,18 +182,7 @@ def test_loopback_address_also_on_tunnel(topo: Topo) -> None:
     r1 sends r2 an IPv6 route with next-hop-self. The next hop must be fd42:10::1.
     r2 has no route to fd42:30::1.
     """
-    r1, r2 = topo.router("r1"), topo.router("r2")
-    topo.add_link(r1, r2)
-    r1.ip("addr add 172.20.0.1/32 dev lo")
-    r1.ip("addr add fd42:10::1/128 dev lo")
-    r1.ip(f"link add gre1 type gre local {r1.addr} remote 192.0.2.1")
-    r1.ip("addr add 172.20.0.1/32 dev gre1")
-    r1.ip("addr add fd42:30::1/64 dev gre1 nodad")
-    r1.ip("link set gre1 up")
-    r1.ip(f"route add 172.20.0.2/32 via {r2.addr}")
-    r2.ip("addr add 172.20.0.2/32 dev lo")
-    r2.ip(f"route add 172.20.0.1/32 via {r1.addr}")
-    r2.ip(f"route add fd42:10::1/128 via {r1.addr_v6}")
+    r1, r2 = add_loopbacks_and_tunnel(topo, "172.20.0.2/32")
 
     prefix = "2001:db8:99::/48"
     family_conf = block("family ipv6 unicast")
@@ -191,6 +200,42 @@ def test_loopback_address_also_on_tunnel(topo: Topo) -> None:
     poll_until(
         lambda: r2.has_our_route(prefix, r1.addr_v6, r2.iface),
         f"r2 did not install {prefix} through r1's loopback",
+    )
+
+
+def test_export_policy_sets_next_hop(topo: Topo) -> None:
+    """r1 and r2 peer between loopbacks. r1's loopback address is also on a tunnel,
+    and r1 has only a default route to r2:
+
+    interface    addresses
+    r1's lo      172.20.0.1, fd42:10::1
+    r1's gre1    172.20.0.1, fd42:30::1
+    r2's lo      172.20.0.2
+
+    r1 can't tell which of its IPv6 addresses r2 can reach, so its export policy
+    sets the next hop fd42:10::1. r2 must install r1's IPv6 route through it.
+    """
+    r1, r2 = add_loopbacks_and_tunnel(topo, "default")
+
+    prefix = "2001:db8:99::/48"
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {prefix} nexthop 2001:db8:ffff::1",
+        block("policy to-r2", block("default", "set next-hop fd42:10::1", "accept")),
+        peer_conf(
+            "r2", "172.20.0.2", "local-addr 172.20.0.1", "next-hop-self true",
+            block("family ipv6 unicast", "export policy to-r2"),
+        ),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2",
+        peer_conf(
+            "r1", "172.20.0.1", "local-addr 172.20.0.2", block("family ipv6 unicast"),
+        ),
+    ))
+    poll_until(
+        lambda: r2.has_our_route(prefix, r1.addr_v6, r2.iface),
+        f"r2 did not install {prefix} with the next hop of r1's policy",
     )
 
 

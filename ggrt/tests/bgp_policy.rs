@@ -34,7 +34,7 @@ use ggrt::bgp::wire::comm_ext::{
     from_encapsulation, from_router_mac, from_rpki_state_comm, from_two_octet_as,
     SUBTYPE_ROUTE_TARGET,
 };
-use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, UpdateMessage};
+use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
 use ggrt::bgp::wire::tunnel::{
     Encapsulation, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType, IP_IN_IP, VXLAN,
 };
@@ -1651,10 +1651,10 @@ async fn test_originate_tunnel_encap() {
     }
 }
 
-/// A peer policy name that isn't defined fails startup and commit, whether
-/// it is mistyped or its policy is removed.
+/// Startup and commit fail if a peer names a policy that isn't defined, or an
+/// import policy with `set next-hop`.
 #[tokio::test]
-async fn test_undefined_peer_policy_rejected() {
+async fn test_invalid_peer_policy_rejected() {
     let config_text = |policy_block: &str, import: &str, export: &str| {
         format!(
             "service bgp {{
@@ -1697,14 +1697,146 @@ async fn test_undefined_peer_policy_rejected() {
             config_text("", "customer", "customer"),
             "customer",
         ),
+        (
+            "import sets next-hop",
+            config_text(
+                "  policy customer {\n    default {\n      set next-hop 10.0.0.1\n    }\n  }",
+                "customer",
+                "customer",
+            ),
+            "import policy 'customer' can't have 'set next-hop'",
+        ),
     ];
-    for (name, text, missing) in cases {
+    for (name, text, message) in cases {
         let config = BgpConfig::from_conf_str(&text).unwrap();
         let err = BgpServer::from_config(config).err().expect(name);
-        assert!(err.to_string().contains(missing), "{name}: {err}");
+        assert!(err.to_string().contains(message), "{name}: {err}");
 
         let status = server.apply_config(text).await.expect_err(name);
-        assert!(status.message().contains(missing), "{name}: {status:?}");
+        assert!(status.message().contains(message), "{name}: {status:?}");
     }
     assert_eq!(server.client.get_config().await.unwrap(), before);
+}
+
+/// Next hop and MED that each kind of peer gets for a route from AS 65001 with
+/// next hop 127.0.0.5 and MED 10, if its export policy has the clause `set`.
+async fn export_with_policy(set: &str) -> [(&'static str, Option<NextHopAddr>, Option<u32>); 4] {
+    // (address, ASN, setting)
+    let peers = [
+        ("127.0.0.6", 65000, "next-hop-self false"),
+        ("127.0.0.7", 65000, "next-hop-self true"),
+        ("127.0.0.8", 65002, "next-hop-self false"),
+        ("127.0.0.9", 65003, "rs-client true"),
+    ];
+    let peer_blocks = peers.map(|(addr, asn, setting)| {
+        format!(
+            "peer to-{addr} {{
+    addr {addr}
+    remote-as {asn}
+    passive true
+    {setting}
+    family ipv4 unicast {{
+      export policy to-peers
+    }}
+  }}"
+        )
+    });
+    let text = format!(
+        "service bgp {{
+  asn 65000
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  policy accept-all {{
+    default accept
+  }}
+  policy to-peers {{
+    default {{
+      {set}
+      accept
+    }}
+  }}
+  peer source {{
+    addr 127.0.0.5
+    remote-as 65001
+    passive true
+    family ipv4 unicast {{
+      import policy accept-all
+    }}
+  }}
+  {}
+}}
+",
+        peer_blocks.join("\n  ")
+    );
+    let server = start_test_server(BgpConfig::from_conf_str(&text).unwrap()).await;
+    let connect = |addr: &'static str, asn| {
+        FakePeer::connect_and_handshake(Some(addr), &server, asn, addr.parse().unwrap(), None)
+    };
+    let mut source = connect("127.0.0.5", 65001).await;
+    source
+        .send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &source.as_path(),
+                &attr_nh(Ipv4Addr::new(127, 0, 0, 5)),
+                &attr_med(10),
+            ],
+            &nlri("10.0.0.0/24", None),
+            None,
+        ))
+        .await;
+    poll_until(
+        || async {
+            let routes = server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await;
+            routes.is_ok_and(|routes| routes.len() == 1)
+        },
+        "Timeout waiting for the route",
+    )
+    .await;
+
+    let mut received = Vec::new();
+    for (addr, asn, _) in peers {
+        let mut peer = connect(addr, asn).await;
+        let update = peer.read_update().await;
+        received.push((addr, update.nh(), update.med()));
+    }
+    received.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn test_export_policy_set_med() {
+    let ours = Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+    let source = Some(NextHopAddr::Ipv4(Ipv4Addr::new(127, 0, 0, 5)));
+
+    // (clause, MED sent to iBGP, next-hop-self, eBGP and rs-client peers)
+    let cases = [
+        ("", [Some(10), Some(10), None, Some(10)]),
+        ("set med 50", [Some(50); 4]),
+        ("set med remove", [None; 4]),
+    ];
+    for (set, [ibgp, next_hop_self, ebgp, rs_client]) in cases {
+        let expected = [
+            ("127.0.0.6", source, ibgp),
+            ("127.0.0.7", ours, next_hop_self),
+            ("127.0.0.8", ours, ebgp),
+            ("127.0.0.9", source, rs_client),
+        ];
+        assert_eq!(export_with_policy(set).await, expected, "{set}");
+    }
+}
+
+#[tokio::test]
+async fn test_export_policy_set_next_hop() {
+    let set = Some(NextHopAddr::Ipv4(Ipv4Addr::new(10, 9, 9, 9)));
+    let expected = [
+        ("127.0.0.6", set, Some(10)),
+        ("127.0.0.7", set, Some(10)),
+        ("127.0.0.8", set, None),
+        ("127.0.0.9", set, Some(10)),
+    ];
+    assert_eq!(export_with_policy("set next-hop 10.9.9.9").await, expected);
 }

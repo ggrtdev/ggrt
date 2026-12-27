@@ -14,7 +14,7 @@
 
 //! Route propagation logic for BGP UPDATE messages
 
-use super::outgoing_attrs::build_export_attrs;
+use super::outgoing_attrs::{build_export_attrs, set_export_defaults};
 use crate::bgp::log::{error, info};
 use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
@@ -271,6 +271,7 @@ fn compute_export_path(
     }
 
     let mut exported = Path::clone(path);
+    set_export_defaults(&mut exported, ctx, route_key);
     let policies = ctx
         .export_policies
         .get(&route_key.afi_safi())
@@ -574,13 +575,14 @@ pub fn propagate_routes_to_peer(
 pub(crate) mod tests {
     use super::super::PendingRoute;
     use super::*;
-    use crate::bgp::policy::stmt::Condition;
+    use crate::bgp::policy::stmt::{Action, Condition};
     use crate::bgp::policy::Policy;
     use crate::bgp::policy::Statement;
     use crate::bgp::table::{ImportDecision, Rib, RouteSource};
     use crate::bgp::test_helpers::ebgp_source;
     use crate::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, Origin};
     use crate::net::Ipv4Net;
+    use std::slice;
     use thin_vec::ThinVec;
 
     pub(crate) fn test_ip(last: u8) -> IpAddr {
@@ -999,6 +1001,80 @@ pub(crate) mod tests {
         // Non-RS client only checks best path (path1) -> rejected
         let result = select_paths_for_export(&route_key, false, &loc_rib, &non_rs_ctx);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_export_policy_next_hop() {
+        let ipv4 = "10.0.0.0/24";
+        let ipv6 = "2001:db8:1::/48";
+        let addr_v4: IpAddr = "10.9.9.9".parse().unwrap();
+        let addr_v6: IpAddr = "fd42::1".parse().unwrap();
+
+        // The session is IPv4, and we have only a link-local IPv6 address.
+        // (name, prefix, extended next hop, `set next-hop`, expected)
+        let cases = [
+            ("IPv6 route, not set", ipv6, false, None, None),
+            (
+                "IPv6 route, IPv6",
+                ipv6,
+                false,
+                Some(addr_v6),
+                Some(addr_v6),
+            ),
+            ("IPv6 route, IPv4", ipv6, false, Some(addr_v4), None),
+            (
+                "IPv4 route, IPv4",
+                ipv4,
+                false,
+                Some(addr_v4),
+                Some(addr_v4),
+            ),
+            ("IPv4 route, IPv6", ipv4, false, Some(addr_v6), None),
+            (
+                "IPv4 route, IPv6 negotiated",
+                ipv4,
+                true,
+                Some(addr_v6),
+                Some(addr_v6),
+            ),
+        ];
+        // (peer ASN, next-hop-self)
+        let peers = [(65000, true), (65001, false)];
+        for (name, prefix, extended_next_hop, set_nh, expected) in cases {
+            let set_nh = set_nh.map(Action::SetNextHop);
+            let statement = set_nh.into_iter().fold(Statement::new(), Statement::then);
+            let policy = Policy::new("test".to_string()).with(statement.accept());
+            let export_policies = test_export_policies(vec![Arc::new(policy)]);
+            let route = RoutePath::new(
+                RouteKey::Prefix(prefix.parse().unwrap()),
+                make_path(
+                    RouteSource::Local,
+                    vec![],
+                    NextHopAddr::Ipv4(Ipv4Addr::UNSPECIFIED),
+                ),
+            );
+            for (peer_asn, next_hop_self) in peers {
+                let mut ctx = PeerExportContext {
+                    export_policies: &export_policies,
+                    local_link_local: Some("fe80::1".parse().unwrap()),
+                    ..make_peer_export_ctx(
+                        Asn::new(65000).unwrap(),
+                        Asn::new(peer_asn).unwrap(),
+                        false,
+                        next_hop_self,
+                        false,
+                    )
+                };
+                if extended_next_hop {
+                    ctx.send_format.extended_next_hop = AfiSafiMask::ALL;
+                }
+                let sent = compute_routes_for_peer(slice::from_ref(&route), &ctx);
+                let next_hops: Vec<NextHopAddr> =
+                    sent.iter().map(|route| *route.path.nh()).collect();
+                let expected: Vec<NextHopAddr> = expected.map(Into::into).into_iter().collect();
+                assert_eq!(next_hops, expected, "{name}, peer AS {peer_asn}");
+            }
+        }
     }
 
     #[test]

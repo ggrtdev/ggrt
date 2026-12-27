@@ -28,6 +28,7 @@ use crate::bgp::wire::ls_nlri::LsProtocolId;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
 use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
+use crate::bgp::wire::utils::is_valid_unicast_ipv4;
 use crate::conf::bgp::{
     ActionsConfig, Asn, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
@@ -287,6 +288,9 @@ impl Statement {
                         .map(MedActionConfig::Set)
                         .or(Some(MedActionConfig::Remove { remove: true }));
                 }
+                Action::SetNextHop(addr) => {
+                    actions.next_hop = Some(*addr);
+                }
                 Action::SetCommunity(op) => match op {
                     CommunityOp::Add(comms) => {
                         actions.community.push(CommunityActionConfig {
@@ -382,6 +386,13 @@ impl Statement {
         }
     }
 
+    /// Whether the statement has `set next-hop`.
+    pub(super) fn sets_next_hop(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, Action::SetNextHop(_)))
+    }
+
     /// Check if all conditions match
     fn matches(&self, route_key: &RouteKey, path: &Path) -> bool {
         // Empty conditions means match everything
@@ -423,6 +434,7 @@ impl Default for Statement {
 pub enum Action {
     SetLocalPref(u32),
     SetMed(Option<u32>),
+    SetNextHop(IpAddr),
     SetCommunity(CommunityOp),
     SetExtCommunity(ExtCommunityOp),
     SetLargeCommunity(LargeCommunityOp),
@@ -442,6 +454,7 @@ impl Action {
             Action::SetRpkiState(_) => {}
             Action::SetLocalPref(value) => attrs.local_pref = Some(*value),
             Action::SetMed(value) => attrs.med = *value,
+            Action::SetNextHop(addr) => attrs.next_hop = (*addr).into(),
             Action::SetCommunity(op) => match op {
                 CommunityOp::Add(to_add) => {
                     for &comm in to_add {
@@ -984,6 +997,20 @@ fn add_conditions(
     Ok(stmt)
 }
 
+/// Whether routers beyond our link can use `addr` as a next hop.
+fn is_valid_nh(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(addr) => is_valid_unicast_ipv4(u32::from(addr)) && !addr.is_loopback(),
+        IpAddr::V6(addr) => {
+            !(addr.is_unspecified()
+                || addr.is_loopback()
+                || addr.is_multicast()
+                || addr.is_unicast_link_local()
+                || addr.to_ipv4_mapped().is_some())
+        }
+    }
+}
+
 /// Add actions to a statement
 fn add_actions(
     mut stmt: Statement,
@@ -1005,6 +1032,14 @@ fn add_actions(
                 stmt = stmt.then(Action::SetMed(None));
             }
         }
+    }
+
+    // Next hop
+    if let Some(addr) = actions.next_hop {
+        if !is_valid_nh(addr) {
+            return Err(format!("invalid next-hop '{}'", addr));
+        }
+        stmt = stmt.then(Action::SetNextHop(addr));
     }
 
     // Community
@@ -1422,6 +1457,35 @@ mod tests {
 
         // Now we can directly compare policies!
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_set_next_hop_config() {
+        // (address, accepted)
+        let cases = [
+            ("10.0.0.1", true),
+            ("fd42::1", true),
+            ("0.0.0.0", false),
+            ("127.0.0.1", false),
+            ("224.0.0.1", false),
+            ("255.255.255.255", false),
+            ("::", false),
+            ("::1", false),
+            ("ff02::1", false),
+            ("fe80::1", false),
+            ("::ffff:10.0.0.1", false),
+        ];
+        for (addr, accepted) in cases {
+            let config = StatementConfig::from(ActionsConfig {
+                next_hop: Some(addr.parse().unwrap()),
+                ..Default::default()
+            });
+            let statement = build_statement(&config, &DefinedSets::default());
+            assert_eq!(statement.is_ok(), accepted, "{addr}");
+            if let Ok(statement) = statement {
+                assert_eq!(statement.to_config(), config, "{addr}");
+            }
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::conf::lang::{
 };
 use crate::conf::lang_bgp::{check_once, expect_arg, open_block, quote_word, quoted};
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 /// `policy <name> { ... }` block.
@@ -159,6 +160,7 @@ pub enum RpkiValidationKind {
 pub enum SetClause {
     LocalPref(u32),
     Med(MedSet),
+    NextHop(IpAddr),
     Community(CommunityOp),
     ExtCommunity(CommunityOp),
     LargeCommunity(CommunityOp),
@@ -389,6 +391,7 @@ impl fmt::Display for SetClause {
             SetClause::LocalPref(value) => write!(f, "set local-pref {}", value),
             SetClause::Med(MedSet::Set(v)) => write!(f, "set med {}", v),
             SetClause::Med(MedSet::Remove) => write!(f, "set med remove"),
+            SetClause::NextHop(addr) => write!(f, "set next-hop {}", addr),
             SetClause::Community(op) => write_community_set(f, "community", op),
             SetClause::ExtCommunity(op) => write_community_set(f, "ext-community", op),
             SetClause::LargeCommunity(op) => write_community_set(f, "large-community", op),
@@ -757,6 +760,14 @@ fn parse_set_clause(
                 ))
             }
         }
+        "next-hop" => {
+            let (val, _) = expect_word(tokens, pos)
+                .map_err(|_| parse_err(line, "next-hop requires an address"))?;
+            SetClause::NextHop(
+                val.parse()
+                    .map_err(|_| parse_err(line, format!("invalid next-hop '{}'", val)))?,
+            )
+        }
         "community" => SetClause::Community(parse_comm_op(line, tokens, pos)?),
         "ext-community" => SetClause::ExtCommunity(parse_comm_op(line, tokens, pos)?),
         "large-community" => SetClause::LargeCommunity(parse_comm_op(line, tokens, pos)?),
@@ -1001,6 +1012,18 @@ service bgp {
                 Some("duplicate 'set local-pref'"),
             ),
             ("set med 10\n set med remove", Some("duplicate 'set med'")),
+            (
+                "set next-hop 10.0.0.1\n set next-hop fd42::1",
+                Some("duplicate 'set next-hop'"),
+            ),
+            (
+                "set med 10\n set next-hop",
+                Some("next-hop requires an address"),
+            ),
+            (
+                "set med 10\n set next-hop self",
+                Some("invalid next-hop 'self'"),
+            ),
         ];
         for (body, expected) in cases {
             let input = format!(

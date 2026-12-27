@@ -146,6 +146,7 @@ pub(super) fn proto_to_statement_config(
     let actions = proto.actions.map(|a| ActionsConfig {
         local_pref: a.local_pref,
         med: a.med.map(MedActionConfig::Set),
+        next_hop: None,
         community: [("remove", a.remove_communities), ("add", a.add_communities)]
             .into_iter()
             .filter(|(_, comms)| !comms.is_empty())

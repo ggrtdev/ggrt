@@ -113,14 +113,15 @@ pub fn build_export_local_pref(path: &Path, ctx: &PeerExportContext) -> Option<u
     }
 }
 
-/// Determine MULTI_EXIT_DISC (MED) to include in UPDATE message
+/// MULTI_EXIT_DISC (MED) before the export policy
 ///
 /// RFC 4271 Section 5.1.4:
 /// - iBGP: MED MAY be propagated to other BGP speakers within the same AS
-/// - eBGP: MED MUST NOT be propagated to other neighboring ASes
+/// - eBGP: MED received from a neighboring AS MUST NOT be propagated to other
+///   neighboring ASes
 ///
 /// RFC 7947: Route servers preserve MED unchanged
-pub fn build_export_med(path: &Path, ctx: &PeerExportContext) -> Option<u32> {
+fn default_med(path: &Path, ctx: &PeerExportContext) -> Option<u32> {
     if ctx.rs_client {
         return path.med();
     }
@@ -205,160 +206,139 @@ fn nh_fits_prefix(prefix: &IpNetwork, nh: &NextHopAddr, ipv6_for_ipv4: bool) -> 
     }
 }
 
-/// Keep `next_hop` if it fits the prefix. Otherwise filter the route.
-fn checked_nh(prefix: &IpNetwork, nh: NextHopAddr, ipv6_for_ipv4: bool) -> Option<NextHopAddr> {
-    if nh_fits_prefix(prefix, &nh, ipv6_for_ipv4) {
-        return Some(nh);
-    }
-    warn!(%prefix, next_hop = %nh, "filtering route: next hop not usable for the route's family");
-    None
-}
-
-/// eBGP: rewrite to the local address. If it doesn't fit the route's family,
-/// keep an explicit next hop (e.g. IPv6 route over an IPv4 session).
-fn build_ebgp_nh(
+/// eBGP: the local address. If it doesn't fit the route's family, the path's
+/// next hop (e.g. IPv6 route over an IPv4 session).
+fn default_ebgp_nh(
     path: &Path,
     local_nh: IpAddr,
     prefix: &IpNetwork,
     ipv6_for_ipv4: bool,
-) -> Option<NextHopAddr> {
+) -> NextHopAddr {
     let local = NextHopAddr::from(local_nh);
     if nh_fits_prefix(prefix, &local, ipv6_for_ipv4) {
-        return Some(local);
+        local
+    } else {
+        *path.nh()
     }
-    if path.nh().is_unspecified() {
-        warn!(
-            %prefix,
-            "filtering cross-family route without explicit next hop"
-        );
-        return None;
-    }
-    checked_nh(prefix, *path.nh(), ipv6_for_ipv4)
 }
 
 /// Next hop without its link-local address, which only works on the link it
 /// was learned on:
 /// - global and link-local: the global address
-/// - only link-local: our own address, if the route can use it
+/// - only link-local: our own address
 /// - anything else: unchanged
 // TODO: Keep the link-local if we, the peer and the global next hop share a
 // subnet (RFC 2545 Section 3).
-fn drop_link_local_nh(
-    nh: &NextHopAddr,
-    local_nh: IpAddr,
-    prefix: &IpNetwork,
-) -> Option<NextHopAddr> {
+fn drop_link_local_nh(nh: &NextHopAddr, local_nh: IpAddr) -> NextHopAddr {
     match nh {
         // No global address: the first field is `::` or the link-local again.
         NextHopAddr::Ipv6WithLinkLocal(global, _)
             if global.is_unspecified() || global.is_unicast_link_local() =>
         {
-            link_local_replacement(local_nh, prefix)
-        }
-        NextHopAddr::Ipv6WithLinkLocal(global, _) => Some(NextHopAddr::Ipv6(*global)),
-        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => {
-            link_local_replacement(local_nh, prefix)
-        }
-        other => Some(*other),
-    }
-}
-
-/// Our own address, to replace a link-local next hop. None for an IPv6 route if
-/// we only have an IPv4 address.
-fn link_local_replacement(local_nh: IpAddr, prefix: &IpNetwork) -> Option<NextHopAddr> {
-    match (local_nh, prefix) {
-        (IpAddr::V6(addr), _) => Some(NextHopAddr::Ipv6(addr)),
-        (IpAddr::V4(addr), IpNetwork::V4(_)) => Some(NextHopAddr::Ipv4(addr)),
-        (IpAddr::V4(_), IpNetwork::V6(_)) => {
-            warn!(%prefix, "filtering route with link-local next hop: no IPv6 local address");
-            None
-        }
-    }
-}
-
-/// iBGP: keep the path's next hop. Locally originated routes without one use
-/// the local address. Learned routes lose their link-local next hop, which is
-/// only valid on the link it was learned on (RFC 2545 Section 3).
-fn build_ibgp_nh(
-    path: &Path,
-    local_nh: IpAddr,
-    prefix: &IpNetwork,
-    ipv6_for_ipv4: bool,
-) -> Option<NextHopAddr> {
-    let nh = if path.source().is_local() {
-        if path.nh().is_unspecified() {
             local_nh.into()
-        } else {
-            *path.nh()
         }
-    } else {
-        drop_link_local_nh(path.nh(), local_nh, prefix)?
-    };
-    checked_nh(prefix, nh, ipv6_for_ipv4)
+        NextHopAddr::Ipv6WithLinkLocal(global, _) => NextHopAddr::Ipv6(*global),
+        NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => local_nh.into(),
+        other => *other,
+    }
 }
 
-/// Build the NEXT_HOP for export to a peer
-/// RFC 4271 Section 5.1.3: Rewrite NEXT_HOP to local interface address
-/// RFC 2545/4760: Cross-family (e.g., IPv6 route over IPv4 session) must preserve explicit next hop
+/// iBGP: the path's next hop. Locally originated routes without one use the
+/// local address. Learned routes lose their link-local next hop, which is only
+/// valid on the link it was learned on (RFC 2545 Section 3).
+fn default_ibgp_nh(path: &Path, local_nh: IpAddr) -> NextHopAddr {
+    if !path.source().is_local() {
+        drop_link_local_nh(path.nh(), local_nh)
+    } else if path.nh().is_unspecified() {
+        local_nh.into()
+    } else {
+        *path.nh()
+    }
+}
+
+/// Whether the peer takes IPv6 next hops for IPv4 routes of this family
+/// (RFC 8950).
+fn takes_ipv6_for_ipv4(ctx: &PeerExportContext, route_key: &RouteKey) -> bool {
+    ctx.send_format
+        .extended_next_hop
+        .contains(&route_key.afi_safi())
+}
+
+/// The next hop before the export policy. It can be unspecified or not fit the
+/// route's family if we have no usable one.
+/// RFC 4271 Section 5.1.3: our own address for eBGP
 /// RFC 7947: Route servers preserve NEXT_HOP unchanged
-fn build_export_nh(
-    path: &Path,
-    ctx: &PeerExportContext,
-    route_key: &RouteKey,
-) -> Option<NextHopAddr> {
-    // RFC 9552 Section 5.5: next hop usually set to local endpoint by producers.
-    // As propagator, follow standard BGP rules: eBGP/next-hop-self rewrite,
-    // iBGP/RS preserve (next-hop used for tiebreak per Section 5.5).
-    if matches!(route_key, RouteKey::LinkState(_)) {
-        if ctx.rs_client {
-            return Some(*path.nh());
-        }
-        if ctx.is_ebgp() || ctx.is_next_hop_self(path) {
-            return Some(ctx.local_nh(ctx.is_ipv6_session(), false).into());
-        }
-        return Some(*path.nh());
+fn default_nh(path: &Path, ctx: &PeerExportContext, route_key: &RouteKey) -> NextHopAddr {
+    if ctx.rs_client {
+        return *path.nh();
     }
 
     let prefix = match route_key {
-        RouteKey::Prefix(p) => p,
-        RouteKey::LinkState(_) => return Some(*path.nh()),
+        RouteKey::Prefix(prefix) => prefix,
+        // RFC 9552 Section 5.5: next hop usually set to local endpoint by producers.
+        // As propagator, follow standard BGP rules: eBGP/next-hop-self rewrite,
+        // iBGP preserve (next-hop used for tiebreak per Section 5.5).
+        RouteKey::LinkState(_) if ctx.is_ebgp() || ctx.is_next_hop_self(path) => {
+            return ctx.local_nh(ctx.is_ipv6_session(), false).into();
+        }
+        RouteKey::LinkState(_) => return *path.nh(),
     };
 
-    let ipv6_for_ipv4 = ctx
-        .send_format
-        .extended_next_hop
-        .contains(&route_key.afi_safi());
-
-    // RFC 7947: Route servers preserve NEXT_HOP unchanged
-    if ctx.rs_client {
-        return checked_nh(prefix, *path.nh(), ipv6_for_ipv4);
-    }
-
+    let ipv6_for_ipv4 = takes_ipv6_for_ipv4(ctx, route_key);
     let local_nh = ctx.local_nh(matches!(prefix, IpNetwork::V6(_)), ipv6_for_ipv4);
     let nh = if ctx.is_ebgp() {
-        build_ebgp_nh(path, local_nh, prefix, ipv6_for_ipv4)
+        default_ebgp_nh(path, local_nh, prefix, ipv6_for_ipv4)
     } else if ctx.is_next_hop_self(path) {
-        checked_nh(prefix, local_nh.into(), ipv6_for_ipv4)
+        local_nh.into()
     } else {
-        build_ibgp_nh(path, local_nh, prefix, ipv6_for_ipv4)
+        default_ibgp_nh(path, local_nh)
     };
 
     // RFC 2545: for eBGP IPv6, include link-local in 32-byte next-hop
     match (nh, ctx.local_link_local) {
-        (Some(NextHopAddr::Ipv6(global)), Some(link_local)) if ctx.is_ebgp() => {
-            Some(NextHopAddr::Ipv6WithLinkLocal(global, link_local))
+        (NextHopAddr::Ipv6(global), Some(link_local))
+            if ctx.is_ebgp() && !global.is_unspecified() =>
+        {
+            NextHopAddr::Ipv6WithLinkLocal(global, link_local)
         }
         _ => nh,
     }
 }
 
-/// Build export attributes from a post-policy path. Returns None if next hop
-/// cannot be built (cross-family routes without explicit next hop).
+/// Set the attributes that an export policy can override: next hop and MED.
+pub(super) fn set_export_defaults(path: &mut Path, ctx: &PeerExportContext, route_key: &RouteKey) {
+    let next_hop = default_nh(path, ctx, route_key);
+    let med = default_med(path, ctx);
+    if next_hop != *path.nh() || med != path.med() {
+        path.update_attrs(|attrs| {
+            attrs.next_hop = next_hop;
+            attrs.med = med;
+        });
+    }
+}
+
+/// Build export attributes from a post-policy path. Returns None if its next
+/// hop is missing or doesn't fit the route's family.
 pub(super) fn build_export_attrs(
     path: &Path,
     ctx: &PeerExportContext,
     route_key: &RouteKey,
 ) -> Option<PathAttrs> {
+    // RFC 9552 Section 5.5: BGP-LS takes any next hop.
+    if let RouteKey::Prefix(prefix) = route_key {
+        let next_hop = path.nh();
+        let fits = nh_fits_prefix(prefix, next_hop, takes_ipv6_for_ipv4(ctx, route_key));
+        if next_hop.is_unspecified() || !fits {
+            warn!(
+                peer_addr = %ctx.peer_addr,
+                %prefix,
+                %next_hop,
+                "filtering route: next hop not usable for the route's family"
+            );
+            return None;
+        }
+    }
+
     // RFC 4456: RR attributes (skip for RS clients)
     let (originator_id, cluster_list) = if ctx.rs_client {
         (None, ThinVec::new()) // RS doesn't add RR attributes
@@ -369,10 +349,10 @@ pub(super) fn build_export_attrs(
     Some(PathAttrs {
         origin: path.attrs.origin,
         as_path: build_export_as_path(path, ctx),
-        next_hop: build_export_nh(path, ctx, route_key)?,
+        next_hop: *path.nh(),
         source: path.attrs.source,
         local_pref: build_export_local_pref(path, ctx),
-        med: build_export_med(path, ctx),
+        med: path.med(),
         atomic_aggregate: path.attrs.atomic_aggregate,
         aggregator: path.attrs.aggregator.clone(),
         communities: build_export_comms(path, ctx),
@@ -686,66 +666,70 @@ mod tests {
         );
     }
 
+    /// The next hop we send for `path` when the policy doesn't set one.
+    fn exported_nh(
+        mut path: Path,
+        ctx: &PeerExportContext,
+        route_key: &RouteKey,
+    ) -> Option<NextHopAddr> {
+        set_export_defaults(&mut path, ctx, route_key);
+        build_export_attrs(&path, ctx, route_key).map(|attrs| attrs.next_hop)
+    }
+
     #[test]
     fn test_drop_link_local_nh() {
         let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
         let local_v6: IpAddr = "2001:db8::ff".parse().unwrap();
         let local_v4: IpAddr = "10.0.0.1".parse().unwrap();
-        let prefix: IpNetwork = "2001:db8:1::/48".parse().unwrap();
 
         let cases = [
             (
                 "global + link-local -> global only",
                 NextHopAddr::Ipv6WithLinkLocal(global, link_local),
                 local_v6,
-                Some(NextHopAddr::Ipv6(global)),
+                NextHopAddr::Ipv6(global),
             ),
             (
                 ":: + link-local -> local",
                 NextHopAddr::Ipv6WithLinkLocal(Ipv6Addr::UNSPECIFIED, link_local),
                 local_v6,
-                Some(local_v6.into()),
+                local_v6.into(),
             ),
             (
                 "link-local in both fields -> local",
                 NextHopAddr::Ipv6WithLinkLocal(link_local, link_local),
                 local_v6,
-                Some(local_v6.into()),
+                local_v6.into(),
             ),
             (
-                "link-local in both fields, no IPv6 local address -> filtered",
+                "link-local in both fields, only an IPv4 local address -> local",
                 NextHopAddr::Ipv6WithLinkLocal(link_local, link_local),
                 local_v4,
-                None,
+                local_v4.into(),
             ),
             (
                 "link-local only -> local",
                 NextHopAddr::Ipv6(link_local),
                 local_v6,
-                Some(local_v6.into()),
+                local_v6.into(),
             ),
             (
-                "link-local only, no IPv6 local address -> filtered",
+                "link-local only, only an IPv4 local address -> local",
                 NextHopAddr::Ipv6(link_local),
                 local_v4,
-                None,
+                local_v4.into(),
             ),
             (
                 "global -> preserved",
                 NextHopAddr::Ipv6(global),
                 local_v6,
-                Some(NextHopAddr::Ipv6(global)),
+                NextHopAddr::Ipv6(global),
             ),
         ];
 
         for (name, nh, local, expected) in cases {
-            assert_eq!(
-                drop_link_local_nh(&nh, local, &prefix),
-                expected,
-                "{}",
-                name
-            );
+            assert_eq!(drop_link_local_nh(&nh, local), expected, "{}", name);
         }
     }
 
@@ -884,7 +868,7 @@ mod tests {
                 test_case.next_hop_self,
                 false,
             );
-            let result = build_export_nh(&path, &ctx, &prefix);
+            let result = exported_nh(path, &ctx, &prefix);
 
             assert_eq!(
                 result,
@@ -954,7 +938,7 @@ mod tests {
                 test_case.next_hop_self,
                 false,
             );
-            let result = build_export_nh(&path, &ctx, &route_key);
+            let result = exported_nh(path, &ctx, &route_key);
             assert_eq!(result, Some(test_case.expected), "{}", test_case.name);
         }
     }
@@ -1188,7 +1172,7 @@ mod tests {
                 ctx.send_format.extended_next_hop = AfiSafiMask::NONE.with(&ipv4_unicast);
             }
 
-            let result = build_export_nh(&path, &ctx, &prefix);
+            let result = exported_nh(path, &ctx, &prefix);
             assert_eq!(result, test_case.expected, "{}", test_case.name);
         }
     }
@@ -1375,7 +1359,7 @@ mod tests {
             if test_case.extended_next_hop {
                 ctx.send_format.extended_next_hop = AfiSafiMask::NONE.with(&ipv4_unicast);
             }
-            let result = build_export_nh(&path, &ctx, &prefix);
+            let result = exported_nh(path, &ctx, &prefix);
             assert_eq!(result, test_case.expected, "{}", test_case.name);
         }
     }
@@ -1424,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_export_med() {
+    fn test_default_med() {
         struct TestCase {
             name: &'static str,
             as_path: Vec<AsPathSegment>,
@@ -1595,7 +1579,7 @@ mod tests {
                 false,
                 false,
             );
-            let result = build_export_med(&path, &ctx);
+            let result = default_med(&path, &ctx);
             assert_eq!(
                 result, test_case.expected_med,
                 "Test case '{}' failed: expected {:?}, got {:?}",

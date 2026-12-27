@@ -73,6 +73,14 @@ impl Policy {
         self.default_statement.as_ref()
     }
 
+    /// Whether the policy can change the next hop.
+    pub fn sets_next_hop(&self) -> bool {
+        self.statements
+            .iter()
+            .chain(&self.default_statement)
+            .any(Statement::sets_next_hop)
+    }
+
     /// Permit all routes. Fallback for iBGP import and export when no user policy is configured.
     pub fn permit_all() -> Self {
         Self::new(DEFAULT_PERMIT_ALL.to_string()).with(Statement::new().accept())

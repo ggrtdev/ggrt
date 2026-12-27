@@ -145,13 +145,26 @@ pub(crate) fn validate_values(config: &BgpConfig) -> Result<PolicyContext, Strin
     Ok(policy_ctx)
 }
 
-/// Check that every policy a peer names is defined.
+/// Check that every policy a peer names is defined, and that its import
+/// policies don't set the next hop.
 fn validate_policy_refs(config: &BgpConfig, policy_ctx: &PolicyContext) -> Result<(), String> {
     for peer in &config.peers {
         for entry in &peer.afi_safis {
             for name in entry.import_policy.iter().chain(&entry.export_policy) {
                 if !policy_ctx.policies.contains_key(name) {
                     return Err(format!("peer {}: policy '{}' not found", peer.name, name));
+                }
+            }
+            for name in &entry.import_policy {
+                if policy_ctx
+                    .policies
+                    .get(name)
+                    .is_some_and(|policy| policy.sets_next_hop())
+                {
+                    return Err(format!(
+                        "peer {}: import policy '{}' can't have 'set next-hop'",
+                        peer.name, name
+                    ));
                 }
             }
         }

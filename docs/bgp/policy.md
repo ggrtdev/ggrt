@@ -143,6 +143,7 @@ The `any` / `all` / `invert` modifier on set matches:
 | `set local-pref force <N>` | Set LOCAL_PREF unconditionally. |
 | `set med <N>` | Set MED. |
 | `set med remove` | Strip MED. |
+| `set next-hop <addr>` | Set the next hop. Only in export policies, see [Next Hop and MED](#next-hop-and-med). |
 | `set community <add\|remove\|replace> <AA:NN>...` | Edit COMMUNITIES. |
 | `set ext-community <add\|remove\|replace> <...>` | Edit extended communities. |
 | `set large-community <add\|remove\|replace> <GA:LD1:LD2>...` | Edit large communities. |
@@ -185,6 +186,31 @@ peer customer1 {
 Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding. A policy must be defined before a peer can name it: ggrt refuses to start, and `commit` fails, if a peer names a policy that doesn't exist.
 
 The Tunnel Encapsulation attribute and the Encapsulation and Router's MAC extended communities are removed before the import policy runs and after the export policy runs, unless the peer has `tunnel-encap-accept` or `tunnel-encap-send` (see [Tunnel Encapsulation](tunnel-encapsulation.md#filtering)). An export policy can't send tunnels to a peer without `tunnel-encap-send true`.
+
+### Next Hop and MED
+
+The export policy runs after we choose the next hop and MED, so what it sets wins, for every kind of peer:
+
+1. We set the defaults: [the next hop for this peer](next-hop.md), and no MED if an eBGP peer would get another AS's.
+2. The export policy runs.
+3. We add our AS to the AS_PATH and remove LOCAL_PREF for eBGP peers, and add the route reflector attributes for iBGP peers. `match as-path-set` therefore doesn't see our own AS.
+
+For example, this sends Carol our routes with the next hop fd42::1 and MED 50, whatever her session's address is:
+
+```
+policy carol-v6 {
+  default {
+    set next-hop fd42::1
+    set med 50
+    accept
+  }
+}
+```
+
+- The address can be ours or another router's. We send it as it is, without our link-local address.
+- It must fit the route. An IPv4 address doesn't fit an IPv6 route, and an IPv6 address fits an IPv4 route only if the peer negotiated extended next hop (RFC 8950). If it doesn't fit, the route isn't sent, and we log a warning.
+- An address that can't be a next hop, such as 0.0.0.0, a loopback, multicast or link-local one, is refused at `commit`.
+- `commit` also fails if a peer's import policy has `set next-hop`.
 
 ### Without a Policy
 
