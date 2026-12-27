@@ -319,6 +319,7 @@ mod tests {
             kind,
             nhs,
             nh_group: None,
+            other_attrs: Box::default(),
         }
     }
 

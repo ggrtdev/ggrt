@@ -170,23 +170,17 @@ impl<'a> Resolver<'a> {
                 };
                 let resolved = match route.as_ref() {
                     Route::Protocol { group, .. } => self.through_group(lookup, group)?,
-                    Route::Kernel {
-                        kind: FibRouteKind::Unicast,
-                        nhs,
-                        ..
-                    } => self.through_kernel_route(lookup, nhs),
-                    Route::Kernel {
-                        kind: FibRouteKind::Blackhole,
-                        ..
-                    } => ResolvedNextHop::Blackhole {
-                        metric: lookup.metric,
-                        lookups: vec![lookup],
+                    Route::Kernel(info) => match info.kind {
+                        FibRouteKind::Unicast => self.through_kernel_route(lookup, &info.nhs),
+                        FibRouteKind::Blackhole => ResolvedNextHop::Blackhole {
+                            metric: lookup.metric,
+                            lookups: vec![lookup],
+                        },
+                        // Not through a less specific route either.
+                        FibRouteKind::Unreachable | FibRouteKind::Prohibit => {
+                            return Ok(ResolvedNextHop::Unreachable)
+                        }
                     },
-                    // Not through a less specific route either.
-                    Route::Kernel {
-                        kind: FibRouteKind::Unreachable | FibRouteKind::Prohibit,
-                        ..
-                    } => return Ok(ResolvedNextHop::Unreachable),
                 };
                 match resolved {
                     // Try the next route.
@@ -278,7 +272,7 @@ impl<'a> Resolver<'a> {
 /// has `nh` itself: a route can't be used to reach its own next hop.
 fn can_resolve(dest: &Destination, route: &Route, nh: &NextHop) -> bool {
     match route {
-        Route::Kernel { .. } => true,
+        Route::Kernel(_) => true,
         Route::Protocol { group, .. } => {
             let selected = dest
                 .selected()
@@ -389,7 +383,7 @@ fn connected_iface(
         dest.routes()
             .iter()
             .flat_map(|route| match route {
-                Route::Kernel { nhs, .. } => nhs.as_slice(),
+                Route::Kernel(info) => info.nhs.as_slice(),
                 // Never through ours.
                 Route::Protocol { .. } => &[],
             })
@@ -443,6 +437,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: Box::default(),
         }
     }
 

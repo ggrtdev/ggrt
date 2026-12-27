@@ -528,6 +528,7 @@ fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
             weight: Weight::ONE,
         }],
         nh_group: None,
+        other_attrs: Box::default(),
     }
 }
 

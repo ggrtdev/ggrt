@@ -179,8 +179,11 @@ rule for that page.
   condition, or `poll_while()` to check that one stays true.
 - Use `FakePeer` when you need exact control over the FSM or want to send
   malformed messages.
+- If a system test depends on its addresses or routes, list them in a table in
+  the docstring, then say what must happen.
 
-See [docs/contributing/testing.md](docs/contributing/testing.md) for the helpers.
+Read [docs/contributing/testing.md](docs/contributing/testing.md) before you
+write or review a test. It has all the rules, examples and helpers.
 
 ## Gotchas
 

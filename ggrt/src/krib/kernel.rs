@@ -184,6 +184,10 @@ pub struct FibRoute {
     pub nhs: Vec<FibNextHop>,
     /// The next hop group it uses, if it is ours.
     pub nh_group: Option<NextHopGroupId>,
+    /// The attributes we don't use, e.g. the source address, as the kernel sent
+    /// them. They tell apart others' routes that are the same in all else.
+    /// Empty for ours.
+    pub other_attrs: Box<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +229,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         kind: FibRouteKind::Unicast,
         nhs: nhs.iter().map(FibNextHop::from).collect(),
         nh_group: route.nhs.nh_group(),
+        other_attrs: Box::default(),
     }
 }
 

@@ -259,6 +259,42 @@ def test_recursive_next_hop(topo: Topo) -> None:
     poll_installed("198.51.100.1", onlink=True)
 
 
+def test_remove_one_of_two_addresses(topo: Topo) -> None:
+    """r2 must keep its routes via r1 when it loses one of its two addresses:
+
+    r2's address    r2's route
+    10.200.0.2      10.200.0.0/24 dev to-r1 src 10.200.0.2
+    10.200.0.7      10.200.0.0/24 dev to-r1 src 10.200.0.7
+
+    The two routes differ only in src, and r2 must not take them for one.
+
+    r2 has the route 10.99.0.0/24 via r1, 10.200.0.1. After we remove
+    10.200.0.7, r2 still reaches r1 from 10.200.0.2, so the route must stay.
+    """
+    r1, r2 = linked_pair(topo)
+    r2.ip(f"addr add 10.200.0.7/24 dev {r2.iface} noprefixroute")
+    # NetworkManager adds a route to the subnet for each address. The kernel
+    # deletes this one together with 10.200.0.7.
+    r2.ip(
+        f"route append 10.200.0.0/24 dev {r2.iface} proto kernel scope link src 10.200.0.7"
+    )
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop {r1.addr}",
+        peer_conf("r2", r2.addr),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr),
+    ))
+
+    def installed() -> bool:
+        return r2.has_our_route(PREFIX, r1.addr, r2.iface)
+
+    poll_until(installed, "route not installed")
+    r2.ip(f"addr del 10.200.0.7/24 dev {r2.iface}")
+    poll_while(installed, "route lost with 10.200.0.7", 5)
+
+
 def test_next_hop_behind_gateway(topo: Topo) -> None:
     """r1 sends r2 two iBGP routes. The second covers the first one's next hop:
 

@@ -792,8 +792,13 @@ impl Rib {
             infos.push(info);
         }
         for route in dest.kernel_routes() {
-            if let Route::Kernel { metric, kind, nhs } = route {
-                infos.push(in_kernel(*metric, *kind, nhs, RouteState::Kernel));
+            if let Route::Kernel(info) = route {
+                infos.push(in_kernel(
+                    info.metric,
+                    info.kind,
+                    &info.nhs,
+                    RouteState::Kernel,
+                ));
             }
         }
         infos
@@ -958,6 +963,7 @@ mod tests {
                 weight: Weight::ONE,
             }],
             nh_group: None,
+            other_attrs: Box::default(),
         }
     }
 
@@ -1676,7 +1682,10 @@ mod tests {
                     let metric = *[0, 20, 50].choose(&mut random).unwrap();
                     let gateway = random.gen_bool(0.7).then_some("192.0.2.3");
                     let ifindex = random.gen_range(1..3);
-                    let route = kernel_route(&prefix.to_string(), metric, gateway, ifindex);
+                    let route = FibRoute {
+                        other_attrs: Box::new([random.gen_range(0..2)]),
+                        ..kernel_route(&prefix.to_string(), metric, gateway, ifindex)
+                    };
                     let in_place = kernel
                         .iter()
                         .position(|other| other.prefix == prefix && other.metric == metric);

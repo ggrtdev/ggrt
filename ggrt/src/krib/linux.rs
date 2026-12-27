@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 use libc::{
     AF_INET, AF_INET6, NLMSG_DONE, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REPLACE, NLM_F_REQUEST, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY,
-    RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE,
-    RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED, RTM_GETROUTE, RTM_NEWADDR,
-    RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST, RTN_UNREACHABLE,
-    RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
+    NLM_F_REPLACE, NLM_F_REQUEST, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF,
+    RTA_PRIORITY, RTA_TABLE, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
+    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_F_CLONED,
+    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
+    RTN_UNREACHABLE, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
 use tokio::time::sleep;
 use tracing::warn;
@@ -553,7 +553,35 @@ fn decode_route(payload: &[u8]) -> Option<FibRoute> {
         kind,
         nhs,
         nh_group: nh_id.filter(|_| ours),
+        other_attrs: if ours {
+            Box::default()
+        } else {
+            encode_other_attrs(payload)
+        },
     })
+}
+
+/// `FibRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
+/// Leaves out what changes on a live route: its age and flags like no carrier.
+fn encode_other_attrs(payload: &[u8]) -> Box<[u8]> {
+    let (tos, protocol, scope) = (payload[3], payload[5], payload[6]);
+    let mut buf = vec![tos, protocol, scope];
+    for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
+        match attr_type {
+            // `FibRoute` has them.
+            RTA_TABLE | RTA_DST | RTA_PRIORITY => {}
+            RTA_CACHEINFO => {}
+            RTA_MULTIPATH => {
+                for nh in parse_rtnexthops(data) {
+                    let start = buf.len();
+                    buf.extend_from_slice(nh);
+                    buf[start + 2] &= RTNH_F_ONLINK;
+                }
+            }
+            _ => push_attr(&mut buf, attr_type, data),
+        }
+    }
+    buf.into_boxed_slice()
 }
 
 /// A next hop from its attributes, on `ifindex` or the interface in
@@ -589,21 +617,29 @@ fn decode_fib_nh(
     Some(FibNextHop { via, weight })
 }
 
+fn decode_multipath(data: &[u8]) -> Vec<FibNextHop> {
+    let nhs = parse_rtnexthops(data).into_iter();
+    nhs.filter_map(|nh| {
+        decode_fib_nh(
+            InterfaceIndex::new(read_u32(&nh[4..])),
+            nh[2],
+            Weight::from_kernel(nh[3]),
+            &nh[RTNH_LEN..],
+        )
+    })
+    .collect()
+}
+
 /// The next hops of an `RTA_MULTIPATH` attribute: each a `struct
 /// rtnexthop` followed by its attributes.
-fn decode_multipath(mut data: &[u8]) -> Vec<FibNextHop> {
+fn parse_rtnexthops(mut data: &[u8]) -> Vec<&[u8]> {
     let mut nhs = Vec::new();
     while data.len() >= RTNH_LEN {
         let len = read_u16(data) as usize;
         if len < RTNH_LEN || len > data.len() {
             break;
         }
-        nhs.extend(decode_fib_nh(
-            InterfaceIndex::new(read_u32(&data[4..])),
-            data[2],
-            Weight::from_kernel(data[3]),
-            &data[RTNH_LEN..len],
-        ));
+        nhs.push(&data[..len]);
         data = &data[align(len).min(data.len())..];
     }
     nhs
@@ -632,7 +668,7 @@ mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
     use crate::krib::kernel::fib_route;
-    use libc::RTPROT_STATIC;
+    use libc::{RTA_METRICS, RTA_PREFSRC, RTPROT_KERNEL, RTPROT_STATIC, RT_SCOPE_LINK};
     use std::slice;
     use FibRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
 
@@ -1144,6 +1180,83 @@ mod tests {
                 "{}",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn test_decode_other_attrs() {
+        // `RTNH_F_LINKDOWN`, missing from libc.
+        let linkdown = 1 << 4;
+        let src = |last: u8| (RTA_PREFSRC, vec![192, 0, 2, last]);
+        let payload = |flags, extra: &[(u16, Vec<u8>)]| {
+            let mut attrs = vec![(RTA_OIF, 2u32.to_ne_bytes().to_vec())];
+            attrs.extend_from_slice(extra);
+            other_route("192.0.2.0/24", RTN_UNICAST, flags, &attrs)
+        };
+        let with_header = |offset: usize, value| {
+            let mut payload = payload(0, &[]);
+            payload[offset] = value;
+            payload
+        };
+        let multipath = |flags, encap: u8| {
+            let mut encapsulated = rtnexthop(3, "192.0.2.2".parse().unwrap(), 1);
+            push_attr(&mut encapsulated, RTA_ENCAP, &[encap; 4]);
+            encapsulated[0] = encapsulated.len() as u8;
+            encapsulated[2] = flags;
+            let plain = rtnexthop(2, "192.0.2.1".parse().unwrap(), 1);
+            let nhs = [plain, encapsulated].concat();
+            other_route("192.0.2.0/24", RTN_UNICAST, 0, &[(RTA_MULTIPATH, nhs)])
+        };
+        let plain = payload(0, &[]);
+        // (name, a route, another, whether they are the same)
+        let cases = [
+            ("same", payload(0, &[src(10)]), payload(0, &[src(10)]), true),
+            ("no carrier", plain.clone(), payload(linkdown, &[]), true),
+            (
+                "age",
+                payload(0, &[(RTA_CACHEINFO, vec![1; 32])]),
+                payload(0, &[(RTA_CACHEINFO, vec![2; 32])]),
+                true,
+            ),
+            (
+                "source",
+                payload(0, &[src(10)]),
+                payload(0, &[src(11)]),
+                false,
+            ),
+            ("no source", payload(0, &[src(10)]), plain.clone(), false),
+            (
+                "route metrics",
+                plain.clone(),
+                payload(0, &[(RTA_METRICS, vec![1; 8])]),
+                false,
+            ),
+            ("TOS", plain.clone(), with_header(3, 0x10), false),
+            (
+                "protocol",
+                plain.clone(),
+                with_header(5, RTPROT_KERNEL),
+                false,
+            ),
+            ("scope", plain, with_header(6, RT_SCOPE_LINK), false),
+            (
+                "multipath, no carrier",
+                multipath(0, 1),
+                multipath(linkdown as u8, 1),
+                true,
+            ),
+            (
+                "multipath, encapsulation",
+                multipath(0, 1),
+                multipath(0, 2),
+                false,
+            ),
+        ];
+        for (name, first, second, same) in cases {
+            let first = decode_route(&first).unwrap();
+            let second = decode_route(&second).unwrap();
+            assert_eq!(first == second, same, "{}", name);
+            assert_eq!(first.nhs, second.nhs, "{}", name);
         }
     }
 
