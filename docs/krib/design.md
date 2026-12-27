@@ -896,7 +896,10 @@ BGP is a client of krib, like every protocol:
 - From krib: events. BGP subscribes to the next hops its peers use, and krib
   sends the state of each one, and sends it again when it changes. krib also
   sends the interfaces when one changes. BGP never reads the kernel.
-- When a session starts, BGP looks up its interface in krib.
+- When a session starts, BGP looks up its interface in krib. If that interface
+  goes away, BGP resets the session.
+
+### Routes we send to krib
 
 How a best path becomes a `ProtocolRoute`:
 
@@ -906,7 +909,7 @@ How a best path becomes a `ProtocolRoute`:
 | BGP-LS | nothing |
 | IPv4 next hop, peer `multihop false` | `Direct` |
 | IPv4 next hop, peer `multihop true` | `Recursive` |
-| IPv6 next hop | see below |
+| IPv6 next hop | see the next table |
 
 An IPv6 next hop can have a global address, a link-local address or both.
 Which one we use depends on the peer:
@@ -924,48 +927,66 @@ Which one we use depends on the peer:
   we don't know the interface, we use the global address, or send `Remove`
   without one.
 
-The session's interface: the peer's interface (`fe80::2%eth1`), else the
-one with our session address. While the session is down, the last
-session's.
+### The session's interface
 
-If several interfaces have that address, we take the one that the kernel's route
-to the peer uses. For example, with the routes `172.20.0.20 dev wg0` and
-`172.20.0.30 dev wg1`:
+Say our peer Bob has the link-local address `fe80::9` on his tunnel to us, and
+sends us a route with that as next hop. Another peer can have `fe80::9` on another
+tunnel, so the address alone doesn't tell us where to send packets. We also need the
+interface.
 
-| Interface | Our address | Peer |
-|---|---|---|
-| wg0 | 172.20.0.1 | 172.20.0.20 |
-| wg1 | 172.20.0.1 | 172.20.0.30 |
+We use the one that Bob's session runs on. BGP looks it up when the session starts.
+How depends on the peer's address in the config:
 
-The session to 172.20.0.30 is on wg1.
+| Peer's address in the config | The session's interface |
+|---|---|
+| link-local, `fe80::2%eth1` | eth1. The config must name it: `fe80::2` alone is an error. |
+| any other, `172.20.0.30` | the one that has our address of the session |
 
-If the main table has no route to the peer, we can't tell, and we don't guess. A
-session that is up keeps its interface while that exists. A new session has no
-address for us to send as next hop for the other family, and if the peer
-connected before, its link-local next hops stay on the last session's interface
-while that exists. On FreeBSD this is always so, since we
+If several interfaces have our address, we use the one that the kernel's route to
+the peer uses.
+
+For example, we have two peers, Alice and Bob, each over their own tunnel. We use
+172.20.0.1 on both tunnels:
+
+| Peer | Peer's address | Our address | Kernel's route to the peer | The session's interface |
+|---|---|---|---|---|
+| Alice | 172.20.0.20 | 172.20.0.1 | `172.20.0.20 dev wg0` | wg0 |
+| Bob | 172.20.0.30 | 172.20.0.1 | `172.20.0.30 dev wg1` | wg1 |
+
+Now Bob sends us 2001:db8:30::/48 with his link-local next hop `fe80::9`. Our
+address is on both tunnels, so it doesn't tell us which one to use. The route to
+Bob does: it uses wg1. So we install 2001:db8:30::/48 via `fe80::9` on wg1. On wg0,
+Bob's traffic would go to Alice.
+
+#### No route to the peer
+
+Say wg0 and wg1 both have 172.20.0.1, and the kernel has no route to Bob when his
+session starts. We don't know which tunnel he is on. We don't guess, because a
+wrong guess sends his traffic to Alice. Until his session restarts:
+
+- Routes from Bob with a link-local next hop: we don't use them.
+- IPv6 routes to Bob over his IPv4 session: the next hop must be our IPv6 address
+  on his tunnel. We have one on each tunnel and don't know which one he can reach,
+  so we don't send him either.
+
+On FreeBSD this is always so, since we
 [don't read its routes yet](future-work.md#freebsd-route-writes).
 
-The interface can change while the session stays up: someone moves our address
-from eth0 to eth1, or deletes eth0 and creates it again, which gives it a new
-index. When a link or address changes, krib sends BGP all interfaces. BGP finds
-the one of each session again, and moves the peer's link-local next hops to the
-new one.
+#### When the interface goes away
 
-The index alone doesn't tell which link it is. Say eth0 has index 3 and leads to
-Alice at `fe80::2`. Someone moves eth0 to another network namespace, and then
-moves in eth9, which leads to Bob. eth9 can get index 3 too, and Bob can also
-have `fe80::2`. If we kept index 3 for Alice's session, Bob would get Alice's
-packets. So if no interface matches the session, or we can't tell which:
+Before you delete an interface or remove the address a session uses, you need to
+shut down that session. If the interface of a running session goes away anyway, we
+reset the session. We don't look for another interface: if Bob's tunnel is deleted,
+the only one left with 172.20.0.1 is Alice's, and she would get Bob's traffic.
 
-| The old interface | The session's interface |
-|---|---|
-| still exists, for example with our address removed | the old one |
-| was deleted or moved to another network namespace | none, until one matches again |
+| What happens to wg1 | Bob's session is up | Bob's session is down, and graceful restart keeps his routes |
+|---|---|---|
+| it is deleted, or moved to another network namespace | we reset the session | we stop using his routes with a link-local next hop |
+| 172.20.0.1 is removed from it | we reset the session | nothing changes |
+| its link goes down | the session stays up until the hold timer expires. We don't use his routes with a link-local next hop while the link is down. | we don't use those routes while the link is down |
 
-Without an interface, the peer's link-local next hops can't be used. While the
-peer is down, its stale routes stay on the old interface as long as that exists,
-and follow the same table once it's gone.
+A reset drops all of Bob's routes, even with graceful restart. His tunnel is gone,
+so we can't send him traffic anyway.
 
 ### Next hop tracking
 

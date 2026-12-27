@@ -59,7 +59,8 @@ don't guess, so we have no IPv6 address to send him. With `next-hop-self`, he is
 sent our IPv6 routes. Otherwise he gets them with their original next hop. This
 always happens on FreeBSD, where we don't read the kernel's routes yet.
 
-If Bob moves from wg1 to wg0 while his session is up, we keep sending him
-fd42:30::1, the address on wg1, until his session restarts. The routes we get from
-him with a link-local next hop move to wg0 when a link or address changes, but not
-when only the kernel's route to him does.
+Before you change a tunnel or move a peer to another one, shut down the BGP session.
+Start it again afterwards.
+
+If you delete wg1 while Bob's session is up, we reset the session and drop his
+routes.
