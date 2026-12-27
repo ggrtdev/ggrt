@@ -15,6 +15,7 @@
 use super::proto::{
     self,
     bgp_service_client::BgpServiceClient,
+    ActionsConfig,
     AddBmpServerRequest,
     AddDefinedSetRequest,
     AddPeerRequest,
@@ -388,16 +389,22 @@ impl BgpClient {
             .addrs)
     }
 
-    /// Add a policy definition
+    /// Add a policy, or replace the one named `name`. `default_action` applies
+    /// to the routes that no statement accepted or rejected.
     pub async fn add_policy(
         &self,
         name: String,
         statements: Vec<StatementConfig>,
+        default_action: Option<ActionsConfig>,
     ) -> Result<String, tonic::Status> {
         let resp = self
             .inner
             .clone()
-            .add_policy(AddPolicyRequest { name, statements })
+            .add_policy(AddPolicyRequest {
+                name,
+                statements,
+                default_action,
+            })
             .await?
             .into_inner();
 

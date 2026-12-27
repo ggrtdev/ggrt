@@ -817,9 +817,14 @@ message DefinedSetConfig {
 }
 
 // Policy Management
+// Adds a policy, or replaces the one with this name: its statements and its
+// default.
 message AddPolicyRequest {
     string name = 1;
     repeated StatementConfig statements = 2;
+    // Applies to the routes that no statement accepted or rejected. If it is
+    // missing, the policy has no default.
+    optional ActionsConfig default_action = 3;
 }
 
 message AddPolicyResponse {

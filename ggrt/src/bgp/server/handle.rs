@@ -22,7 +22,9 @@ use crate::bgp::rpki::manager::RpkiCacheState;
 use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Route, RouteKey};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig};
+use crate::conf::bgp::{
+    ActionsConfig, BgpConfig, DefinedSetConfig, PeerConfig, RpkiCacheConfig, StatementConfig,
+};
 use crate::conf::fs::{ConfigChange, ConfigSnapshot};
 use crate::net::IpNetwork;
 use std::fmt;
@@ -328,14 +330,18 @@ impl Server {
         .await
     }
 
+    /// Add a policy, or replace the one named `name`. `default_action` applies
+    /// to the routes that no statement accepted or rejected.
     pub async fn add_policy(
         &self,
         name: String,
         statements: Vec<StatementConfig>,
+        default_action: Option<ActionsConfig>,
     ) -> Result<(), Error> {
         self.call(|response| MgmtOp::AddPolicy {
             name,
             statements,
+            default_action,
             response,
         })
         .await

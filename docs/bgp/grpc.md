@@ -431,6 +431,7 @@ Adds a policy, or replaces the one with the same name.
 |---|---|---|
 | `name` | string | Policy name. Can't start with `_` |
 | `statements` | list of StatementConfig | Run in order. Each has `conditions` and `actions` |
+| `default_action` | ActionsConfig, optional | Applies to routes that no statement accepted or rejected. Same fields as `actions` below. If you leave it out, the policy has no default, even if the one it replaces had one |
 
 All `conditions` of a statement must match. Without conditions it matches every route.
 
@@ -455,7 +456,7 @@ All `conditions` of a statement must match. Without conditions it matches every 
 | `add_communities`, `remove_communities` | list of strings | e.g. `65000:100` |
 | `set_rpki_state` | RpkiValidation | Set the RPKI state |
 
-`ggrt.conf` can do more than this call, for example `default` rules and tunnel matches. If you replace a policy that has a `default` rule, the rule is lost. Use `ApplyConfig` for such policies.
+`ggrt.conf` can do more than this call, for example tunnel matches and `set med remove`. Use `ApplyConfig` for policies that need them.
 
 Returns `success` and `message`. `success` is `false` if the policy is invalid, for example if it names a set that doesn't exist.
 

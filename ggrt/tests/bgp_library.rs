@@ -79,7 +79,7 @@ async fn test_peer_and_announce() {
         (&bgp1, ip2, PolicyDirection::Export),
         (&bgp2, ip1, PolicyDirection::Import),
     ] {
-        bgp.add_policy("permit-all".into(), vec![permit_all.clone()])
+        bgp.add_policy("permit-all".into(), vec![permit_all.clone()], None)
             .await
             .unwrap();
         bgp.set_policy_assignment(

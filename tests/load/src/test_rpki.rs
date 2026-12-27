@@ -155,6 +155,7 @@ async fn test_rpki_update_load() {
         .add_policy(AddPolicyRequest {
             name: "rpki-filter".to_string(),
             statements: vec![reject_invalid, accept],
+            default_action: None,
         })
         .await
         .unwrap();

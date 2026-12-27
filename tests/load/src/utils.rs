@@ -57,6 +57,7 @@ pub(crate) async fn create_load_test_policies(client: &mut BgpClient) {
                     ..Default::default()
                 }),
             }],
+            default_action: None,
         })
         .await
         .expect("Failed to create reject-all policy");
@@ -71,6 +72,7 @@ pub(crate) async fn create_load_test_policies(client: &mut BgpClient) {
                     ..Default::default()
                 }),
             }],
+            default_action: None,
         })
         .await
         .expect("Failed to create accept-all policy");

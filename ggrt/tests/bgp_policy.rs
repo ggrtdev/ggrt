@@ -198,6 +198,7 @@ async fn test_export_policy_large_comm_match() {
                     }),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -337,6 +338,7 @@ async fn test_export_policy_ext_comm_match_and_set() {
                     ..Default::default()
                 }),
             }],
+            None,
         )
         .await
         .unwrap();
@@ -363,7 +365,7 @@ async fn test_export_policy_ext_comm_match_and_set() {
     };
     server2
         .bgp
-        .add_policy("rewrite".to_string(), vec![rewrite])
+        .add_policy("rewrite".to_string(), vec![rewrite], None)
         .await
         .unwrap();
 
@@ -561,6 +563,7 @@ async fn test_import_policy_rpki_validation() {
                     }),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -715,6 +718,7 @@ async fn test_rpki_state_community_set_policy() {
                     }),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -819,6 +823,7 @@ async fn apply_afi_safi_reject_policy(server: &TestServer, peer_addr: &str, dire
                     }),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -1043,6 +1048,7 @@ async fn test_default_import_policy() {
                     ..Default::default()
                 }),
             }],
+            None,
         )
         .await
         .unwrap();
@@ -1089,8 +1095,8 @@ async fn test_default_import_policy() {
     .await;
 }
 
-/// AddPolicy with the name of an assigned policy applies the new statements on
-/// the next soft reset. RemovePolicy refuses an assigned policy.
+/// AddPolicy with the name of an assigned policy applies the new statements and
+/// default on the next soft reset. RemovePolicy refuses an assigned policy.
 #[tokio::test]
 async fn test_add_policy_same_name() {
     for direction in ["export", "import"] {
@@ -1128,30 +1134,26 @@ async fn test_add_policy_same_name() {
         )
         .await;
 
-        // AddPolicy with the same name, now rejecting the other prefix.
+        // AddPolicy with the same name, now rejecting the other prefix and
+        // accepting the rest with its default.
         target
             .client
             .add_policy(
                 "filter".to_string(),
-                vec![
-                    StatementConfig {
-                        conditions: Some(ConditionsConfig {
-                            prefix: Some("10.2.0.0/24".to_string()),
-                            ..Default::default()
-                        }),
-                        actions: Some(ActionsConfig {
-                            reject: Some(true),
-                            ..Default::default()
-                        }),
-                    },
-                    StatementConfig {
-                        conditions: None,
-                        actions: Some(ActionsConfig {
-                            accept: Some(true),
-                            ..Default::default()
-                        }),
-                    },
-                ],
+                vec![StatementConfig {
+                    conditions: Some(ConditionsConfig {
+                        prefix: Some("10.2.0.0/24".to_string()),
+                        ..Default::default()
+                    }),
+                    actions: Some(ActionsConfig {
+                        reject: Some(true),
+                        ..Default::default()
+                    }),
+                }],
+                Some(ActionsConfig {
+                    accept: Some(true),
+                    ..Default::default()
+                }),
             )
             .await
             .unwrap();

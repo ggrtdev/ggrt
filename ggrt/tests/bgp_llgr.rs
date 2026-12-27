@@ -989,6 +989,7 @@ async fn test_llgr_survives_vrp_update() {
                     }),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -1120,6 +1121,7 @@ async fn test_import_policy_change_applies_to_stale_routes() {
                     conditions: None,
                     actions: Some(case.actions),
                 }],
+                None,
             )
             .await
             .unwrap();

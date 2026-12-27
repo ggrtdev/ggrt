@@ -128,6 +128,7 @@ pub enum MgmtOp {
     AddPolicy {
         name: String,
         statements: Vec<StatementConfig>,
+        default_action: Option<ActionsConfig>,
         response: oneshot::Sender<Result<(), Error>>,
     },
     RemovePolicy {
@@ -360,9 +361,11 @@ impl BgpServer {
             MgmtOp::AddPolicy {
                 name,
                 statements,
+                default_action,
                 response,
             } => {
-                self.handle_add_policy(name, statements, response).await;
+                self.handle_add_policy(name, statements, default_action, response)
+                    .await;
             }
             MgmtOp::RemovePolicy { name, response } => {
                 self.handle_remove_policy(name, response).await;
