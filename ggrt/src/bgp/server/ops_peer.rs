@@ -161,9 +161,8 @@ impl BgpServer {
             peer.conn.next_hops = Some(nhs);
             peer.conn.capabilities = Some(negotiated_capabilities);
         }
-        if let Some(iface) = iface {
-            self.set_session_iface(peer_ip, Some(iface.index)).await;
-        }
+        self.set_session_iface(peer_ip, iface.map(|iface| iface.index))
+            .await;
     }
 
     /// The interface that the session between `local_addr` and `peer_addr` runs

@@ -18,6 +18,7 @@
 
 use super::BgpServer;
 use crate::bgp::log::{info, warn};
+use crate::bgp::peer::PeerOp;
 use crate::bgp::table::{ImportDecision, Path, PendingRoute, RouteDelta, RouteKey, RouteSource};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
@@ -417,75 +418,50 @@ impl BgpServer {
         delta
     }
 
-    /// Finds the interface of each session again: its address may have moved,
-    /// or the interface was created again with a new index.
+    /// Resets the sessions whose interface is gone.
     async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
         let peers: Vec<IpAddr> = self.peers.keys().copied().collect();
         for peer_addr in peers {
-            let Some(peer) = self.peers.get(&peer_addr) else {
-                continue;
-            };
-            let last_iface_exists = peer
-                .last_iface
-                .is_some_and(|index| ifaces.iter().any(|iface| iface.index == index));
-            let session_up = peer.conn.conn_info.is_some();
-            // Stale routes stay on the last interface while it exists.
-            if !session_up && last_iface_exists {
-                continue;
+            if !self.keeps_iface(ifaces, peer_addr) {
+                self.drop_session_iface(peer_addr).await;
             }
-
-            let found = match peer.last_known_local_addr() {
-                Some(local_addr) => self.match_iface(ifaces, local_addr, peer_addr).await,
-                None => None,
-            };
-            // Our address is gone, or we can't tell: keep the one we had.
-            if found.is_none() && last_iface_exists {
-                continue;
-            }
-            self.set_session_iface(peer_addr, found).await;
         }
     }
 
-    /// The one of `ifaces` that the session between `local_addr` and
-    /// `peer_addr` runs on. None if there is none or we can't tell.
-    async fn match_iface(
-        &self,
-        ifaces: &[InterfaceInfo],
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
-    ) -> Option<InterfaceIndex> {
-        match self.matching_ifaces(ifaces, local_addr, peer_addr)[..] {
-            [] => None,
-            [iface] => Some(iface.index),
-            // E.g. wg0 and wg1 both have our address. krib knows which one
-            // the route to the peer uses.
-            _ => self
-                .find_session_iface(local_addr, peer_addr)
-                .await
-                .map(|iface| iface.index),
-        }
-    }
-
-    /// The interfaces that the session between `local_addr` and `peer_addr` may
-    /// run on: the one the config names (`fe80::2%eth1`), or if it names none,
-    /// every one that has `local_addr`.
-    fn matching_ifaces<'a>(
-        &self,
-        ifaces: &'a [InterfaceInfo],
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
-    ) -> Vec<&'a InterfaceInfo> {
+    /// Whether the peer's session, or its stale routes if it is down, can stay on
+    /// its interface. Not if the interface was deleted, or if the session found it
+    /// by our address and it lost that.
+    fn keeps_iface(&self, ifaces: &[InterfaceInfo], peer_addr: IpAddr) -> bool {
+        let Some(peer) = self.peers.get(&peer_addr) else {
+            return true;
+        };
+        let Some(index) = peer.last_iface else {
+            return true;
+        };
+        let Some(iface) = ifaces.iter().find(|iface| iface.index == index) else {
+            return false;
+        };
         let peer_cfg = self.config.find_peer(peer_addr);
-        let name = peer_cfg.and_then(|peer_cfg| peer_cfg.interface());
-        let matching = ifaces.iter().filter(|iface| match name {
-            Some(name) => iface.name == name,
-            None => iface.addrs.contains(&local_addr),
-        });
-        matching.collect()
+        let named = peer_cfg.is_some_and(|peer_cfg| peer_cfg.interface().is_some());
+        let conn_info = peer.conn.conn_info.as_ref();
+        named || conn_info.is_none_or(|info| iface.addrs.contains(&info.local_addr))
     }
 
-    /// Saves the interface that the peer's session runs on, None if it was
-    /// deleted. If it changed, moves the peer's routes with a link-local next
+    /// Takes out the routes that need the interface of the peer's session, and
+    /// resets the session if it is up.
+    async fn drop_session_iface(&mut self, peer_addr: IpAddr) {
+        self.set_session_iface(peer_addr, None).await;
+        let Some(peer) = self.peers.get(&peer_addr) else {
+            return;
+        };
+        if peer.conn.conn_info.is_some() {
+            warn!(%peer_addr, "interface of the session is gone, resetting the session");
+            let _ = peer.peer_tx.send(PeerOp::HardReset);
+        }
+    }
+
+    /// Saves the interface that the peer's session runs on, None if it is gone or
+    /// we can't tell. If it changed, moves the peer's routes with a link-local next
     /// hop to the new one.
     ///
     /// Say the session moves from eth0 to eth1. A route with next hop fe80::2
@@ -521,7 +497,7 @@ impl BgpServer {
         let keys: Vec<RouteKey> = keys.into_iter().collect();
         match iface {
             Some(iface) => info!(%peer_ip, ?iface, "session moved to another interface"),
-            None => info!(%peer_ip, "interface of the session is gone"),
+            None => info!(%peer_ip, "session has no known interface"),
         }
         self.track_nhs(nhs);
         let delta = self.reapply_import_policy(peer_ip, Some(&keys));
@@ -718,7 +694,7 @@ mod tests {
             (
                 "created again",
                 vec![vec![], vec![iface(4, "eth0", &[local_addr])]],
-                Some(4),
+                None,
             ),
         ];
         for (name, changes, expected) in cases {

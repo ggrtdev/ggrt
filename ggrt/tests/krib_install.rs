@@ -17,8 +17,9 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::{ListRoutesRequest, RibType, Route, SessionConfig};
+use ggrt::bgp::grpc::proto::{BgpState, ListRoutesRequest, RibType, Route, SessionConfig};
 use ggrt::bgp::wire::msg::{read_bgp_message_bytes, MessageType};
+use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
@@ -27,7 +28,7 @@ use ggrt::krib::{
 };
 use ggrt::net::IpNetwork;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
@@ -382,8 +383,134 @@ fn iface(idx: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
 }
 
 #[tokio::test]
-async fn test_link_local_nh_follows_session_iface() {
+async fn test_session_iface_changes() {
+    let addr = "127.0.0.1";
+    let lo = || iface(1, "lo", &[]);
+    let wg0 = || iface(5, "wg0", &[addr]);
+    let wg1 = |idx| iface(idx, "wg1", &[addr]);
+    // The peer is on wg1, with index 6. wg0 and wg1 both have our address.
+    // (name, interfaces after the change, whether the session is reset)
+    let cases = [
+        ("wg1 deleted", vec![lo(), wg0()], true),
+        (
+            "wg1 deleted, only lo has our address",
+            vec![iface(1, "lo", &[addr])],
+            true,
+        ),
+        ("wg1 created again", vec![lo(), wg0(), wg1(7)], true),
+        (
+            "address moved from wg1 to lo",
+            vec![iface(1, "lo", &[addr]), wg0(), iface(6, "wg1", &[])],
+            true,
+        ),
+        ("wg0 deleted", vec![lo(), wg1(6)], false),
+        (
+            "address added to lo",
+            vec![iface(1, "lo", &[addr]), wg0(), wg1(6)],
+            false,
+        ),
+    ];
+    for (name, ifaces, reset) in cases {
+        let kernel = kernel_with_lo();
+        kernel.set_ifaces(vec![lo(), wg0(), wg1(6)]);
+        kernel.add_other_route(peer_route_on(6), false);
+        let (server, mut peer) = start_with_link_local_peer(&kernel).await;
+        poll_kernel(&kernel, link_local_route_on(6)).await;
+
+        kernel.set_ifaces(ifaces);
+        if !reset {
+            poll_while(
+                || async {
+                    kernel.routes() == link_local_route_on(6)
+                        && peer_state(&server).await == Some(BgpState::Established)
+                },
+                Duration::from_secs(1),
+                name,
+            )
+            .await;
+            continue;
+        }
+        let notif = peer.read_notification().await;
+        assert_eq!(
+            notif.error(),
+            &BgpError::Cease(CeaseSubcode::AdministrativeReset),
+            "{}",
+            name
+        );
+        // Also with graceful restart, none of its routes are kept.
+        poll_until(
+            || async { kernel.routes().is_empty() && !has_route(&server, "2001:db9::/32").await },
+            name,
+        )
+        .await;
+    }
+}
+
+/// wg0 and wg1 have our address, and no route says which one the peer is on. We
+/// must not guess, not even when only wg0 is left.
+#[tokio::test]
+async fn test_session_iface_unknown() {
+    let addr = "127.0.0.1";
     let kernel = kernel_with_lo();
+    let wg0 = iface(5, "wg0", &[addr]);
+    let wg1 = iface(6, "wg1", &[addr]);
+    let both = vec![iface(1, "lo", &[]), wg0.clone(), wg1];
+    kernel.set_ifaces(both.clone());
+    let (server, peer) = start_with_link_local_peer(&kernel).await;
+
+    for ifaces in [both.clone(), vec![iface(1, "lo", &[]), wg0]] {
+        kernel.set_ifaces(ifaces);
+        poll_while(
+            || async { kernel.routes().is_empty() && !has_route(&server, "2001:db9::/32").await },
+            Duration::from_secs(1),
+            "route used on a guessed interface",
+        )
+        .await;
+    }
+
+    // The next session finds it, once the kernel has a route to the peer.
+    drop(peer);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    kernel.add_other_route(peer_route_on(6), true);
+    kernel.set_ifaces(both);
+    let _peer = connect_link_local_peer(&server).await;
+    poll_kernel(&kernel, link_local_route_on(6)).await;
+}
+
+/// The routes of a peer that is down stay while its interface exists, and
+/// come back on the one of the next session.
+#[tokio::test]
+async fn test_stale_link_local_routes() {
+    let addr = "127.0.0.1";
+    let kernel = kernel_with_lo();
+    kernel.set_ifaces(vec![iface(6, "wg1", &[addr])]);
+    let (server, peer) = start_with_link_local_peer(&kernel).await;
+    poll_kernel(&kernel, link_local_route_on(6)).await;
+
+    drop(peer);
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    kernel.set_ifaces(vec![iface(6, "wg1", &[])]);
+    poll_while(
+        || async { kernel.routes() == link_local_route_on(6) },
+        Duration::from_secs(1),
+        "stale route not kept",
+    )
+    .await;
+
+    kernel.set_ifaces(vec![iface(7, "wg1", &[addr])]);
+    poll_kernel(&kernel, HashMap::new()).await;
+    poll_while(
+        || async { kernel.routes().is_empty() },
+        Duration::from_secs(1),
+        "stale route installed again without a session",
+    )
+    .await;
+    let _peer = connect_link_local_peer(&server).await;
+    poll_kernel(&kernel, link_local_route_on(7)).await;
+}
+
+/// A server on 127.0.0.1 with krib, and its peer 127.0.0.2.
+async fn start_with_link_local_peer(kernel: &MemoryKernel) -> (TestServer, FakePeer) {
     let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     let server = start_test_server_with_krib(config, kernel.clone()).await;
     server
@@ -398,29 +525,29 @@ async fn test_link_local_nh_follows_session_iface() {
         .await
         .unwrap();
     apply_permit_all(&server, "127.0.0.2").await;
-    let connect = || async {
-        let mut graceful_restart = build_gr_capability(120, false);
-        graceful_restart[5] = 2; // AFI = IPv6
-        let peer = FakePeer::connect_and_handshake(
-            Some("127.0.0.2"),
-            &server,
-            65002,
-            Ipv4Addr::new(2, 2, 2, 2),
-            Some(vec![
-                build_multiprotocol_capability_ipv6_unicast(),
-                build_capability_4byte_asn(65002),
-                graceful_restart,
-            ]),
-        )
-        .await;
-        poll_peer_established(&server, "127.0.0.2").await;
-        peer
-    };
-    let mut peer = connect().await;
+    let peer = connect_link_local_peer(&server).await;
+    (server, peer)
+}
 
-    // Only a link-local next hop: the session's local address 127.0.0.1 is on lo.
-    let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
-    let mp_reach = attr_mp_reach_ipv6(link_local, &[32, 0x20, 0x01, 0x0d, 0xb9]);
+/// Connects 127.0.0.2 with graceful restart. It sends 2001:db9::/32 with only
+/// the link-local next hop fe80::2.
+async fn connect_link_local_peer(server: &TestServer) -> FakePeer {
+    let mut graceful_restart = build_gr_capability(120, false);
+    graceful_restart[5] = 2; // AFI = IPv6
+    let mut peer = FakePeer::connect_and_handshake(
+        Some("127.0.0.2"),
+        server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv6_unicast(),
+            build_capability_4byte_asn(65002),
+            graceful_restart,
+        ]),
+    )
+    .await;
+    poll_peer_established(server, "127.0.0.2").await;
+    let mp_reach = attr_mp_reach_ipv6("fe80::2".parse().unwrap(), &[32, 0x20, 0x01, 0x0d, 0xb9]);
     let update = build_raw_update(
         &[],
         &[
@@ -432,128 +559,40 @@ async fn test_link_local_nh_follows_session_iface() {
         None,
     );
     peer.send_raw(&update).await;
+    peer
+}
 
-    let installed_on = |idx| {
-        let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
-        let route = KernelRoute {
-            prefix,
-            nhs: KernelNextHops::Inline(vec![KernelNextHop {
-                gateway: Gateway {
-                    addr: IpAddr::V6(link_local),
-                    ifindex: InterfaceIndex::new(idx).unwrap(),
-                    onlink: false,
-                },
-                weight: Weight::ONE,
-            }]),
-        };
-        HashMap::from([(prefix, route)])
+/// 2001:db9::/32 via fe80::2 on interface `idx`.
+fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, KernelRoute> {
+    let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
+    let route = KernelRoute {
+        prefix,
+        nhs: KernelNextHops::Inline(vec![KernelNextHop {
+            gateway: Gateway {
+                addr: "fe80::2".parse().unwrap(),
+                ifindex: InterfaceIndex::new(idx).unwrap(),
+                onlink: false,
+            },
+            weight: Weight::ONE,
+        }]),
     };
-    poll_kernel(&kernel, installed_on(1)).await;
+    HashMap::from([(prefix, route)])
+}
 
-    // The kernel's route to the peer goes through interface 6.
-    let peer_route = FibRoute {
+/// The kernel's route to 127.0.0.2, out of interface `idx`.
+fn peer_route_on(idx: u32) -> FibRoute {
+    FibRoute {
         nhs: vec![FibNextHop {
-            via: Via::Interface(InterfaceIndex::new(6).unwrap()),
+            via: Via::Interface(InterfaceIndex::new(idx).unwrap()),
             weight: Weight::ONE,
         }],
         ..other_route("127.0.0.2/32", None)
-    };
-    kernel.add_other_route(peer_route, false);
-
-    let addr = "127.0.0.1";
-    let wg0 = iface(5, "wg0", &[addr]);
-    let wg1 = iface(6, "wg1", &[addr]);
-    // (name, interfaces, index of the one the route goes through)
-    let steps = [
-        (
-            "address moved to eth1",
-            vec![iface(1, "lo", &[]), iface(2, "eth1", &[addr])],
-            Some(2),
-        ),
-        (
-            "the peer is on wg1",
-            vec![iface(1, "lo", &[]), wg0.clone(), wg1.clone()],
-            Some(6),
-        ),
-        ("tunnels deleted", vec![iface(1, "lo", &[])], None),
-        (
-            "eth1 created again",
-            vec![iface(1, "lo", &[]), iface(3, "eth1", &[addr])],
-            Some(3),
-        ),
-        ("eth1 deleted again", vec![iface(1, "lo", &[])], None),
-        (
-            "unrelated link with eth1's index",
-            vec![iface(1, "lo", &[]), iface(3, "eth9", &["192.0.2.1"])],
-            None,
-        ),
-        (
-            "eth1 back with another index",
-            vec![iface(3, "eth9", &["192.0.2.1"]), iface(4, "eth1", &[addr])],
-            Some(4),
-        ),
-        (
-            "address removed, eth1 is still there",
-            vec![iface(3, "eth9", &["192.0.2.1"]), iface(4, "eth1", &[])],
-            Some(4),
-        ),
-        (
-            "eth1 deleted, can't tell which tunnel the peer is on",
-            vec![wg0.clone(), iface(7, "wg2", &[addr])],
-            None,
-        ),
-        (
-            "address back on another link",
-            vec![iface(1, "lo", &[]), iface(3, "eth1", &[addr])],
-            Some(3),
-        ),
-    ];
-    let mut last_idx = Some(1);
-    for (name, ifaces, idx) in steps {
-        kernel.set_ifaces(ifaces);
-        let expected = idx.map(installed_on).unwrap_or_default();
-        let as_expected = || async {
-            kernel.routes() == expected
-                && has_route(&server, "2001:db9::/32").await == idx.is_some()
-        };
-        if idx == last_idx {
-            poll_while(as_expected, Duration::from_secs(1), name).await;
-        } else {
-            poll_until(as_expected, name).await;
-        }
-        last_idx = idx;
     }
+}
 
-    // The address moves while the session is down. The stale route goes
-    // through the new interface once the peer is back, without a new UPDATE.
-    drop(peer);
-    poll_peer_not_established(&server, "127.0.0.2").await;
-    kernel.set_ifaces(vec![iface(3, "eth1", &[]), wg0, wg1]);
-    poll_while(
-        || async { kernel.routes() == installed_on(3) },
-        Duration::from_secs(1),
-        "stale route moved without a session",
-    )
-    .await;
-    let mut peer = connect().await;
-    poll_kernel(&kernel, installed_on(6)).await;
-
-    // The link goes away while the session is down. The route was sent again,
-    // so it is kept for a second restart.
-    peer.send_raw(&update).await;
-    drop(peer);
-    poll_peer_not_established(&server, "127.0.0.2").await;
-    kernel.set_ifaces(vec![iface(1, "lo", &[])]);
-    poll_kernel(&kernel, HashMap::new()).await;
-    kernel.set_ifaces(vec![iface(6, "eth9", &["192.0.2.1"])]);
-    poll_while(
-        || async { kernel.routes().is_empty() },
-        Duration::from_secs(1),
-        "stale route installed on an unrelated link",
-    )
-    .await;
-    kernel.set_ifaces(vec![iface(5, "eth2", &[addr])]);
-    poll_kernel(&kernel, installed_on(5)).await;
+async fn peer_state(server: &TestServer) -> Option<BgpState> {
+    let peers = server.client.get_peers().await.ok()?;
+    BgpState::try_from(peers.first()?.state).ok()
 }
 
 /// Another program's route out of interface 1, through `gateway` if any.

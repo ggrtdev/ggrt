@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from topo import (
-    BGP_PORT, OUR_PROTO, Router, Topo, bgp_conf, block, peer_conf, poll_until, poll_while,
+    BGP_PORT, OUR_PROTO, LinkEnd, Router, Topo, bgp_conf, block, peer_conf, poll_until, poll_while,
 )
 
 PREFIX = "10.99.0.0/24"
@@ -136,6 +136,7 @@ def test_link_local_next_hop(topo: Topo) -> None:
     listen = f"[::]:{BGP_PORT}"
     peer_lines = [
         "extended-next-hop true",
+        "idle-hold-time-secs 1",
         block("family ipv4 unicast"),
         block("family ipv6 unicast"),
     ]
@@ -181,7 +182,72 @@ def test_link_local_next_hop(topo: Topo) -> None:
         poll_until(
             lambda: r2.has_our_route(prefix, r1.addr, r2.iface),
             f"{prefix} not installed via the interface created again",
+            60,
         )
+
+
+def test_tunnel_deleted(topo: Topo) -> None:
+    """r1 has two tunnels with the same IPv4 address:
+
+    r1's tunnel     r1's addresses         peer
+    to-alice-gre    172.20.0.1, fe80::1    alice, runs no BGP
+    to-bob-gre      172.20.0.1, fe80::1    bob, 172.20.0.30, fe80::30
+
+    bob sends r1 a route with next hop fe80::30. When to-bob-gre is deleted, r1 must
+    reset the session and drop the route. It must not move the route to alice's
+    tunnel. When to-bob-gre is created again, the route must come back.
+    """
+    r1, alice, bob = topo.router("r1"), topo.router("alice"), topo.router("bob")
+    topo.add_link(r1, alice)
+    topo.add_link(r1, bob)
+    r1_to_alice, r1_to_bob = r1.links
+
+    def add_tunnel(peer: Router, r1_end: LinkEnd) -> None:
+        tunnel = f"to-{peer.name}-gre"
+        r1.ip(f"link add {tunnel} type gre local {r1_end.addr} remote {peer.addr}")
+        r1.ip(f"link set {tunnel} addrgenmode none")
+        r1.ip(f"addr add 172.20.0.1/32 dev {tunnel}")
+        r1.ip(f"addr add fe80::1/64 dev {tunnel} nodad")
+        r1.ip(f"link set {tunnel} up")
+
+    add_tunnel(alice, r1_to_alice)
+    add_tunnel(bob, r1_to_bob)
+    r1.ip("route add 172.20.0.30/32 dev to-bob-gre")
+
+    bob.ip(f"link add to-r1-gre type gre local {bob.addr} remote {r1_to_bob.addr}")
+    bob.ip("link set to-r1-gre addrgenmode none")
+    bob.ip("addr add 172.20.0.30/32 peer 172.20.0.1/32 dev to-r1-gre")
+    bob.ip("addr add fe80::30/64 dev to-r1-gre nodad")
+    bob.ip("link set to-r1-gre up")
+
+    family_conf = block("family ipv6 unicast")
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "1.1.1.1",
+        peer_conf(
+            "bob", "172.20.0.30", "local-addr 172.20.0.1", "idle-hold-time-secs 1", family_conf,
+        ),
+    ))
+    bob.start("ggrtd", bgp_conf(
+        "2.2.2.2",
+        f"originate {PREFIX_V6} nexthop fe80::30",
+        peer_conf("r1", "172.20.0.1", family_conf),
+    ))
+
+    def installed() -> bool:
+        return r1.has_our_route(PREFIX_V6, "fe80::30", "to-bob-gre")
+
+    def dropped() -> bool:
+        return not r1.is_established() and not r1.has_bgp_route(PREFIX_V6) and not r1.our_routes(6)
+
+    poll_until(installed, "route not installed")
+
+    r1.ip("link del to-bob-gre")
+    poll_until(dropped, "session or route kept without the tunnel")
+    poll_while(dropped, "session or route came back without the tunnel", 2)
+
+    add_tunnel(bob, r1_to_bob)
+    r1.ip("route add 172.20.0.30/32 dev to-bob-gre")
+    poll_until(installed, "route not installed via the tunnel created again", 60)
 
 
 def test_recursive_next_hop(topo: Topo) -> None:
