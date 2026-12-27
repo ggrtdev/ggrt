@@ -236,20 +236,26 @@ fn build_ebgp_nh(
     checked_nh(prefix, *path.nh(), ipv6_for_ipv4)
 }
 
-/// Drop the link-local address from a next hop. If no global address is left,
-/// use the local address, or filter the route if it is not IPv6.
-// TODO: RFC 2545 Section 3 allows keeping the link-local when the peer and
-// the global next hop share our subnet.
+/// Next hop without its link-local address, which only works on the link it
+/// was learned on:
+/// - global and link-local: the global address
+/// - only link-local: our own address, if the route can use it
+/// - anything else: unchanged
+// TODO: Keep the link-local if we, the peer and the global next hop share a
+// subnet (RFC 2545 Section 3).
 fn drop_link_local_nh(
     nh: &NextHopAddr,
     local_nh: IpAddr,
     prefix: &IpNetwork,
 ) -> Option<NextHopAddr> {
     match nh {
-        NextHopAddr::Ipv6WithLinkLocal(global, _) if !global.is_unspecified() => {
-            Some(NextHopAddr::Ipv6(*global))
+        // No global address: the first field is `::` or the link-local again.
+        NextHopAddr::Ipv6WithLinkLocal(global, _)
+            if global.is_unspecified() || global.is_unicast_link_local() =>
+        {
+            link_local_replacement(local_nh, prefix)
         }
-        NextHopAddr::Ipv6WithLinkLocal(_, _) => link_local_replacement(local_nh, prefix),
+        NextHopAddr::Ipv6WithLinkLocal(global, _) => Some(NextHopAddr::Ipv6(*global)),
         NextHopAddr::Ipv6(addr) if addr.is_unicast_link_local() => {
             link_local_replacement(local_nh, prefix)
         }
@@ -257,10 +263,13 @@ fn drop_link_local_nh(
     }
 }
 
+/// Our own address, to replace a link-local next hop. None for an IPv6 route if
+/// we only have an IPv4 address.
 fn link_local_replacement(local_nh: IpAddr, prefix: &IpNetwork) -> Option<NextHopAddr> {
-    match local_nh {
-        IpAddr::V6(addr) => Some(NextHopAddr::Ipv6(addr)),
-        IpAddr::V4(_) => {
+    match (local_nh, prefix) {
+        (IpAddr::V6(addr), _) => Some(NextHopAddr::Ipv6(addr)),
+        (IpAddr::V4(addr), IpNetwork::V4(_)) => Some(NextHopAddr::Ipv4(addr)),
+        (IpAddr::V4(_), IpNetwork::V6(_)) => {
             warn!(%prefix, "filtering route with link-local next hop: no IPv6 local address");
             None
         }
@@ -699,6 +708,18 @@ mod tests {
                 Some(local_v6.into()),
             ),
             (
+                "link-local in both fields -> local",
+                NextHopAddr::Ipv6WithLinkLocal(link_local, link_local),
+                local_v6,
+                Some(local_v6.into()),
+            ),
+            (
+                "link-local in both fields, no IPv6 local address -> filtered",
+                NextHopAddr::Ipv6WithLinkLocal(link_local, link_local),
+                local_v4,
+                None,
+            ),
+            (
                 "link-local only -> local",
                 NextHopAddr::Ipv6(link_local),
                 local_v6,
@@ -944,6 +965,8 @@ mod tests {
         let ibgp_learned = ibgp_source(test_ip(1), test_bgp_id(1));
         let v4_nh = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1));
         let v6_nh = NextHopAddr::Ipv6("2001:db8::9".parse().unwrap());
+        let link_local: Ipv6Addr = "fe80::9".parse().unwrap();
+        let link_local_nh = NextHopAddr::Ipv6WithLinkLocal(link_local, link_local);
         let local_v6 = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
 
         struct TestCase {
@@ -1068,6 +1091,30 @@ mod tests {
                 local_next_hop: "1.1.1.1",
                 extended_next_hop: false,
                 expected: None,
+            },
+            TestCase {
+                name: "iBGP: IPv4 route with link-local NH -> local IPv4",
+                prefix: "10.0.0.0/24",
+                path_source: ebgp_learned,
+                path_next_hop: link_local_nh,
+                peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
+                next_hop_self: false,
+                local_next_hop: "1.1.1.1",
+                extended_next_hop: false,
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1))),
+            },
+            TestCase {
+                name: "iBGP + ENHE: IPv4 route with link-local NH -> local IPv4",
+                prefix: "10.0.0.0/24",
+                path_source: ebgp_learned,
+                path_next_hop: link_local_nh,
+                peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
+                next_hop_self: false,
+                local_next_hop: "1.1.1.1",
+                extended_next_hop: true,
+                expected: Some(NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1))),
             },
             TestCase {
                 name: "iBGP + ENHE: IPv4 route with IPv6 NH -> preserve",

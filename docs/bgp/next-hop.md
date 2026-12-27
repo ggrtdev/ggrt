@@ -8,7 +8,9 @@ sidebar:
 The next hop we send with a route depends on the peer:
 
 - eBGP peers, and peers with `next-hop-self`, get our own address.
-- iBGP peers and route server clients get the route's next hop unchanged.
+- iBGP peers and route server clients get the route's next hop unchanged. The
+  exception is a [link-local next hop](#link-local-next-hops) that a peer sent
+  us: iBGP peers don't get it.
 
 Our own address comes from the session. For the other family, we use the
 first address of that family on the session's interface, skipping loopback,
@@ -25,6 +27,33 @@ link-local and multicast addresses:
   hop, and a `next-hop-self` peer isn't sent the route.
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
+
+## Link-local next hops
+
+A link-local address only works on the link it was learned on. Say Alice peers
+with us over eth0 and has no global IPv6 address there, so her routes have the
+next hop fe80::9. Bob, an iBGP peer on another link, can't reach fe80::9, so we
+send him our own address instead:
+
+| Next hop from Alice | Next hop we send Bob |
+|---|---|
+| 2001:db8::9 and fe80::9 | 2001:db8::9 |
+| fe80::9, alone, twice or with `::` | our own address |
+
+If we have no IPv6 address to send him, he isn't sent Alice's IPv6 routes.
+
+Alice's IPv4 routes can have the next hop fe80::9 too, with extended next hop
+(RFC 8950). What we send Bob for those depends on his session:
+
+| Bob's session | Next hop for Alice's IPv4 routes |
+|---|---|
+| IPv4 | our IPv4 address |
+| IPv6 with extended next hop | our IPv6 address |
+| IPv6 without it | our interface's IPv4 address, or the route isn't sent if it has none |
+
+Route server clients get a link-local next hop unchanged, because a route server
+must not change it (RFC 7947 Section 2.2.1). A client on another link can't use
+it.
 
 ## Tunnels with the same IPv4 address
 
