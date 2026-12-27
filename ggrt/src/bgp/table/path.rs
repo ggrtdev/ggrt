@@ -491,15 +491,16 @@ impl AcceptedPath {
 
         // RFC 4271 Section 9.1.2.2 (f) for eBGP routes. iBGP routes with the same
         // ORIGINATOR_ID fall back to the peer's BGP Identifier
-        match (&self.path.source(), &other.path.source()) {
-            (RouteSource::Ebgp { bgp_id: a, .. }, RouteSource::Ebgp { bgp_id: b, .. }) => {
-                b.cmp(a) // reverse for "prefer lower"
-            }
-            (RouteSource::Ibgp { bgp_id: a, .. }, RouteSource::Ibgp { bgp_id: b, .. }) => {
-                b.cmp(a) // also break ties for iBGP routes
-            }
-            _ => Ordering::Equal,
+        let self_source = self.path.source();
+        let other_source = other.path.source();
+        match other_source.bgp_id().cmp(&self_source.bgp_id()) {
+            Ordering::Greater => return Ordering::Greater,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Equal => {}
         }
+
+        // RFC 4271 Section 9.1.2.2 (g): Prefer the lowest peer address
+        other_source.peer_ip().cmp(&self_source.peer_ip())
     }
 }
 
@@ -877,14 +878,35 @@ mod tests {
     }
 
     #[test]
-    fn test_peer_bgp_id_tiebreaker() {
-        let mut path1 = make_base_path();
-        let mut path2 = make_base_path();
-        path1.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(1), test_bgp_id(1)));
-        path2.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
+    fn test_peer_tiebreakers() {
+        // (name, source of the better path, source of the other path)
+        let tests = [
+            (
+                "eBGP: lower BGP ID wins over lower peer address",
+                ebgp_source(test_ip(2), test_bgp_id(1)),
+                ebgp_source(test_ip(1), test_bgp_id(2)),
+            ),
+            (
+                "eBGP: same BGP ID, lower peer address wins",
+                ebgp_source(test_ip(1), test_bgp_id(1)),
+                ebgp_source(test_ip(2), test_bgp_id(1)),
+            ),
+            (
+                "iBGP: same BGP ID, lower peer address wins",
+                ibgp_source(test_ip(1), test_bgp_id(1)),
+                ibgp_source(test_ip(2), test_bgp_id(1)),
+            ),
+        ];
 
-        // Lower BGP ID should win
-        assert_eq!(path1.best_path_cmp(&path2), Ordering::Greater);
+        for (name, better, worse) in tests {
+            let [better, worse] = [better, worse].map(|source| {
+                let mut path = make_base_path();
+                path.update_attrs(|attrs| attrs.source = source);
+                path
+            });
+            assert_eq!(better.best_path_cmp(&worse), Ordering::Greater, "{name}");
+            assert_eq!(worse.best_path_cmp(&better), Ordering::Less, "{name}");
+        }
     }
 
     #[test]

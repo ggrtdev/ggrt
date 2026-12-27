@@ -64,6 +64,10 @@ For gRPC calls and the internal requests behind them:
 - Say what a thing is, don't overexplain or justify it. Leave out where it
   comes from, which fn sets it, when to call it, and what the code already
   shows. Write `/// Resolved import policies.`
+- Don't overfit a comment to the change you are making. Describe the thing
+  itself, not the one case you added it for. Write
+  `// s4: router_id=1.1.1.1, peers only with s3`, not
+  `// s4: router_id=1.1.1.1 like s1, peers only with s3, for the peer_addr case`.
 - Don't refer to ggrt in the third person (`ggrt sends ...`). Write
   `we send ...`.
 
