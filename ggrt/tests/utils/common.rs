@@ -711,6 +711,24 @@ pub async fn setup_server_with_passive_peer() -> TestServer {
     server
 }
 
+/// The server's routes as sorted prefixes, without BGP-LS ones.
+pub async fn route_prefixes(server: &TestServer) -> Vec<String> {
+    let routes = server
+        .client
+        .list_routes(ListRoutesRequest::default())
+        .await
+        .unwrap();
+    let mut prefixes: Vec<String> = routes
+        .into_iter()
+        .filter_map(|route| match route.key {
+            Some(route::Key::Prefix(prefix)) => Some(prefix),
+            _ => None,
+        })
+        .collect();
+    prefixes.sort();
+    prefixes
+}
+
 /// Polls until each server's full RIB matches the expected routes exactly
 pub async fn poll_rib(expectations: &[(&TestServer, Vec<Route>)]) {
     poll_rib_with_timeout(expectations, Duration::from_secs(10)).await;

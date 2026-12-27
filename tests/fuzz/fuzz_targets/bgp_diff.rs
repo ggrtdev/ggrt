@@ -32,13 +32,11 @@ use ggrt::bgp::wire::utils::ParserError;
 use ggrt_fuzz::{check, decode_update, hex, prefix_set, Prefix};
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashSet;
-use std::net::IpAddr;
 
 /// bgpkit-parser's prefixes, without IPv4 multicast ones: we ignore those
 /// (RFC 4271 Section 6.3).
 fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
     list.iter()
-        .filter(|prefix| !matches!(prefix.prefix.addr(), IpAddr::V4(addr) if addr.is_multicast()))
         .map(|prefix| {
             Prefix::from_ip(
                 prefix.prefix.addr(),
@@ -46,6 +44,7 @@ fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
                 prefix.path_id,
             )
         })
+        .filter(|prefix| !(prefix.afi == 1 && prefix.addr[0] & 0xf0 == 0xe0))
         .collect()
 }
 

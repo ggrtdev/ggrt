@@ -64,6 +64,46 @@ async fn test_announce_withdraw() {
     assert!(verify_peers(&server2, vec![server1.to_peer(BgpState::Established)],).await);
 }
 
+/// RFC 4271 Section 4.3, RFC 4760 Section 5: the value of a prefix's trailing
+/// bits is irrelevant, so a withdrawal without them removes the route.
+#[tokio::test]
+async fn test_announce_withdraw_trailing_bits() {
+    struct Case {
+        afi: Afi,
+        sent: &'static str,
+        stored: &'static str,
+    }
+    let cases = [
+        Case {
+            afi: Afi::Ipv4,
+            sent: "10.3.58.0/20",
+            stored: "10.3.48.0/20",
+        },
+        Case {
+            afi: Afi::Ipv6,
+            sent: "2001:db8:33a::/44",
+            stored: "2001:db8:330::/44",
+        },
+    ];
+
+    let (server, mut peer) = setup_dual_stack_fake_peer().await;
+    for Case { afi, sent, stored } in cases {
+        let mp_reach = mp_reach(afi, Safi::Unicast, &nlri(sent, None));
+        let attrs = [attr_origin_igp(), attr_as_path_4byte(vec![65002])];
+        let msg = build_raw_update(&[], &[&attrs[0], &attrs[1], &mp_reach], &[], None);
+        peer.send_raw(&msg).await;
+        poll_until(
+            || async { route_prefixes(&server).await == [stored] },
+            &format!("{sent} is stored as {stored}"),
+        )
+        .await;
+
+        peer.send_raw(&withdraw(afi, Safi::Unicast, stored, None))
+            .await;
+        poll_route_withdrawal(&[&server]).await;
+    }
+}
+
 #[tokio::test]
 async fn test_announce_withdraw_mesh() {
     let (server1, server2, server3) = setup_three_meshed_servers(PeerConfig::default()).await;

@@ -14,9 +14,10 @@
 
 //! Builders for raw BGP messages, valid or malformed.
 
+use ggrt::bgp::wire::mp::{Afi, Safi};
 use ggrt::bgp::wire::msg::{MessageType, BGP_MARKER};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, Origin as MsgOrigin};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // Build raw BGP message from components
 pub fn build_raw_message(
@@ -82,6 +83,62 @@ pub fn attr_mp_reach_ipv6(nh: Ipv6Addr, nlri: &[u8]) -> Vec<u8> {
         value.len() as u8,
         &value,
     )
+}
+
+/// A prefix in NLRI encoding, with an ADD-PATH path ID if given.
+pub fn nlri(prefix: &str, path_id: Option<u32>) -> Vec<u8> {
+    let (addr, len) = prefix.split_once('/').unwrap();
+    let len: u8 = len.parse().unwrap();
+    let octets = match addr.parse::<IpAddr>().unwrap() {
+        IpAddr::V4(addr) => addr.octets().to_vec(),
+        IpAddr::V6(addr) => addr.octets().to_vec(),
+    };
+    let mut bytes = path_id
+        .map(|id| id.to_be_bytes().to_vec())
+        .unwrap_or_default();
+    bytes.push(len);
+    bytes.extend_from_slice(&octets[..len.div_ceil(8) as usize]);
+    bytes
+}
+
+/// MP_UNREACH_NLRI withdrawing `nlri` from the given family.
+pub fn mp_unreach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
+    let mut value = (afi as u16).to_be_bytes().to_vec();
+    value.push(safi as u8);
+    value.extend_from_slice(nlri);
+    build_attr_bytes(
+        attr_flags::OPTIONAL,
+        attr_type_code::MP_UNREACH_NLRI,
+        value.len() as u8,
+        &value,
+    )
+}
+
+/// MP_REACH_NLRI announcing `nlri` in the given family, next hop 10.0.0.1
+/// or 2001:db8::1.
+pub fn mp_reach(afi: Afi, safi: Safi, nlri: &[u8]) -> Vec<u8> {
+    let nh = match afi {
+        Afi::Ipv6 => "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
+        _ => Ipv4Addr::new(10, 0, 0, 1).octets().to_vec(),
+    };
+    let mut value = (afi as u16).to_be_bytes().to_vec();
+    value.push(safi as u8);
+    value.push(nh.len() as u8);
+    value.extend_from_slice(&nh);
+    value.push(0); // Reserved
+    value.extend_from_slice(nlri);
+    build_attr_bytes(
+        attr_flags::OPTIONAL,
+        attr_type_code::MP_REACH_NLRI,
+        value.len() as u8,
+        &value,
+    )
+}
+
+/// UPDATE withdrawing `prefix` from the given family.
+pub fn withdraw(afi: Afi, safi: Safi, prefix: &str, path_id: Option<u32>) -> Vec<u8> {
+    let mp_unreach = mp_unreach(afi, safi, &nlri(prefix, path_id));
+    build_raw_update(&[], &[&mp_unreach], &[], None)
 }
 
 // Build raw attribute bytes

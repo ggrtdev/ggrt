@@ -31,6 +31,17 @@ fn invalid_network_field() -> ParserError {
     }
 }
 
+/// Zero the bits after the prefix length. Their value is irrelevant
+/// (RFC 4271 Section 4.3, RFC 4760 Section 5).
+fn clear_trailing_bits(octets: &mut [u8], prefix_length: u8) {
+    let partial_bits = prefix_length % 8;
+    if partial_bits != 0 {
+        if let Some(last) = octets.get_mut(usize::from(prefix_length / 8)) {
+            *last &= 0xff << (8 - partial_bits);
+        }
+    }
+}
+
 /// Read one NLRI entry: optional path ID (RFC 7911 Section 3), prefix length
 /// and prefix bytes, zero-padded to N octets.
 fn read_nlri_entry<const N: usize>(
@@ -55,6 +66,7 @@ fn read_nlri_entry<const N: usize>(
     for (dst, src) in octets.iter_mut().zip(prefix) {
         *dst = *src;
     }
+    clear_trailing_bits(&mut octets, prefix_length);
     Ok((path_id, octets, prefix_length))
 }
 
@@ -138,6 +150,16 @@ pub fn is_valid_unicast_ipv4(ip: u32) -> bool {
 mod tests {
     use super::*;
     use crate::bgp::wire::msg_notification::{BgpError, UpdateMessageError};
+
+    fn nlri_list(prefixes: &[&str]) -> Vec<Nlri> {
+        prefixes
+            .iter()
+            .map(|prefix| Nlri {
+                prefix: prefix.parse().unwrap(),
+                path_id: None,
+            })
+            .collect()
+    }
 
     #[test]
     fn test_parse_nlri_list() {
@@ -272,6 +294,26 @@ mod tests {
                         path_id: Some(PathId::from(3)),
                     },
                 ],
+            ),
+            (
+                "trailing bits cleared",
+                vec![
+                    20, 10, 3, 0x3a, // 10.3.48.0/20
+                    1, 0xff, // 128.0.0.0/1
+                    2, 234, // 192.0.0.0/2, not multicast
+                    31, 10, 0, 0, 0xff, // 10.0.0.254/31
+                    32, 10, 0, 0, 0xff, // 10.0.0.255/32
+                    0,    // 0.0.0.0/0
+                ],
+                false,
+                nlri_list(&[
+                    "10.3.48.0/20",
+                    "128.0.0.0/1",
+                    "192.0.0.0/2",
+                    "10.0.0.254/31",
+                    "10.0.0.255/32",
+                    "0.0.0.0/0",
+                ]),
             ),
         ];
 
@@ -462,6 +504,16 @@ mod tests {
                         path_id: Some(PathId::from(2)),
                     },
                 ],
+            ),
+            (
+                "trailing bits cleared",
+                vec![
+                    44, 0x20, 0x01, 0x0d, 0xb8, 0x03, 0x3a, // 2001:db8:330::/44
+                    3, 0xff, // e000::/3
+                    0,    // ::/0
+                ],
+                false,
+                nlri_list(&["2001:db8:330::/44", "e000::/3", "::/0"]),
             ),
         ];
 
