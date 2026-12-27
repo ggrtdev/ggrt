@@ -14,6 +14,7 @@
 
 //! The kernel's interfaces and their addresses, and lookups in them.
 
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -24,6 +25,9 @@ use libc::{
     c_uint, freeifaddrs, getifaddrs, if_nametoindex, ifaddrs, sockaddr_in, sockaddr_in6,
     IFF_RUNNING, IFF_UP,
 };
+
+/// The flags of an interface that is admin up, with carrier.
+const UP_FLAGS: c_uint = (IFF_UP | IFF_RUNNING) as c_uint;
 
 /// An interface's index in the kernel, never 0. A rename keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,7 +67,7 @@ impl InterfaceInfo {
     }
 }
 
-/// Every interface, with its addresses in the kernel's order.
+/// Every interface by index, with its addresses in the kernel's order.
 pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
@@ -71,7 +75,7 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut ifaces: Vec<InterfaceInfo> = Vec::new();
+    let mut ifaces: BTreeMap<InterfaceIndex, InterfaceInfo> = BTreeMap::new();
     let mut current = list;
     while !current.is_null() {
         // SAFETY: `current` is an entry of the list getifaddrs returned.
@@ -82,33 +86,28 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
         let Ok(name_str) = name.to_str() else {
             continue;
         };
-        let position = match ifaces.iter().position(|iface| iface.name == name_str) {
-            Some(position) => position,
-            None => {
-                // SAFETY: `name` is a NUL-terminated string.
-                let index = unsafe { if_nametoindex(name.as_ptr()) };
-                let Some(index) = InterfaceIndex::new(index) else {
-                    continue;
-                };
-                let up_flags = (IFF_UP | IFF_RUNNING) as c_uint;
-                ifaces.push(InterfaceInfo {
-                    index,
-                    name: name_str.to_string(),
-                    addrs: Vec::new(),
-                    up: entry.ifa_flags & up_flags == up_flags,
-                });
-                ifaces.len() - 1
-            }
+        // An IPv4 address is listed under its label. For `eth0:1` this is the
+        // index of eth0.
+        // SAFETY: `name` is a NUL-terminated string.
+        let index = unsafe { if_nametoindex(name.as_ptr()) };
+        let Some(index) = InterfaceIndex::new(index) else {
+            continue;
         };
+        let iface = ifaces.entry(index).or_insert_with(|| InterfaceInfo {
+            index,
+            name: name_str.to_string(),
+            addrs: Vec::new(),
+            up: entry.ifa_flags & UP_FLAGS == UP_FLAGS,
+        });
         // SAFETY: a non-null `ifa_addr` points to a sockaddr of its family.
         if let Some(addr) = unsafe { ip_addr(entry) } {
-            ifaces[position].addrs.push(addr);
+            iface.addrs.push(addr);
         }
     }
 
     // SAFETY: `list` came from getifaddrs and isn't used after this.
     unsafe { freeifaddrs(list) };
-    Ok(ifaces)
+    Ok(ifaces.into_values().collect())
 }
 
 /// The entry's IPv4 or IPv6 address.

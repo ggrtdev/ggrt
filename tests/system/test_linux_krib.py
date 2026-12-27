@@ -250,6 +250,49 @@ def test_tunnel_deleted(topo: Topo) -> None:
     poll_until(installed, "route not installed via the tunnel created again", 60)
 
 
+def test_labelled_address(topo: Topo) -> None:
+    """r1 and r2 have a session over one link. r1's address has a label, which
+    isn't an interface of its own:
+
+    router    interface    address       label
+    r1        to-r2        10.200.0.1    to-r2:1
+    r2        to-r1        10.200.0.2    none
+
+    The kernel lists r1's address under its label, with the index of to-r2:
+
+    name       index    address
+    to-r2      100      none
+    to-r2:1    100      10.200.0.1
+
+    If r1's krib mistakes to-r2:1 for a second interface, r1's BGP looks up index
+    100, finds to-r2 without 10.200.0.1, and resets the session. BGP only checks
+    this when an interface changes, so the session comes up first.
+
+    The test adds a dummy interface, other, only to make BGP check. The session
+    doesn't use it. r1 must still find 10.200.0.1 on to-r2 and keep the session.
+    When 10.200.0.1 is removed, r1 must reset the session.
+    """
+    r1, r2 = linked_pair(topo)
+    r1.ip(f"addr del {r1.addr}/24 dev {r1.iface}")
+    r1.ip(f"addr add {r1.addr}/24 dev {r1.iface} label {r1.iface}:1")
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf("1.1.1.1", peer_conf("r2", r2.addr)))
+    r2.start("ggrtd", bgp_conf(
+        "2.2.2.2",
+        f"originate {PREFIX} nexthop {r2.addr}",
+        peer_conf("r1", r1.addr),
+    ))
+
+    def installed() -> bool:
+        return r1.is_established() and r1.has_our_route(PREFIX, r2.addr, r1.iface)
+
+    poll_until(installed, "route not installed")
+    r1.ip("link add other type dummy")
+    poll_while(installed, "session or route lost when an unrelated interface was added", 3)
+
+    r1.ip(f"addr del {r1.addr}/24 dev {r1.iface}")
+    poll_until(lambda: not r1.is_established(), "session kept without its address")
+
+
 def test_recursive_next_hop(topo: Topo) -> None:
     """r1 sends an iBGP route whose next hop is not on the link. r2 installs
     it only once a route other than the default reaches the next hop, and
