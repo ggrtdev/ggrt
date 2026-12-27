@@ -31,11 +31,11 @@ use crate::conf::fs::read_service_block;
 use crate::conf::lang;
 use crate::conf::lang::{lines, Item, Root, Service};
 use crate::conf::lang_bgp::{
-    is_printable_word, BgpLsBlock, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock,
+    is_printable_word, BgpLsBlock, BgpLsStmt, BgpServiceBody, BgpSetting, BgpStmt, BmpServerBlock,
     BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, JsonBlock, OriginateLsBlock,
     OriginateLsRoute, OriginateRoute, PreferCurrentPathBlock, PreferCurrentPathStmt,
     PrometheusBlock, PrometheusStmt, RpkiCacheBlock, RpkiCacheStmt, ServerGracefulRestartBlock,
-    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt,
+    ServerGracefulRestartStmt, TelemetryBlock, TelemetryStmt,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -463,24 +463,23 @@ impl BgpConfig {
 
         for setting in bgp.settings() {
             match setting {
-                Setting::Asn(val) => {
+                BgpSetting::Asn(val) => {
                     config.asn = *val;
                     has_asn = true;
                 }
-                Setting::RouterId(val) => {
+                BgpSetting::RouterId(val) => {
                     config.router_id = *val;
                     has_router_id = true;
                 }
-                Setting::ListenAddr(val) => config.listen_addr = val.clone(),
-                Setting::LogLevel(val) => config.log_level = val.clone(),
-                Setting::HoldTime(val) => config.hold_time_secs = *val,
-                Setting::ConnectRetry(val) => config.connect_retry_secs = *val,
-                Setting::ClusterId(val) => config.cluster_id = Some(*val),
-                Setting::SysName(val) => config.sys_name = Some(val.clone()),
-                Setting::SysDescr(val) => config.sys_descr = Some(val.clone()),
-                Setting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = Some(*val),
-                Setting::Originate(route) => config.originate.push(route.as_ref().clone()),
-                _ => {}
+                BgpSetting::ListenAddr(val) => config.listen_addr = val.clone(),
+                BgpSetting::LogLevel(val) => config.log_level = val.clone(),
+                BgpSetting::HoldTime(val) => config.hold_time_secs = *val,
+                BgpSetting::ConnectRetry(val) => config.connect_retry_secs = *val,
+                BgpSetting::ClusterId(val) => config.cluster_id = Some(*val),
+                BgpSetting::SysName(val) => config.sys_name = Some(val.clone()),
+                BgpSetting::SysDescr(val) => config.sys_descr = Some(val.clone()),
+                BgpSetting::EnhancedRrStaleTtl(val) => config.enhanced_rr_stale_ttl = Some(*val),
+                BgpSetting::Originate(route) => config.originate.push(route.as_ref().clone()),
             }
         }
 
@@ -629,35 +628,38 @@ impl BgpConfig {
     /// Settings at their default values are omitted so a parse-then-render
     /// round-trip preserves the source file's explicit-setting set.
     pub fn to_bgp_service_body(&self) -> Result<BgpServiceBody, String> {
-        let mut settings = vec![Setting::Asn(self.asn), Setting::RouterId(self.router_id)];
+        let mut settings = vec![
+            BgpSetting::Asn(self.asn),
+            BgpSetting::RouterId(self.router_id),
+        ];
         if self.listen_addr != default_listen_addr() {
-            settings.push(Setting::ListenAddr(self.listen_addr.clone()));
+            settings.push(BgpSetting::ListenAddr(self.listen_addr.clone()));
         }
         if self.log_level != default_log_level() {
-            settings.push(Setting::LogLevel(self.log_level.clone()));
+            settings.push(BgpSetting::LogLevel(self.log_level.clone()));
         }
         if self.hold_time_secs != HoldTime::default() {
-            settings.push(Setting::HoldTime(self.hold_time_secs));
+            settings.push(BgpSetting::HoldTime(self.hold_time_secs));
         }
         if self.connect_retry_secs != default_connect_retry_time() {
-            settings.push(Setting::ConnectRetry(self.connect_retry_secs));
+            settings.push(BgpSetting::ConnectRetry(self.connect_retry_secs));
         }
         if let Some(cid) = self.cluster_id {
-            settings.push(Setting::ClusterId(cid));
+            settings.push(BgpSetting::ClusterId(cid));
         }
         if let Some(name) = &self.sys_name {
-            settings.push(Setting::SysName(name.clone()));
+            settings.push(BgpSetting::SysName(name.clone()));
         }
         if let Some(descr) = &self.sys_descr {
-            settings.push(Setting::SysDescr(descr.clone()));
+            settings.push(BgpSetting::SysDescr(descr.clone()));
         }
         if let Some(ttl) = self.enhanced_rr_stale_ttl {
             if Some(ttl) != default_enhanced_rr_stale_ttl() {
-                settings.push(Setting::EnhancedRrStaleTtl(ttl));
+                settings.push(BgpSetting::EnhancedRrStaleTtl(ttl));
             }
         }
         for route in &self.originate {
-            settings.push(Setting::Originate(Box::new(route.clone())));
+            settings.push(BgpSetting::Originate(Box::new(route.clone())));
         }
 
         let mut blocks: Vec<BgpStmt> = Vec::new();

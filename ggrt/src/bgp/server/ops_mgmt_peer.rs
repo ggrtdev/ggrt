@@ -24,7 +24,7 @@ use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
 use crate::conf::bgp::{peer_block_from_config, PeerConfig};
 use crate::conf::lang::{push_block, remove_stmts};
-use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, PeerBlock, PeerKey, Setting};
+use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, PeerBlock, PeerKey, PeerSetting};
 use std::net::IpAddr;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -77,7 +77,7 @@ impl BgpServer {
     ) {
         let result = self
             .change_peer_config(peer_ip, |block| {
-                block.set(PeerKey::AdminDown, Setting::AdminDown(true))
+                block.set(PeerKey::AdminDown, PeerSetting::AdminDown(true))
             })
             .await;
         let _ = response.send(result);
@@ -91,7 +91,10 @@ impl BgpServer {
     ) {
         let result = self
             .change_peer_config(peer_ip, |block| match enabled {
-                true => block.set(PeerKey::GracefulShutdown, Setting::GracefulShutdown(true)),
+                true => block.set(
+                    PeerKey::GracefulShutdown,
+                    PeerSetting::GracefulShutdown(true),
+                ),
                 false => {
                     block.unset(PeerKey::GracefulShutdown);
                 }

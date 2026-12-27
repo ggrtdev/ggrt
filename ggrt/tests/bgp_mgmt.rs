@@ -42,9 +42,10 @@ use ggrt::conf::bgp::{
 use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
 use ggrt::conf::lang_bgp::{
-    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, FilterAction, LsLinkBlock, LsNlriKind,
-    LsNodeBlock, LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock,
-    PeerStmt, PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting, StatementBlock,
+    BgpServiceBody, BgpSetting, BgpStmt, FamilyBlock, FamilyDirective, FilterAction, LsLinkBlock,
+    LsNlriKind, LsNodeBlock, LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute,
+    PeerBlock, PeerSetting, PeerStmt, PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry,
+    StatementBlock,
 };
 use ggrt::telemetry::CaptureSink;
 use std::fs;
@@ -2585,9 +2586,9 @@ async fn test_ggsh_set_then_commit_persists() {
     let peer = PeerBlock {
         name: "peer1".to_string(),
         items: lines([
-            PeerStmt::Setting(Setting::Address("10.0.0.1".to_string())),
-            PeerStmt::Setting(Setting::RemoteAs(Asn::new(65002).unwrap())),
-            PeerStmt::Setting(Setting::NextHopSelf(true)),
+            PeerStmt::Setting(PeerSetting::Address("10.0.0.1".to_string())),
+            PeerStmt::Setting(PeerSetting::RemoteAs(Asn::new(65002).unwrap())),
+            PeerStmt::Setting(PeerSetting::NextHopSelf(true)),
             PeerStmt::Family(FamilyBlock {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
@@ -2614,11 +2615,11 @@ async fn test_ggsh_set_then_commit_persists() {
     };
     let body = BgpServiceBody {
         items: lines([
-            BgpStmt::Setting(Setting::Asn(asn)),
-            BgpStmt::Setting(Setting::RouterId(router_id)),
-            BgpStmt::Setting(Setting::ListenAddr(listen_addr.clone())),
-            BgpStmt::Setting(Setting::SysName("test-bgpgg-127.0.0.1".to_string())),
-            BgpStmt::Setting(Setting::SysDescr("test bgpgg router".to_string())),
+            BgpStmt::Setting(BgpSetting::Asn(asn)),
+            BgpStmt::Setting(BgpSetting::RouterId(router_id)),
+            BgpStmt::Setting(BgpSetting::ListenAddr(listen_addr.clone())),
+            BgpStmt::Setting(BgpSetting::SysName("test-bgpgg-127.0.0.1".to_string())),
+            BgpStmt::Setting(BgpSetting::SysDescr("test bgpgg router".to_string())),
             BgpStmt::Peer(peer),
             BgpStmt::Policy(policy),
             BgpStmt::PrefixList(prefix_list),

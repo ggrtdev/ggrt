@@ -42,9 +42,9 @@ use crate::conf::bgp::{AfiSafiConfig, BgpConfig, PeerConfig, TelemetrySink, Tunn
 use crate::conf::fs::{write_service_block, WRITE_LOCK_TIMEOUT};
 use crate::conf::lang::{remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{
-    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpStmt, LsAttrItem, LsLinkBlock,
-    LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock, OriginateLsRoute,
-    OriginateRoute, RouteOrigin, Setting,
+    is_printable_word, AsSegment, AsSegmentType, BgpServiceBody, BgpSetting, BgpStmt, LsAttrItem,
+    LsLinkBlock, LsNlriKind, LsNodeBlock, LsPrefixBlock, LsTlvEntry, OriginateLsBlock,
+    OriginateLsRoute, OriginateRoute, RouteOrigin,
 };
 use crate::net::IpNetwork;
 use crate::telemetry::{EmfSink, JsonSink, Sink, Unit};
@@ -424,7 +424,7 @@ pub(crate) async fn save_originates(
     );
     let edit = |body: &mut BgpServiceBody| {
         for (prefix, entry) in ip_entries {
-            let stmt = BgpStmt::Setting(Setting::Originate(Box::new(entry)));
+            let stmt = BgpStmt::Setting(BgpSetting::Originate(Box::new(entry)));
             set_stmt(&mut body.items, stmt, |stmt| {
                 ip_stmt_key(stmt).as_ref() == Some(&prefix)
             });
@@ -471,7 +471,7 @@ fn ls_key(entry: &OriginateLsRoute, identifier: u64) -> Option<LsNlri> {
 /// The prefix of an `originate` statement.
 fn ip_stmt_key(stmt: &BgpStmt) -> Option<IpNetwork> {
     match stmt {
-        BgpStmt::Setting(Setting::Originate(entry)) => ip_key(entry),
+        BgpStmt::Setting(BgpSetting::Originate(entry)) => ip_key(entry),
         _ => None,
     }
 }

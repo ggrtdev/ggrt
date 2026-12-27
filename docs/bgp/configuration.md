@@ -49,6 +49,8 @@ service bgp {
 
 `asn`, `router-id` and `listen-addr` can't change while the daemon runs, since they affect every session. To change them, stop the daemon, edit `ggrt.conf` and start it again. Everything else can change at runtime.
 
+A config with a setting in the wrong place is rejected. Peer settings such as `md5-key-file` are only allowed in a [peer block](#peer-block), and server settings such as `router-id` only directly under `service bgp`.
+
 ### Equally Good Paths
 
 Say eBGP peers A and B send equally good paths for 10.0.0.0/24, and A has the

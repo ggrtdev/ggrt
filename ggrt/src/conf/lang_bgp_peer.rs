@@ -15,16 +15,18 @@
 //! The `peer` block and its keywords.
 
 use crate::conf::bgp::{Afi, Safi};
+use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::{RestartTime, StaleTime};
 use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, peek_kind, push_block, remove_stmts,
     set_stmt, stmts, stmts_mut, take_word, write_block, Item, ParseError, Token, TokenKind,
 };
 use crate::conf::lang_bgp::{
-    check_once, check_once_block, expect_arg, open_block, parse_scalar, parse_setting, quote_word,
-    Setting, ValueKind,
+    check_once, check_once_block, expect_arg, open_block, parse_scalar, parse_setting, parse_value,
+    quote_word, BgpSetting, ValueKind,
 };
 use std::fmt;
+use std::net::IpAddr;
 
 /// `peer <NAME> { addr <ADDRESS> ... }` block.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,7 +38,7 @@ pub struct PeerBlock {
 /// A statement of a peer block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PeerStmt {
-    Setting(Setting),
+    Setting(PeerSetting),
     Family(FamilyBlock),
     /// `max-prefix N [action terminate|discard]`, for families without one.
     MaxPrefix {
@@ -50,7 +52,7 @@ pub enum PeerStmt {
 }
 
 impl PeerBlock {
-    pub fn settings(&self) -> impl Iterator<Item = &Setting> {
+    pub fn settings(&self) -> impl Iterator<Item = &PeerSetting> {
         stmts(&self.items).filter_map(|stmt| match stmt {
             PeerStmt::Setting(value) => Some(value),
             _ => None,
@@ -102,7 +104,7 @@ impl PeerBlock {
     }
 
     /// Set `setting`, in place of the one for the same key.
-    pub fn set(&mut self, key: PeerKey, setting: Setting) {
+    pub fn set(&mut self, key: PeerKey, setting: PeerSetting) {
         set_stmt(
             &mut self.items,
             PeerStmt::Setting(setting),
@@ -370,7 +372,15 @@ pub(super) fn parse_peer_block(
                 return Ok(PeerStmt::Llgr(parse_llgr_block(tokens, pos)?));
             }
             "family" => {}
-            _ => return Ok(PeerStmt::Setting(parse_setting(key, line, tokens, pos)?)),
+            _ => {
+                return Ok(PeerStmt::Setting(parse_setting(
+                    key,
+                    line,
+                    tokens,
+                    pos,
+                    PeerSetting::parse,
+                )?))
+            }
         }
         let afi_str = expect_arg(key, "afi", line, tokens, pos)?;
         let afi: Afi = afi_str
@@ -541,6 +551,126 @@ pub(super) fn parse_llgr_block(tokens: &[Token], pos: &mut usize) -> Result<Llgr
     Ok(LlgrBlock { items })
 }
 
+/// A setting of a peer block. Values are parsed at parse time.
+/// Boolean settings (next-hop-self, passive, etc.) take "true" or "false".
+#[derive(Debug, Clone, PartialEq)]
+pub enum PeerSetting {
+    Address(String),
+    RemoteAs(Asn),
+    Port(u16),
+    Md5KeyFile(String),
+    TtlMin(u8),
+    LocalAddr(IpAddr),
+    NextHopSelf(bool),
+    Passive(bool),
+    RrClient(bool),
+    RsClient(bool),
+    GracefulShutdown(bool),
+    DelayOpenTimeSecs(u64),
+    IdleHoldTimeSecs(u64),
+    DampPeerOscillations(bool),
+    AllowAutomaticStop(bool),
+    SendNotificationWithoutOpen(bool),
+    MinRouteAdvertisementIntervalSecs(u64),
+    EnforceFirstAs(bool),
+    SendRpkiCommunity(bool),
+    ExtendedNextHop(bool),
+    TunnelEncapAccept(bool),
+    TunnelEncapSend(bool),
+    Multihop(bool),
+    AdminDown(bool),
+    AddPathReceive(bool),
+}
+
+impl fmt::Display for PeerSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerSetting::Address(v) => write!(f, "addr {}", quote_word(v)),
+            PeerSetting::RemoteAs(v) => write!(f, "remote-as {}", v),
+            PeerSetting::Port(v) => write!(f, "port {}", v),
+            PeerSetting::Md5KeyFile(v) => write!(f, "md5-key-file {}", quote_word(v)),
+            PeerSetting::TtlMin(v) => write!(f, "ttl-min {}", v),
+            PeerSetting::LocalAddr(v) => write!(f, "local-addr {}", v),
+            PeerSetting::NextHopSelf(v) => write!(f, "next-hop-self {}", v),
+            PeerSetting::Passive(v) => write!(f, "passive {}", v),
+            PeerSetting::RrClient(v) => write!(f, "rr-client {}", v),
+            PeerSetting::RsClient(v) => write!(f, "rs-client {}", v),
+            PeerSetting::GracefulShutdown(v) => write!(f, "graceful-shutdown {}", v),
+            PeerSetting::DelayOpenTimeSecs(v) => write!(f, "delay-open-time-secs {}", v),
+            PeerSetting::IdleHoldTimeSecs(v) => write!(f, "idle-hold-time-secs {}", v),
+            PeerSetting::DampPeerOscillations(v) => write!(f, "damp-peer-oscillations {}", v),
+            PeerSetting::AllowAutomaticStop(v) => write!(f, "allow-automatic-stop {}", v),
+            PeerSetting::SendNotificationWithoutOpen(v) => {
+                write!(f, "send-notification-without-open {}", v)
+            }
+            PeerSetting::MinRouteAdvertisementIntervalSecs(v) => {
+                write!(f, "min-route-advertisement-interval-secs {}", v)
+            }
+            PeerSetting::EnforceFirstAs(v) => write!(f, "enforce-first-as {}", v),
+            PeerSetting::SendRpkiCommunity(v) => write!(f, "send-rpki-community {}", v),
+            PeerSetting::TunnelEncapAccept(v) => write!(f, "tunnel-encap-accept {}", v),
+            PeerSetting::TunnelEncapSend(v) => write!(f, "tunnel-encap-send {}", v),
+            PeerSetting::Multihop(v) => write!(f, "multihop {}", v),
+            PeerSetting::ExtendedNextHop(v) => write!(f, "extended-next-hop {}", v),
+            PeerSetting::AdminDown(v) => write!(f, "admin-down {}", v),
+            PeerSetting::AddPathReceive(v) => write!(f, "add-path-receive {}", v),
+        }
+    }
+}
+
+impl PeerSetting {
+    /// Parse a setting from a keyword and optional value word. Line-free;
+    /// config-file callers attach line context, ggsh uses the message directly.
+    pub fn parse(key: &str, value: Option<&str>) -> Result<PeerSetting, String> {
+        Ok(match key {
+            "addr" => PeerSetting::Address(parse_value(key, value)?),
+            "remote-as" => PeerSetting::RemoteAs(parse_value(key, value)?),
+            "port" => PeerSetting::Port(parse_value(key, value)?),
+            "md5-key-file" => PeerSetting::Md5KeyFile(parse_value(key, value)?),
+            "ttl-min" => PeerSetting::TtlMin(parse_value(key, value)?),
+            "local-addr" => PeerSetting::LocalAddr(parse_value(key, value)?),
+            "next-hop-self" => PeerSetting::NextHopSelf(parse_value(key, value)?),
+            "passive" => PeerSetting::Passive(parse_value(key, value)?),
+            "rr-client" => PeerSetting::RrClient(parse_value(key, value)?),
+            "rs-client" => PeerSetting::RsClient(parse_value(key, value)?),
+            "graceful-shutdown" => PeerSetting::GracefulShutdown(parse_value(key, value)?),
+            "delay-open-time-secs" => PeerSetting::DelayOpenTimeSecs(parse_value(key, value)?),
+            "idle-hold-time-secs" => PeerSetting::IdleHoldTimeSecs(parse_value(key, value)?),
+            "damp-peer-oscillations" => PeerSetting::DampPeerOscillations(parse_value(key, value)?),
+            "allow-automatic-stop" => PeerSetting::AllowAutomaticStop(parse_value(key, value)?),
+            "send-notification-without-open" => {
+                PeerSetting::SendNotificationWithoutOpen(parse_value(key, value)?)
+            }
+            "min-route-advertisement-interval-secs" => {
+                PeerSetting::MinRouteAdvertisementIntervalSecs(parse_value(key, value)?)
+            }
+            "enforce-first-as" => PeerSetting::EnforceFirstAs(parse_value(key, value)?),
+            "send-rpki-community" => PeerSetting::SendRpkiCommunity(parse_value(key, value)?),
+            "tunnel-encap-accept" => PeerSetting::TunnelEncapAccept(parse_value(key, value)?),
+            "tunnel-encap-send" => PeerSetting::TunnelEncapSend(parse_value(key, value)?),
+            "multihop" => PeerSetting::Multihop(parse_value(key, value)?),
+            "extended-next-hop" => PeerSetting::ExtendedNextHop(parse_value(key, value)?),
+            "admin-down" => PeerSetting::AdminDown(parse_value(key, value)?),
+            "add-path-receive" => PeerSetting::AddPathReceive(parse_value(key, value)?),
+            other if BgpSetting::has_key(other) => {
+                return Err(format!(
+                    "'{}' is a server setting, only allowed directly under service bgp",
+                    other
+                ))
+            }
+            other => return Err(format!("unknown setting '{}'", other)),
+        })
+    }
+
+    /// Whether `key` names a setting of a peer block.
+    pub(super) fn has_key(key: &str) -> bool {
+        matches!(key, "max-prefix" | "add-path-send")
+            || PeerKey::all()
+                .iter()
+                .any(|peer_key| peer_key.as_str() == key)
+    }
+}
+
 /// Per-peer settings inside `peer <name> { ... }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerKey {
@@ -573,43 +703,55 @@ pub enum PeerKey {
 
 impl PeerKey {
     /// Whether `setting` sets this key.
-    pub fn matches(self, setting: &Setting) -> bool {
+    pub fn matches(self, setting: &PeerSetting) -> bool {
         matches!(
             (self, setting),
-            (PeerKey::Address, Setting::Address(_))
-                | (PeerKey::RemoteAs, Setting::RemoteAs(_))
-                | (PeerKey::Port, Setting::Port(_))
-                | (PeerKey::Md5KeyFile, Setting::Md5KeyFile(_))
-                | (PeerKey::TtlMin, Setting::TtlMin(_))
-                | (PeerKey::LocalAddr, Setting::LocalAddr(_))
-                | (PeerKey::NextHopSelf, Setting::NextHopSelf(_))
-                | (PeerKey::Passive, Setting::Passive(_))
-                | (PeerKey::RrClient, Setting::RrClient(_))
-                | (PeerKey::RsClient, Setting::RsClient(_))
-                | (PeerKey::GracefulShutdown, Setting::GracefulShutdown(_))
-                | (PeerKey::DelayOpenTimeSecs, Setting::DelayOpenTimeSecs(_))
-                | (PeerKey::IdleHoldTimeSecs, Setting::IdleHoldTimeSecs(_))
+            (PeerKey::Address, PeerSetting::Address(_))
+                | (PeerKey::RemoteAs, PeerSetting::RemoteAs(_))
+                | (PeerKey::Port, PeerSetting::Port(_))
+                | (PeerKey::Md5KeyFile, PeerSetting::Md5KeyFile(_))
+                | (PeerKey::TtlMin, PeerSetting::TtlMin(_))
+                | (PeerKey::LocalAddr, PeerSetting::LocalAddr(_))
+                | (PeerKey::NextHopSelf, PeerSetting::NextHopSelf(_))
+                | (PeerKey::Passive, PeerSetting::Passive(_))
+                | (PeerKey::RrClient, PeerSetting::RrClient(_))
+                | (PeerKey::RsClient, PeerSetting::RsClient(_))
+                | (PeerKey::GracefulShutdown, PeerSetting::GracefulShutdown(_))
+                | (
+                    PeerKey::DelayOpenTimeSecs,
+                    PeerSetting::DelayOpenTimeSecs(_)
+                )
+                | (PeerKey::IdleHoldTimeSecs, PeerSetting::IdleHoldTimeSecs(_))
                 | (
                     PeerKey::DampPeerOscillations,
-                    Setting::DampPeerOscillations(_)
+                    PeerSetting::DampPeerOscillations(_)
                 )
-                | (PeerKey::AllowAutomaticStop, Setting::AllowAutomaticStop(_))
+                | (
+                    PeerKey::AllowAutomaticStop,
+                    PeerSetting::AllowAutomaticStop(_)
+                )
                 | (
                     PeerKey::SendNotificationWithoutOpen,
-                    Setting::SendNotificationWithoutOpen(_)
+                    PeerSetting::SendNotificationWithoutOpen(_)
                 )
                 | (
                     PeerKey::MinRouteAdvertisementIntervalSecs,
-                    Setting::MinRouteAdvertisementIntervalSecs(_)
+                    PeerSetting::MinRouteAdvertisementIntervalSecs(_)
                 )
-                | (PeerKey::EnforceFirstAs, Setting::EnforceFirstAs(_))
-                | (PeerKey::SendRpkiCommunity, Setting::SendRpkiCommunity(_))
-                | (PeerKey::ExtendedNextHop, Setting::ExtendedNextHop(_))
-                | (PeerKey::TunnelEncapAccept, Setting::TunnelEncapAccept(_))
-                | (PeerKey::TunnelEncapSend, Setting::TunnelEncapSend(_))
-                | (PeerKey::Multihop, Setting::Multihop(_))
-                | (PeerKey::AdminDown, Setting::AdminDown(_))
-                | (PeerKey::AddPathReceive, Setting::AddPathReceive(_))
+                | (PeerKey::EnforceFirstAs, PeerSetting::EnforceFirstAs(_))
+                | (
+                    PeerKey::SendRpkiCommunity,
+                    PeerSetting::SendRpkiCommunity(_)
+                )
+                | (PeerKey::ExtendedNextHop, PeerSetting::ExtendedNextHop(_))
+                | (
+                    PeerKey::TunnelEncapAccept,
+                    PeerSetting::TunnelEncapAccept(_)
+                )
+                | (PeerKey::TunnelEncapSend, PeerSetting::TunnelEncapSend(_))
+                | (PeerKey::Multihop, PeerSetting::Multihop(_))
+                | (PeerKey::AdminDown, PeerSetting::AdminDown(_))
+                | (PeerKey::AddPathReceive, PeerSetting::AddPathReceive(_))
         )
     }
 
@@ -822,28 +964,28 @@ service bgp {
         assert_eq!(peer1.name, "peer1");
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::Address("fe80::ade0%peer1-us3".into())));
+            .any(|setting| setting == &PeerSetting::Address("fe80::ade0%peer1-us3".into())));
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(Asn::new(4242423914).unwrap())));
+            .any(|setting| setting == &PeerSetting::RemoteAs(Asn::new(4242423914).unwrap())));
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::NextHopSelf(true)));
+            .any(|setting| setting == &PeerSetting::NextHopSelf(true)));
         assert!(peer1
             .settings()
-            .any(|setting| setting == &Setting::Port(1179)));
+            .any(|setting| setting == &PeerSetting::Port(1179)));
 
         let upstream = body.peers().nth(1).unwrap();
         assert_eq!(upstream.name, "upstream");
         assert!(upstream
             .settings()
-            .any(|setting| setting == &Setting::Address("10.0.0.1".into())));
+            .any(|setting| setting == &PeerSetting::Address("10.0.0.1".into())));
         assert!(upstream
             .settings()
-            .any(|setting| setting == &Setting::Passive(true)));
+            .any(|setting| setting == &PeerSetting::Passive(true)));
         assert!(upstream
             .settings()
-            .any(|setting| setting == &Setting::RrClient(true)));
+            .any(|setting| setting == &PeerSetting::RrClient(true)));
     }
 
     #[test]
@@ -903,10 +1045,82 @@ service bgp {
     }
 
     #[test]
+    fn test_peer_setting_parse_ok() {
+        let cases = vec![
+            ("port", Some("179"), PeerSetting::Port(179)),
+            ("ttl-min", Some("254"), PeerSetting::TtlMin(254)),
+            ("multihop", Some("false"), PeerSetting::Multihop(false)),
+            ("multihop", Some("true"), PeerSetting::Multihop(true)),
+            (
+                "local-addr",
+                Some("2001:db8::1"),
+                PeerSetting::LocalAddr("2001:db8::1".parse().unwrap()),
+            ),
+            (
+                "next-hop-self",
+                Some("true"),
+                PeerSetting::NextHopSelf(true),
+            ),
+            ("passive", Some("false"), PeerSetting::Passive(false)),
+            ("rr-client", Some("true"), PeerSetting::RrClient(true)),
+            ("rs-client", Some("true"), PeerSetting::RsClient(true)),
+            (
+                "extended-next-hop",
+                Some("true"),
+                PeerSetting::ExtendedNextHop(true),
+            ),
+            (
+                "graceful-shutdown",
+                Some("true"),
+                PeerSetting::GracefulShutdown(true),
+            ),
+            (
+                "addr",
+                Some("fe80::1%eth0"),
+                PeerSetting::Address("fe80::1%eth0".to_string()),
+            ),
+            (
+                "md5-key-file",
+                Some("/etc/bgp/x.key"),
+                PeerSetting::Md5KeyFile("/etc/bgp/x.key".to_string()),
+            ),
+        ];
+        for (key, value, expected) in cases {
+            let got = PeerSetting::parse(key, value).unwrap();
+            assert_eq!(got, expected, "for ({:?}, {:?})", key, value);
+        }
+    }
+
+    #[test]
+    fn test_peer_setting_parse_errors() {
+        let cases = vec![
+            ("remote-as", Some("0"), "invalid remote-as '0'"),
+            ("port", Some("99999"), "invalid port"),
+            ("next-hop-self", Some("yes"), "invalid next-hop-self 'yes'"),
+            ("next-hop-self", None, "next-hop-self requires a value"),
+            ("multihop", Some("yes"), "invalid multihop 'yes'"),
+            ("multihop", None, "multihop requires a value"),
+            ("weird-key", Some("x"), "unknown setting 'weird-key'"),
+            ("weird-key", None, "unknown setting 'weird-key'"),
+        ];
+        for (key, value, expected) in cases {
+            let err = PeerSetting::parse(key, value).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "for ({:?}, {:?}): expected {:?} in {:?}",
+                key,
+                value,
+                expected,
+                err
+            );
+        }
+    }
+
+    #[test]
     fn test_peer_key_parity() {
         for &key in PeerKey::all() {
             let value = sample_for(key.value_kind());
-            let parsed = Setting::parse(key.as_str(), Some(value));
+            let parsed = PeerSetting::parse(key.as_str(), Some(value));
             assert!(
                 parsed.is_ok(),
                 "PeerKey::{:?} ({}) failed to parse value {:?}: {:?}",
