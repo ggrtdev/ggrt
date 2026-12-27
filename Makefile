@@ -71,6 +71,8 @@ systest: setup
 	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
 	$(SYSTEST)
 
+# One pytest per test, in parallel.
 systest-linux: setup
 	cargo build --release --bin ggbgpd --bin ggrtd --bin ggsh
-	sudo CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" $(PYTEST) tests/system/test_linux_*.py
+	$(PYTEST) -q --collect-only tests/system/test_linux_*.py | sed -n 's|^test_|tests/system/test_|p' | \
+		sudo CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" xargs -P "$$(nproc)" -n 1 $(PYTEST) -q

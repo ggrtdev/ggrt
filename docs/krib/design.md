@@ -151,8 +151,16 @@ struct Destination {                  // one per prefix
 enum Route {
     // from a protocol: we select among these and install one
     Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NextHopGroup> },
-    // already in the kernel: only used to resolve next hops
-    Kernel { metric: u32, kind: FibRouteKind, nhs: Vec<FibNextHop> },
+    // already in the kernel: only used to resolve next hops. Boxed, or every
+    // protocol route would take as much memory as one of these
+    Kernel(Box<KernelRouteInfo>),
+}
+
+struct KernelRouteInfo {
+    metric: u32,
+    kind: FibRouteKind,
+    nhs: Vec<FibNextHop>,
+    other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
 }
 
 struct NextHopGroup {                 // shared by routes with the same next hops
@@ -203,6 +211,14 @@ krib follows every route in the main table, connected subnets included.
   `192.0.2.10/24` on eth0 and `192.0.2.11/24` on eth1, it has
   `192.0.2.0/24` twice. We keep both, so if eth1 loses carrier, next hops
   in that subnet go through eth0.
+- Two kernel routes can have the same prefix, metric and interface, and
+  differ only in something krib doesn't use, like the source address. With
+  `192.0.2.10/24` and `192.0.2.11/24` both on eth0, NetworkManager adds
+  `192.0.2.0/24 dev eth0` twice, once with each address as `src`. We keep
+  both routes, and tell them apart by the attributes we don't use, which we
+  store as the kernel sent them (`other_attrs`). So if `192.0.2.11` is
+  removed, its route goes away, the other one stays, and next hops in that
+  subnet are still reachable.
 - Ours are in the table already, as `Route::Protocol`. When the kernel
   reports one of them, we don't store it a second time: `fib_state` says
   whether the kernel has it.

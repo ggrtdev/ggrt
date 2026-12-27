@@ -40,12 +40,19 @@ pub enum Route {
         group: Arc<NextHopGroup>,
     },
     /// Already in the kernel, from the OS or another program. Only used to
-    /// resolve next hops.
-    Kernel {
-        metric: u32,
-        kind: FibRouteKind,
-        nhs: Vec<FibNextHop>,
-    },
+    /// resolve next hops. Boxed to keep `Route` small: there are few of these,
+    /// and up to millions from protocols.
+    Kernel(Box<KernelRouteInfo>),
+}
+
+/// A route of the OS or another program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelRouteInfo {
+    pub metric: u32,
+    pub kind: FibRouteKind,
+    pub nhs: Vec<FibNextHop>,
+    /// As in `FibRoute`.
+    pub other_attrs: Box<[u8]>,
 }
 
 impl Route {
@@ -55,28 +62,30 @@ impl Route {
             Route::Protocol {
                 protocol, metric, ..
             } => (*metric, false, Some(*protocol)),
-            Route::Kernel { metric, .. } => (*metric, true, None),
+            Route::Kernel(info) => (info.metric, true, None),
         }
     }
 
     pub fn metric(&self) -> u32 {
         match self {
-            Route::Protocol { metric, .. } | Route::Kernel { metric, .. } => *metric,
+            Route::Protocol { metric, .. } => *metric,
+            Route::Kernel(info) => info.metric,
         }
     }
 
     fn is_kernel(&self) -> bool {
-        matches!(self, Route::Kernel { .. })
+        matches!(self, Route::Kernel(_))
     }
 }
 
 impl From<FibRoute> for Route {
     fn from(route: FibRoute) -> Self {
-        Route::Kernel {
+        Route::Kernel(Box::new(KernelRouteInfo {
             metric: route.metric,
             kind: route.kind,
             nhs: route.nhs,
-        }
+            other_attrs: route.other_attrs,
+        }))
     }
 }
 
@@ -174,7 +183,7 @@ impl Destination {
         )?;
         match self.routes.remove(position) {
             Route::Protocol { group, .. } => Some(group),
-            Route::Kernel { .. } => None,
+            Route::Kernel(_) => None,
         }
     }
 
@@ -183,7 +192,7 @@ impl Destination {
     pub fn remove_kernel(&mut self, removed: u32) -> bool {
         let before = self.routes.len();
         self.routes
-            .retain(|route| !matches!(route, Route::Kernel { metric, .. } if *metric == removed));
+            .retain(|route| !matches!(route, Route::Kernel(info) if info.metric == removed));
         self.routes.len() != before
     }
 
@@ -203,7 +212,7 @@ impl Destination {
     /// The kernel's routes with this metric.
     pub fn kernel_routes_at(&self, wanted: u32) -> Vec<&Route> {
         self.kernel_routes()
-            .filter(|route| matches!(route, Route::Kernel { metric, .. } if *metric == wanted))
+            .filter(|route| matches!(route, Route::Kernel(info) if info.metric == wanted))
             .collect()
     }
 
@@ -217,7 +226,7 @@ impl Destination {
             Route::Protocol {
                 protocol, group, ..
             } => Some((*protocol, group)),
-            Route::Kernel { .. } => None,
+            Route::Kernel(_) => None,
         })
     }
 
@@ -237,7 +246,7 @@ impl Destination {
         self.routes
             .iter()
             .flat_map(|route| match route {
-                Route::Kernel { nhs, .. } => nhs.as_slice(),
+                Route::Kernel(info) => info.nhs.as_slice(),
                 Route::Protocol { .. } => &[],
             })
             .chain(stale.into_iter().flat_map(|stale| &stale.nhs))
@@ -330,13 +339,14 @@ impl RouteTable {
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         self.covering(addr)
             .find_map(|(prefix, dest)| match dest.kernel_routes().next()? {
-                Route::Kernel { metric, kind, nhs } => Some(FibRoute {
+                Route::Kernel(info) => Some(FibRoute {
                     prefix,
-                    metric: *metric,
+                    metric: info.metric,
                     ours: false,
-                    kind: *kind,
-                    nhs: nhs.clone(),
+                    kind: info.kind,
+                    nhs: info.nhs.clone(),
                     nh_group: None,
+                    other_attrs: info.other_attrs.clone(),
                 }),
                 Route::Protocol { .. } => None,
             })
@@ -350,7 +360,7 @@ mod tests {
     use crate::krib::kernel::{Gateway, Via};
 
     fn kernel_route(metric: u32, gateway: &str) -> Route {
-        Route::Kernel {
+        Route::Kernel(Box::new(KernelRouteInfo {
             metric,
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
@@ -361,7 +371,8 @@ mod tests {
                 }),
                 weight: Weight::ONE,
             }],
-        }
+            other_attrs: Box::default(),
+        }))
     }
 
     fn protocol_route(metric: u32, gateway: &str) -> Route {
@@ -427,11 +438,12 @@ mod tests {
             ("10.1.2.0/24", protocol_route(20, "192.0.2.5")),
             (
                 "10.9.0.0/16",
-                Route::Kernel {
+                Route::Kernel(Box::new(KernelRouteInfo {
                     metric: 0,
                     kind: FibRouteKind::Blackhole,
                     nhs: Vec::new(),
-                },
+                    other_attrs: Box::default(),
+                })),
             ),
         ];
         for (prefix, route) in routes {
