@@ -28,6 +28,9 @@ use crate::conf::lang_bgp::{
 use std::fmt;
 use std::net::IpAddr;
 
+/// Family directives that can repeat.
+const REPEATABLE_FAMILY_DIRECTIVES: &[&str] = &["import", "export"];
+
 /// `peer <NAME> { addr <ADDRESS> ... }` block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerBlock {
@@ -373,13 +376,9 @@ pub(super) fn parse_peer_block(
             }
             "family" => {}
             _ => {
-                return Ok(PeerStmt::Setting(parse_setting(
-                    key,
-                    line,
-                    tokens,
-                    pos,
-                    PeerSetting::parse,
-                )?))
+                let setting = parse_setting(key, line, tokens, pos, PeerSetting::parse)?;
+                check_once(&mut seen, key, line)?;
+                return Ok(PeerStmt::Setting(setting));
             }
         }
         let afi_str = expect_arg(key, "afi", line, tokens, pos)?;
@@ -391,11 +390,15 @@ pub(super) fn parse_peer_block(
             .parse()
             .map_err(|err| parse_err(line, format!("invalid safi '{}': {}", safi_str, err)))?;
         open_block(tokens, pos)?;
-        Ok(PeerStmt::Family(FamilyBlock {
-            afi,
-            safi,
-            items: parse_items(tokens, pos, "family", parse_family_directive)?,
-        }))
+        let items = parse_items(tokens, pos, "family", |key, line, tokens, pos| {
+            // A family can have several policies, and several blocks.
+            if !REPEATABLE_FAMILY_DIRECTIVES.contains(&key) {
+                let setting = format!("family {} {} {}", afi_str, safi_str, key);
+                check_once(&mut seen, &setting, line)?;
+            }
+            parse_family_directive(key, line, tokens, pos)
+        })?;
+        Ok(PeerStmt::Family(FamilyBlock { afi, safi, items }))
     })?;
     Ok(PeerBlock { name, items })
 }
