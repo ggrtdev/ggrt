@@ -263,6 +263,8 @@ pub enum PeerOp {
     },
     /// Config for the running session, changed by a commit.
     SetConfig(Box<PeerConfig>),
+    /// Address families whose routes still wait for selection after our restart.
+    SetDeferredAfiSafis(AfiSafiMask),
     /// Send End-of-RIB for an AFI/SAFI, once per session.
     SendEndOfRib {
         session_num: SessionNum,
@@ -310,6 +312,8 @@ pub struct Peer {
     local_config: LocalConfig,
     /// Address families whose routes the kernel preserved over our restart.
     preserved_afi_safis: AfiSafiMask,
+    /// Address families whose routes still wait for selection after our restart.
+    deferred_afi_safis: AfiSafiMask,
     krib: KribClient,
     /// Consecutive disconnect count for DampPeerOscillations backoff (RFC 4271 8.1.1)
     consecutive_down_count: u32,
@@ -384,6 +388,7 @@ impl Peer {
             peer_event_tx,
             local_config,
             preserved_afi_safis,
+            deferred_afi_safis: AfiSafiMask::NONE,
             krib,
             consecutive_down_count: 0,
             capabilities_suppressed: false,
@@ -773,6 +778,7 @@ pub mod test_helpers {
             peer_event_tx: PeerEventSender::new(peer_task_id(), peer_event_tx),
             local_config,
             preserved_afi_safis: AfiSafiMask::NONE,
+            deferred_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,

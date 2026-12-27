@@ -110,6 +110,14 @@ impl RestartManager {
         (!all_wait).then_some(ready)
     }
 
+    /// Address families whose routes aren't selected yet.
+    pub(super) fn deferred_afi_safis(&self) -> AfiSafiMask {
+        let families = self.deferred_families();
+        families
+            .iter()
+            .fold(AfiSafiMask::NONE, |mask, afi_safi| mask.with(afi_safi))
+    }
+
     fn deferred_families(&self) -> Vec<AfiSafi> {
         let deferral = self.deferral.iter();
         deferral
@@ -205,6 +213,12 @@ impl BgpServer {
         };
 
         let finished = self.restart_mgr.finish(&ready);
+        let deferred_afi_safis = self.restart_mgr.deferred_afi_safis();
+        for peer in self.peers.values() {
+            let _ = peer
+                .peer_op_tx
+                .send(PeerOp::SetDeferredAfiSafis(deferred_afi_safis));
+        }
         for afi_safi in ready {
             info!(%afi_safi, expired, "selecting routes after the restart");
             self.install_and_advertise(afi_safi);
@@ -363,6 +377,11 @@ mod tests {
             }
             server.check_deferral();
             assert_eq!(server.restart_mgr.deferral.is_none(), selected, "{}", name);
+            let sent_deferred = matches!(
+                peer_op_rx.try_recv(),
+                Ok(PeerOp::SetDeferredAfiSafis(AfiSafiMask::NONE))
+            );
+            assert_eq!(sent_deferred, selected, "{}", name);
             let sent_route = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendUpdate { .. }));
             let sent_eor = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendEndOfRib { .. }));
             assert_eq!((sent_route, sent_eor), (selected, selected), "{}", name);

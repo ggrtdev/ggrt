@@ -279,6 +279,8 @@ impl BgpServer {
             config,
             self.krib.client.clone(),
         );
+        let deferred_afi_safis = self.restart_mgr.deferred_afi_safis();
+        let _ = peer_op_tx.send(PeerOp::SetDeferredAfiSafis(deferred_afi_safis));
 
         tokio::spawn(async move {
             peer.run().await;

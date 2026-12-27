@@ -179,6 +179,9 @@ impl Peer {
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
+                        PeerOp::SetDeferredAfiSafis(afi_safis) => {
+                            self.deferred_afi_safis = afi_safis;
+                        }
                         PeerOp::ManualStop => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
                             self.try_process_event(&FsmEvent::ManualStop).await;
@@ -471,6 +474,7 @@ pub(super) mod tests {
             peer_event_tx: PeerEventSender::new(peer_task_id(), peer_event_tx),
             local_config,
             preserved_afi_safis: AfiSafiMask::NONE,
+            deferred_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,

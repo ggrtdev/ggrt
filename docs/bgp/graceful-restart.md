@@ -142,8 +142,9 @@ Speaker, and defer route selection until our peers have sent their routes
 1. In our OPEN for the first session with each peer, we set the Restart State
    (R) bit, and the Forwarding State (F) bit for IPv4 and IPv6 unicast if the
    kernel still has at least one of our routes of that family, even if others
-   are gone. The peer then keeps the routes it has from us. We collect the
-   peers' routes.
+   are gone. The peer then keeps the routes it has from us. If the session drops
+   while we wait, we set R again when it comes back. We collect the peers'
+   routes.
 2. While we wait, we install and advertise nothing, and don't send End-of-RIB.
    The kernel forwards with the old routes.
 3. Once every peer has sent End-of-RIB in its current session, we install the
@@ -172,8 +173,7 @@ for `stale-time`.
 
 ### When only a session drops
 
-With `service krib`, when the session comes back, we set F but not R: we didn't
-restart, and our routes are still in the kernel (RFC 4724 Section 4.2). Some
-implementations set F only after a restart. We chose to set it here too, so that
-the peer keeps using our routes when it reconnects. With F at 0 it would drop
-them until we send them again.
+With `service krib`, when the session comes back and we aren't waiting after a
+restart, we set F but not R: we didn't restart, and our routes are still in the
+kernel (RFC 4724 Section 4.2). F tells the peer to keep using our routes when it
+reconnects. With F at 0 it would drop them until we send them again.
