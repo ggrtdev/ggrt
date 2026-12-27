@@ -426,22 +426,43 @@ impl BgpServer {
         let sessions: Vec<(IpAddr, IpAddr)> = self
             .peers
             .iter()
-            .filter_map(|(peer_ip, peer)| {
-                Some((*peer_ip, peer.conn.conn_info.as_ref()?.local_addr))
+            .filter_map(|(peer_addr, peer)| {
+                Some((*peer_addr, peer.conn.conn_info.as_ref()?.local_addr))
             })
             .collect();
-        for (peer_ip, local_addr) in sessions {
-            let peer_cfg = self.config.find_peer(peer_ip);
-            let name = peer_cfg.and_then(|peer_cfg| peer_cfg.interface());
-            let iface = ifaces.iter().find(|iface| match name {
-                Some(name) => iface.name == name,
-                None => iface.addrs.contains(&local_addr),
-            });
-            // While there is none, keep the last one.
-            if let Some(iface) = iface {
-                self.set_session_iface(peer_ip, iface.index).await;
-            }
+        for (peer_addr, local_addr) in sessions {
+            let index = match self.matching_ifaces(ifaces, local_addr, peer_addr)[..] {
+                // Our address is gone: keep the interface we had.
+                [] => continue,
+                [iface] => iface.index,
+                // E.g. wg0 and wg1 both have our address. krib knows which one
+                // the route to the peer uses.
+                _ => match self.find_session_iface(local_addr, peer_addr).await {
+                    Some(iface) => iface.index,
+                    // It can't tell: keep the interface we had.
+                    None => continue,
+                },
+            };
+            self.set_session_iface(peer_addr, index).await;
         }
+    }
+
+    /// The interfaces that the session between `local_addr` and `peer_addr` may
+    /// run on: the one the config names (`fe80::2%eth1`), or if it names none,
+    /// every one that has `local_addr`.
+    fn matching_ifaces<'a>(
+        &self,
+        ifaces: &'a [InterfaceInfo],
+        local_addr: IpAddr,
+        peer_addr: IpAddr,
+    ) -> Vec<&'a InterfaceInfo> {
+        let peer_cfg = self.config.find_peer(peer_addr);
+        let name = peer_cfg.and_then(|peer_cfg| peer_cfg.interface());
+        let matching = ifaces.iter().filter(|iface| match name {
+            Some(name) => iface.name == name,
+            None => iface.addrs.contains(&local_addr),
+        });
+        matching.collect()
     }
 
     /// Saves the interface that the peer's session runs on. If it changed,

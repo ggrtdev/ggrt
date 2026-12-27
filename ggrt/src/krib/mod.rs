@@ -280,8 +280,12 @@ pub enum KribOp {
     Converged,
     /// The interface with this name, if any.
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
-    /// The interface that has this address of ours, if any.
-    InterfaceWithAddr(IpAddr, oneshot::Sender<Option<InterfaceInfo>>),
+    /// See `KribClient::get_session_iface`.
+    GetSessionInterface {
+        local_addr: IpAddr,
+        peer_addr: IpAddr,
+        reply: oneshot::Sender<Option<InterfaceInfo>>,
+    },
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Tracks next hops, and sends their states as an event.
@@ -439,13 +443,26 @@ impl KribClient {
         reply_rx.await.ok()?
     }
 
-    /// The interface that has this address of ours. None if there is none
-    /// or krib has stopped.
-    pub async fn iface_with_addr(&self, addr: IpAddr) -> Option<InterfaceInfo> {
+    /// Returns the interface that a session uses, from its two addresses.
+    ///
+    /// Example: our address 172.20.0.1 is on both wg0 and wg1. The peer is
+    /// 172.20.0.30, and the kernel's route to 172.20.0.30 uses wg1. So this
+    /// returns wg1.
+    ///
+    /// None if we can't tell: no interface has our address, or several have it
+    /// and the kernel has no route to the peer.
+    pub async fn get_session_iface(
+        &self,
+        local_addr: IpAddr,
+        peer_addr: IpAddr,
+    ) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(KribOp::InterfaceWithAddr(addr, reply_tx))
-            .ok()?;
+        let op = KribOp::GetSessionInterface {
+            local_addr,
+            peer_addr,
+            reply: reply_tx,
+        };
+        self.tx.send(op).ok()?;
         reply_rx.await.ok()?
     }
 
