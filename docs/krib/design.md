@@ -958,16 +958,43 @@ address is on both tunnels, so it doesn't tell us which one to use. The route to
 Bob does: it uses wg1. So we install 2001:db8:30::/48 via `fe80::9` on wg1. On wg0,
 Bob's traffic would go to Alice.
 
+#### The route uses an interface without our address
+
+Say Carol is a peer with `next-hop-self`. Our session with her runs between our
+loopback address 172.20.0.1 and hers, 172.20.0.2. We also use 172.20.0.1 on wg0:
+
+| Interface | Our addresses |
+|---|---|
+| lo | 172.20.0.1, fd42::1 |
+| wg0 | 172.20.0.1, fd42:20::1 |
+| eth0 | 10.0.0.1 |
+
+The kernel's route to Carol is `172.20.0.2 via 10.0.0.2 dev eth0`. The session
+runs over eth0. lo and wg0 only have its address:
+
+- Routes from Carol with a link-local next hop: we don't use them. 10.0.0.2 may be
+  another router on the way to her, and then her link-local address isn't on eth0's
+  link.
+- IPv6 routes to Carol over our IPv4 session: the next hop is the IPv6 address of the
+  first interface that has 172.20.0.1. That is lo, so we send fd42::1.
+
 #### No route to the peer
 
-Say wg0 and wg1 both have 172.20.0.1, and the kernel has no route to Bob when his
-session starts. We don't know which tunnel he is on. We don't guess, because a
-wrong guess sends his traffic to Alice. Until his session restarts:
+Say wg0 and wg1 both have 172.20.0.1, and the kernel has no route to Bob when our
+session with him starts. We don't know which tunnel he is on. We don't guess, because
+a wrong guess sends his traffic to Alice. The session stays up, but:
 
 - Routes from Bob with a link-local next hop: we don't use them.
 - IPv6 routes to Bob over his IPv4 session: the next hop must be our IPv6 address
   on his tunnel. We have one on each tunnel and don't know which one he can reach,
   so we don't send him either.
+
+We look up his tunnel only when the session starts. To fix it, add the route to Bob
+and restart the session.
+
+A default route doesn't count as a route to Bob: his own route, `172.20.0.30 dev wg1`,
+may be in another routing table, which we don't read. A blackhole doesn't count
+either.
 
 On FreeBSD this is always so, since we
 [don't read its routes yet](future-work.md#freebsd-route-writes).

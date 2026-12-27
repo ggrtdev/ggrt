@@ -66,30 +66,49 @@ flowchart LR
   us ---|"wg1, our IPv6 fd42:30::1"| bob["Bob: 172.20.0.30"]
 ```
 
-| Tunnel | Peer | Peer's IPv4 address | Our IPv4 address | Our IPv6 address |
-|---|---|---|---|---|
-| wg0 | Alice | 172.20.0.20 | 172.20.0.1 | fd42:20::1 |
-| wg1 | Bob | 172.20.0.30 | 172.20.0.1 | fd42:30::1 |
-
 When we send Bob an IPv6 route over his IPv4 session, the next hop must be
-fd42:30::1. He can't reach fd42:20::1, which is on Alice's tunnel.
-
-Our address 172.20.0.1 doesn't tell us which tunnel Bob is on, since both have
-it. Bob's address does: the kernel's main table has a route to 172.20.0.30, and
-it goes out of wg1:
+fd42:30::1. He can't reach fd42:20::1, which is on Alice's tunnel. Our address
+172.20.0.1 is on both tunnels, so we look at the kernel's route to Bob. It goes out
+of wg1:
 
 ```
 $ ip route show 172.20.0.30
 172.20.0.30 dev wg1 proto kernel scope link src 172.20.0.1
 ```
 
-Without a route to Bob in the main table, we can't tell which tunnel he is on. We
-don't guess, so we have no IPv6 address to send him. With `next-hop-self`, he isn't
-sent our IPv6 routes. Otherwise he gets them with their original next hop. This
-always happens on FreeBSD, where we don't read the kernel's routes yet.
+Without a route to Bob, we don't know which tunnel he is on, so we have no IPv6
+address to send him. With `next-hop-self`, he isn't sent our IPv6 routes. Otherwise he
+gets them with their original next hop. On FreeBSD this is always so, since we don't
+read the kernel's routes there yet.
 
 Before you change a tunnel or move a peer to another one, shut down the BGP session.
-Start it again afterwards.
+Start it again afterwards. If you delete wg1 while Bob's session is up, we reset the
+session and drop his routes.
 
-If you delete wg1 while Bob's session is up, we reset the session and drop his
+## Loopback address also on a tunnel
+
+Say Carol is a peer with `next-hop-self`. Our session with her uses loopback addresses,
+so that it doesn't depend on one link: 172.20.0.1 on our lo, and 172.20.0.2 on hers. We
+also use 172.20.0.1 on a tunnel, wg0:
+
+| Interface | Our IPv4 address | Our IPv6 address |
+|---|---|---|
+| lo | 172.20.0.1 | fd42::1 |
+| wg0 | 172.20.0.1 | fd42:20::1 |
+| eth0 | 10.0.0.1 | none |
+
+Our session with Carol runs over eth0. lo and wg0 only have its address, 172.20.0.1.
+For IPv6 routes, we send her lo's fd42::1. She already reaches 172.20.0.1 on lo, so
+she most likely has a route to fd42::1 too. If not, she needs one.
+
+This depends on the route to Carol in the kernel's main table:
+
+| Kernel's route to Carol | Next hop we send her |
+|---|---|
+| `172.20.0.2 via 10.0.0.2 dev eth0` | fd42::1, from lo, the first interface with 172.20.0.1 |
+| `172.20.0.2 dev wg0` | fd42:20::1, from wg0: the session runs over it |
+| none, a blackhole, or only a default route | none of ours |
+
+In the last case, Carol's own route may be in another routing table, which we don't
+read. She could be on wg0 or behind eth0, and we don't guess: she isn't sent our IPv6
 routes.

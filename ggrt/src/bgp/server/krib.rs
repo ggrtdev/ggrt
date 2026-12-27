@@ -441,8 +441,7 @@ impl BgpServer {
         let Some(iface) = ifaces.iter().find(|iface| iface.index == index) else {
             return false;
         };
-        let peer_cfg = self.config.find_peer(peer_addr);
-        let named = peer_cfg.is_some_and(|peer_cfg| peer_cfg.interface().is_some());
+        let named = self.named_iface(peer_addr).is_some();
         let conn_info = peer.conn.conn_info.as_ref();
         named || conn_info.is_none_or(|info| iface.addrs.contains(&info.local_addr))
     }

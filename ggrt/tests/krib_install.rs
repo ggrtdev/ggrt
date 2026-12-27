@@ -446,7 +446,7 @@ async fn test_session_iface_changes() {
     }
 }
 
-/// wg0 and wg1 have our address, and no route says which one the peer is on. We
+/// wg0 and wg1 have our address, and the route to the peer uses neither. We
 /// must not guess, not even when only wg0 is left.
 #[tokio::test]
 async fn test_session_iface_unknown() {

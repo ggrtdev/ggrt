@@ -52,11 +52,7 @@ impl BgpServer {
         if !remote_v6.ip().is_unicast_link_local() {
             return true;
         }
-        let Some(name) = self
-            .config
-            .find_peer(remote.ip())
-            .and_then(|cfg| cfg.interface())
-        else {
+        let Some(name) = self.named_iface(remote.ip()) else {
             return true;
         };
         match self.krib.iface(name).await {
