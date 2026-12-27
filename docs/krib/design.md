@@ -226,10 +226,17 @@ krib follows every route in the main table, connected subnets included.
   prohibit. Other tables and cached routes are left out.
 
 **Updates** come as kernel events. krib reads every route again when
-interfaces change and after lost events. A link going down deletes its
-routes without a message, so only a read shows what's gone. It also reads
-them again when an event doesn't tell which of several routes with the same
-prefix and metric changed.
+interfaces change, after lost events, and when an event doesn't tell which of
+several routes with the same prefix and metric changed.
+
+It has to read them when interfaces change because the kernel changes IPv4
+routes without a message when a link goes down or loses its last IPv4 address.
+Say eth1 loses its address, and `192.168.2.1` was reached through it:
+
+| Route | What the kernel does without a message |
+|---|---|
+| `10.6.0.0/24` via `192.168.2.1` | deletes it |
+| `10.5.0.1/32` via `192.168.1.1` on eth0 and `192.168.2.1` on eth1 | keeps it, but marks `192.168.2.1` as `dead` until eth1 has its address back |
 
 **If someone else deletes or changes our route**, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
@@ -664,6 +671,12 @@ Say BGP gives us `20.0.0.0/24` with next hop `10.5.0.1`, and two routes cover
 - A route in the kernel can have an `onlink` gateway: one that no connected
   subnet covers, common on unnumbered links. We write our route with `onlink`
   too, or the kernel would refuse it.
+- An interface can lose its only IPv4 address and stay up. Say `10.5.0.1/32`
+  goes through `192.168.1.1` on eth0 and `192.168.2.1` on eth1, and eth1 loses
+  its address. The kernel keeps the route, because `192.168.1.1` still works,
+  but marks `192.168.2.1` as `dead` and refuses any new route through it. So we
+  skip dead gateways and install `20.0.0.0/24` through `192.168.1.1` only. Once
+  eth1 has its address back, we use both again.
 - We skip a next hop with encapsulation, e.g. `encap mpls 100`. We can't
   write the encapsulation yet, and without it the traffic would go out with
   no label. Writing it is [future work](future-work.md#later).
