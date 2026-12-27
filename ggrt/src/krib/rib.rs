@@ -495,6 +495,20 @@ impl Rib {
         self.to_resolve.insert(prefix);
     }
 
+    /// Our routes in the kernel that are withdrawn and cover one of `gateways`.
+    /// Linux refuses an IPv6 gateway behind another gateway, so these have to
+    /// be deleted first.
+    pub fn withdrawn_covering(&self, gateways: impl Iterator<Item = IpAddr>) -> HashSet<IpNetwork> {
+        let gateways: HashSet<IpAddr> = gateways.filter(IpAddr::is_ipv6).collect();
+        gateways
+            .into_iter()
+            .flat_map(|gateway| self.routes.covering(gateway))
+            .filter(|(_, dest)| matches!(dest.fib_state, FibState::Installed(_)))
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| self.route_nhs(prefix).is_none())
+            .collect()
+    }
+
     /// The kernel's route `addr` goes through, skipping ours: longest match,
     /// then lowest metric.
     pub fn kernel_lookup(&self, addr: IpAddr) -> Option<FibRoute> {

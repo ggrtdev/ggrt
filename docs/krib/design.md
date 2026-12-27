@@ -293,6 +293,32 @@ installed `10.0.0.0/24 via 192.0.2.1`, and the gateway moves to `192.0.2.9`:
 **When we delete a route that is already gone**, that is fine: it counts as
 deleted.
 
+#### A gateway behind another gateway
+
+Linux accepts a gateway only if it is directly on a link. If a route says to
+reach the gateway through another router, Linux ignores that route for IPv4, but
+for IPv6 it refuses the gateway.
+
+Say eth0 is on `2001:db8::/64`, with two routers on that link:
+
+| Address | What it is |
+|---|---|
+| `2001:db8::1` | router 1 |
+| `2001:db8::2` | router 2 |
+| `2001:db8:5::/48` | a remote network. BGP says its next hop is router 1 |
+
+Normally we install `2001:db8:5::/48 via 2001:db8::1`. But if router 2 sends us
+the route `2001:db8::1/128 via 2001:db8::2` over BGP, it says "to reach router 1,
+go through router 2". While the kernel has it, it refuses router 1 as a gateway.
+
+**If that route is ours**, from BGP, we install `2001:db8:5::/48` through router 2
+too. When BGP withdraws the `/128`, `2001:db8:5::/48` has to move back to router 1:
+
+1. We delete `2001:db8::1/128` first, or the kernel would refuse router 1.
+2. We write `2001:db8:5::/48 via 2001:db8::1`.
+
+We delete other withdrawn routes only after we write the new ones.
+
 ### Startup and shutdown
 
 When we stop or crash, our routes and next hop objects stay in the kernel, and

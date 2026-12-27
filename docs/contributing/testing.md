@@ -199,6 +199,26 @@ needs the kernel or several daemons. Everything else goes in `ggrt/tests/`.
 `configure`, the kernel's routes), `bgp_conf`, `peer_conf`, `poll_until` and
 `poll_while`. When a test fails, pytest prints each daemon's log.
 
+If a test depends on its addresses or routes, describe them in the docstring:
+
+- Say what the setup is, then list the addresses or routes in a table with real
+  names and values. Align the columns with spaces.
+- Say who each address belongs to, e.g. `2001:db8:200::1, r1`.
+- After the table, say what must happen.
+
+```python
+def test_tunnels_with_same_address(topo: Topo) -> None:
+    """r1 has two tunnels with the same IPv4 address:
+
+    r1's tunnel    r1's addresses            peer
+    to-alice-gre   172.20.0.1, fd42:20::1    alice, 172.20.0.20, fd42:20::2
+    to-bob-gre     172.20.0.1, fd42:30::1    bob, 172.20.0.30, fd42:30::2
+
+    r1 sends both an IPv6 route with next-hop-self. alice must install it via
+    fd42:20::1, and bob via fd42:30::1.
+    """
+```
+
 Run one test, after `make systest` has built the binaries:
 
 ```bash

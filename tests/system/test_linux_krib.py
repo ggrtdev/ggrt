@@ -257,3 +257,59 @@ def test_recursive_next_hop(topo: Topo) -> None:
 
     r2.ip(f"route add 10.255.0.1/32 via 198.51.100.1 dev {r2.iface} onlink")
     poll_installed("198.51.100.1", onlink=True)
+
+
+def test_next_hop_behind_gateway(topo: Topo) -> None:
+    """r1 sends r2 two iBGP routes. The second covers the first one's next hop:
+
+    route                   next hop
+    2001:db8:99::/48        2001:db8:200::13, on their link
+    2001:db8:200::13/128    2001:db8:200::1, r1
+
+    With both, r2 installs the first via r1. When r1 withdraws the second, r2
+    must move the first to 2001:db8:200::13 without deleting it. The kernel
+    refuses that gateway while it still has the second route, so r2 must delete
+    the second route first.
+    """
+    r1, r2 = linked_pair(topo)
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr, *families),
+    ))
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX_V6} nexthop 2001:db8:200::13",
+        peer_conf("r2", r2.addr, *families),
+    ))
+
+    def poll_installed(gateway: str) -> None:
+        poll_until(
+            lambda: r2.has_our_route(PREFIX_V6, gateway, r2.iface),
+            f"route not installed via {gateway}",
+        )
+
+    poll_installed("2001:db8:200::13")
+    r1.configure("bgp", f"originate 2001:db8:200::13/128 nexthop {r1.addr_v6}")
+    poll_installed(r1.addr_v6)
+
+    monitor_path = topo.tmp_path / "monitor"
+    with monitor_path.open("w") as out:
+        monitor = r2.popen("ip", "-6", "monitor", "route", stdout=out)
+    try:
+        # It must listen before we withdraw the host route.
+        r2.ip("-6 route add 2001:db8:98::/48 dev lo")
+        poll_until(
+            lambda: "2001:db8:98::/48" in monitor_path.read_text()
+            or r2.ip("-6 route replace 2001:db8:98::/48 dev lo"),
+            "ip monitor did not start",
+        )
+        r1.configure("bgp", "unset originate 2001:db8:200::13/128")
+        poll_until(
+            lambda: "Deleted 2001:db8:200::13" in monitor_path.read_text(),
+            "host route not deleted",
+        )
+        poll_installed("2001:db8:200::13")
+    finally:
+        monitor.kill()
+        monitor.wait()
+    assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
