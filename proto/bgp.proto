@@ -835,6 +835,8 @@ message ListPoliciesResponse {
 message PolicyInfo {
     string name = 1;
     repeated StatementInfo statements = 2;
+    // Applies to the routes that no statement accepted or rejected.
+    optional ActionsConfig default_action = 3;
 }
 
 message StatementInfo {

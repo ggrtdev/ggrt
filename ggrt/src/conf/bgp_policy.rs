@@ -17,12 +17,12 @@
 use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{lines, stmts};
 use crate::conf::lang_bgp::{
-    AsPathSetBlock, BgpStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, Disposition,
-    ExtCommunitySetBlock, LabelRange, LargeCommunitySetBlock, MacAddr, MasklengthRange,
-    MatchClause, MatchOptionKind, MatchSetRef, MedSet, NeighborSetBlock, PolicyBlock, PolicyRule,
-    PrefixListBlock, PrefixListEntry, RpkiValidationKind, SetClause, StatementBlock, StatementStmt,
-    TunnelBlock, TunnelEncapSet, TunnelEndpointConfig, TunnelLabelHandling, TunnelProtocol,
-    TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
+    AsPathSetBlock, BgpStmt, CommunityOp, CommunityOpKind, CommunitySetBlock, ExtCommunitySetBlock,
+    FilterAction, LabelRange, LargeCommunitySetBlock, MacAddr, MasklengthRange, MatchClause,
+    MatchOptionKind, MatchSetRef, MedSet, NeighborSetBlock, PolicyBlock, PolicyRule,
+    PolicyStatementStmt, PrefixListBlock, PrefixListEntry, RpkiValidationKind, SetClause,
+    StatementBlock, TunnelBlock, TunnelEncapSet, TunnelEndpointConfig, TunnelLabelHandling,
+    TunnelProtocol, TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::iter;
@@ -227,6 +227,9 @@ impl DefinedSetConfig {
 pub struct PolicyDefinitionConfig {
     pub name: String,
     pub statements: Vec<StatementConfig>,
+    /// Applies to the routes that no statement accepted or rejected.
+    #[serde(default)]
+    pub default_action: Option<ActionsConfig>,
 }
 
 /// Statement definition from YAML
@@ -237,6 +240,17 @@ pub struct StatementConfig {
     #[serde(default)]
     pub conditions: ConditionsConfig,
     pub actions: ActionsConfig,
+}
+
+/// A statement that applies `actions` to every route.
+impl From<ActionsConfig> for StatementConfig {
+    fn from(actions: ActionsConfig) -> Self {
+        Self {
+            name: None,
+            conditions: ConditionsConfig::default(),
+            actions,
+        }
+    }
 }
 
 /// Conditions that must match for a statement to apply
@@ -402,12 +416,13 @@ pub struct LargeCommunityActionConfig {
 
 /// Convert a `PolicyBlock` into a runtime `PolicyDefinitionConfig`.
 /// `match <set> -> ACTION` becomes a statement with a `match_prefix_set`
-/// condition; `default -> ACTION` becomes a statement with no conditions.
+/// condition.
 /// Action strings outside `{accept, reject}` are a parse error.
 pub(super) fn policy_block_to_definition(
     block: &PolicyBlock,
 ) -> Result<PolicyDefinitionConfig, String> {
     let mut statements = Vec::new();
+    let mut default_action = None;
     for rule in block.rules() {
         match rule {
             PolicyRule::Match { set_name, action } => {
@@ -420,16 +435,10 @@ pub(super) fn policy_block_to_definition(
                         }),
                         ..Default::default()
                     },
-                    actions: action_to_config(action)?,
+                    actions: filter_action_to_config(action.parse()?),
                 });
             }
-            PolicyRule::Default { action } => {
-                statements.push(StatementConfig {
-                    name: None,
-                    conditions: ConditionsConfig::default(),
-                    actions: action_to_config(action)?,
-                });
-            }
+            PolicyRule::Default(blk) => default_action = Some(actions_from_blk(blk)),
             PolicyRule::Statement(stmt) => {
                 statements.push(statement_block_to_config(stmt)?);
             }
@@ -438,28 +447,28 @@ pub(super) fn policy_block_to_definition(
     Ok(PolicyDefinitionConfig {
         name: block.name.clone(),
         statements,
+        default_action,
     })
 }
 
-fn statement_block_to_config(block: &StatementBlock) -> Result<StatementConfig, String> {
+fn statement_block_to_config(blk: &StatementBlock) -> Result<StatementConfig, String> {
     let mut conditions = ConditionsConfig::default();
-    for clause in block.matches() {
+    for clause in blk.matches() {
         apply_match_clause(&mut conditions, clause)?;
     }
-    let mut actions = ActionsConfig::default();
-    for clause in block.sets() {
-        apply_set_clause(&mut actions, clause);
-    }
-    match block.disposition() {
-        Some(Disposition::Accept) => actions.accept = Some(true),
-        Some(Disposition::Reject) => actions.reject = Some(true),
-        None => {}
-    }
     Ok(StatementConfig {
-        name: block.name.clone(),
+        name: blk.name.clone(),
         conditions,
-        actions,
+        actions: actions_from_blk(blk),
     })
+}
+
+fn actions_from_blk(blk: &StatementBlock) -> ActionsConfig {
+    let filter_action = blk
+        .filter_action()
+        .map(filter_action_to_config)
+        .unwrap_or_default();
+    blk.sets().fold(filter_action, apply_set_clause)
 }
 
 fn apply_match_clause(
@@ -502,41 +511,68 @@ fn apply_match_clause(
     Ok(())
 }
 
-fn apply_set_clause(actions: &mut ActionsConfig, clause: &SetClause) {
+fn apply_set_clause(actions: ActionsConfig, clause: &SetClause) -> ActionsConfig {
     match clause {
-        SetClause::LocalPref(value) => actions.local_pref = Some(*value),
-        SetClause::Med(MedSet::Set(v)) => actions.med = Some(MedActionConfig::Set(*v)),
-        SetClause::Med(MedSet::Remove) => {
-            actions.med = Some(MedActionConfig::Remove { remove: true })
-        }
+        SetClause::LocalPref(value) => ActionsConfig {
+            local_pref: Some(*value),
+            ..actions
+        },
+        SetClause::Med(MedSet::Set(value)) => ActionsConfig {
+            med: Some(MedActionConfig::Set(*value)),
+            ..actions
+        },
+        SetClause::Med(MedSet::Remove) => ActionsConfig {
+            med: Some(MedActionConfig::Remove { remove: true }),
+            ..actions
+        },
         SetClause::Community(op) => {
-            actions.community.push(CommunityActionConfig {
+            let action = CommunityActionConfig {
                 operation: comm_op_to_str(op.op).to_string(),
                 communities: op.values.clone(),
-            });
+            };
+            ActionsConfig {
+                community: actions.community.into_iter().chain([action]).collect(),
+                ..actions
+            }
         }
         SetClause::ExtCommunity(op) => {
-            actions.ext_community.push(ExtCommunityActionConfig {
+            let action = ExtCommunityActionConfig {
                 operation: comm_op_to_str(op.op).to_string(),
                 ext_communities: op.values.clone(),
-            });
+            };
+            ActionsConfig {
+                ext_community: actions.ext_community.into_iter().chain([action]).collect(),
+                ..actions
+            }
         }
         SetClause::LargeCommunity(op) => {
-            actions.large_community.push(LargeCommunityActionConfig {
+            let action = LargeCommunityActionConfig {
                 operation: comm_op_to_str(op.op).to_string(),
                 large_communities: op.values.clone(),
-            });
+            };
+            ActionsConfig {
+                large_community: actions
+                    .large_community
+                    .into_iter()
+                    .chain([action])
+                    .collect(),
+                ..actions
+            }
         }
-        SetClause::SetRpkiState(v) => actions.set_rpki_state = Some(rpki_kind_to_config(*v)),
-        SetClause::TunnelEncap(op) => {
-            actions.tunnel_encap = Some(match op {
+        SetClause::SetRpkiState(value) => ActionsConfig {
+            set_rpki_state: Some(rpki_kind_to_config(*value)),
+            ..actions
+        },
+        SetClause::TunnelEncap(op) => ActionsConfig {
+            tunnel_encap: Some(match op {
                 TunnelEncapSet::Set(name) => TunnelEncapActionConfig::Set(name.clone()),
                 TunnelEncapSet::Remove => TunnelEncapActionConfig::Remove,
                 TunnelEncapSet::RemoveType(tunnel_type) => {
                     TunnelEncapActionConfig::RemoveType(tunnel_type.clone())
                 }
-            })
-        }
+            }),
+            ..actions
+        },
     }
 }
 
@@ -597,19 +633,28 @@ fn comm_op_from_str(s: &str) -> Result<CommunityOpKind, String> {
 
 /// Convert a runtime `PolicyDefinitionConfig` back into a `PolicyBlock`.
 /// Statements that fit the simple shorthand (single `match_prefix_set`
-/// with `Any` or no conditions, action exactly `accept` xor `reject`,
-/// no transformations, no statement name) emit as `match` / `default`.
-/// Anything else emits as a full `statement { ... }` block.
+/// with `Any`, action exactly `accept` xor `reject`, no transformations,
+/// no statement name) emit as `match`. Anything else emits as a full
+/// `statement { ... }` block. The default emits the same way, as
+/// `default ACTION` or `default { ... }`.
 pub fn policy_definition_to_block(def: &PolicyDefinitionConfig) -> Result<PolicyBlock, String> {
-    let mut rules = Vec::with_capacity(def.statements.len());
+    let mut rules = Vec::with_capacity(def.statements.len() + 1);
+    let to_blk = |stmt: &StatementConfig| {
+        statement_config_to_block(stmt).map_err(|err| format!("policy '{}': {}", def.name, err))
+    };
     for stmt in &def.statements {
-        if let Some(rule) = shorthand_for(stmt) {
-            rules.push(rule);
-        } else {
-            let block = statement_config_to_block(stmt)
-                .map_err(|err| format!("policy '{}': {}", def.name, err))?;
-            rules.push(PolicyRule::Statement(block));
-        }
+        rules.push(match shorthand_for(stmt) {
+            Some(rule) => rule,
+            None => PolicyRule::Statement(to_blk(stmt)?),
+        });
+    }
+    if let Some(actions) = &def.default_action {
+        rules.push(PolicyRule::Default(
+            match config_to_filter_action(actions) {
+                Some(filter_action) => StatementBlock::from(filter_action),
+                None => to_blk(&StatementConfig::from(actions.clone()))?,
+            },
+        ));
     }
     Ok(PolicyBlock {
         name: def.name.clone(),
@@ -617,9 +662,8 @@ pub fn policy_definition_to_block(def: &PolicyDefinitionConfig) -> Result<Policy
     })
 }
 
-/// Try to express `stmt` as a `match SET ACTION` or `default ACTION`
-/// shorthand. Returns `None` if any statement field falls outside the
-/// shorthand subset.
+/// Try to express `stmt` as a `match SET ACTION` shorthand. Returns `None`
+/// if any statement field falls outside the shorthand subset.
 fn shorthand_for(stmt: &StatementConfig) -> Option<PolicyRule> {
     if stmt.name.is_some() {
         return None;
@@ -648,7 +692,7 @@ fn shorthand_for(stmt: &StatementConfig) -> Option<PolicyRule> {
     if has_other_conditions {
         return None;
     }
-    let action = config_to_action(&stmt.actions)?;
+    let action = config_to_filter_action(&stmt.actions)?.to_string();
     match &conds.match_prefix_set {
         Some(set_ref) if set_ref.match_option == MatchOptionConfig::Any => {
             Some(PolicyRule::Match {
@@ -656,8 +700,7 @@ fn shorthand_for(stmt: &StatementConfig) -> Option<PolicyRule> {
                 action,
             })
         }
-        Some(_) => None,
-        None => Some(PolicyRule::Default { action }),
+        _ => None,
     }
 }
 
@@ -772,42 +815,38 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
         }));
     }
 
-    let disposition = match (acts.accept.unwrap_or(false), acts.reject.unwrap_or(false)) {
-        (true, false) => Some(Disposition::Accept),
-        (false, true) => Some(Disposition::Reject),
+    let filter_action = match (acts.accept.unwrap_or(false), acts.reject.unwrap_or(false)) {
+        (true, false) => Some(FilterAction::Accept),
+        (false, true) => Some(FilterAction::Reject),
         (false, false) => None,
         (true, true) => return Err("a statement cannot both accept and reject".to_string()),
     };
 
     let stmts = matches
         .into_iter()
-        .map(StatementStmt::Match)
-        .chain(sets.into_iter().map(StatementStmt::Set))
-        .chain(disposition.map(StatementStmt::Disposition));
+        .map(PolicyStatementStmt::Match)
+        .chain(sets.into_iter().map(PolicyStatementStmt::Set))
+        .chain(filter_action.map(PolicyStatementStmt::FilterAction));
     Ok(StatementBlock {
         name: stmt.name.clone(),
         items: lines(stmts),
     })
 }
 
-fn action_to_config(action: &str) -> Result<ActionsConfig, String> {
-    match action {
-        "accept" => Ok(ActionsConfig {
+fn filter_action_to_config(filter_action: FilterAction) -> ActionsConfig {
+    match filter_action {
+        FilterAction::Accept => ActionsConfig {
             accept: Some(true),
             ..Default::default()
-        }),
-        "reject" => Ok(ActionsConfig {
+        },
+        FilterAction::Reject => ActionsConfig {
             reject: Some(true),
             ..Default::default()
-        }),
-        other => Err(format!(
-            "policy rule action must be 'accept' or 'reject', got '{}'",
-            other
-        )),
+        },
     }
 }
 
-fn config_to_action(actions: &ActionsConfig) -> Option<String> {
+fn config_to_filter_action(actions: &ActionsConfig) -> Option<FilterAction> {
     let accept = actions.accept.unwrap_or(false);
     let reject = actions.reject.unwrap_or(false);
     let has_transform = actions.local_pref.is_some()
@@ -821,8 +860,8 @@ fn config_to_action(actions: &ActionsConfig) -> Option<String> {
         return None;
     }
     match (accept, reject) {
-        (true, false) => Some("accept".to_string()),
-        (false, true) => Some("reject".to_string()),
+        (true, false) => Some(FilterAction::Accept),
+        (false, true) => Some(FilterAction::Reject),
         _ => None,
     }
 }
@@ -1028,7 +1067,7 @@ service bgp {
         assert_eq!(config.policy_definitions.len(), 1);
         let policy = &config.policy_definitions[0];
         assert_eq!(policy.name, "mine-only");
-        assert_eq!(policy.statements.len(), 2);
+        assert_eq!(policy.statements.len(), 1);
         assert_eq!(
             policy.statements[0]
                 .conditions
@@ -1038,8 +1077,10 @@ service bgp {
             Some("my-prefixes")
         );
         assert_eq!(policy.statements[0].actions.accept, Some(true));
-        assert!(policy.statements[1].conditions.match_prefix_set.is_none());
-        assert_eq!(policy.statements[1].actions.reject, Some(true));
+        assert_eq!(
+            policy.default_action,
+            Some(filter_action_to_config(FilterAction::Reject))
+        );
 
         assert_eq!(config.defined_sets.prefix_sets.len(), 1);
         let set = &config.defined_sets.prefix_sets[0];
@@ -1062,6 +1103,57 @@ service bgp {
             reparsed.defined_sets.prefix_sets[0].prefixes.len(),
             set.prefixes.len()
         );
+    }
+
+    #[test]
+    fn test_policy_default_round_trip() {
+        let accept_all = StatementConfig::from(filter_action_to_config(FilterAction::Accept));
+        let reject = filter_action_to_config(FilterAction::Reject);
+        let set_and_accept = ActionsConfig {
+            local_pref: Some(50),
+            accept: Some(true),
+            ..Default::default()
+        };
+        let set_only = ActionsConfig {
+            local_pref: Some(50),
+            ..Default::default()
+        };
+        let cases = [
+            (vec![], Some(reject.clone()), "{\n  default reject\n}"),
+            (
+                vec![],
+                Some(set_and_accept),
+                "{\n  default {\n    set local-pref 50\n    accept\n  }\n}",
+            ),
+            (
+                vec![],
+                Some(set_only),
+                "{\n  default {\n    set local-pref 50\n  }\n}",
+            ),
+            // A statement without conditions isn't the default.
+            (
+                vec![accept_all.clone()],
+                None,
+                "{\n  statement {\n    accept\n  }\n}",
+            ),
+            (
+                vec![accept_all],
+                Some(reject),
+                "{\n  statement {\n    accept\n  }\n  default reject\n}",
+            ),
+        ];
+        for (statements, default_action, want) in cases {
+            let policy = PolicyDefinitionConfig {
+                name: "filter".to_string(),
+                statements,
+                default_action,
+            };
+            let text = policy_definition_to_block(&policy).unwrap().to_string();
+            assert_eq!(text, format!("policy filter {want}"));
+            let conf = format!("service bgp {{\nasn 1\nrouter-id 1.1.1.1\n{text}\n}}");
+            let config = BgpConfig::from_conf_str(&conf).unwrap();
+            assert_eq!(config.policy_definitions, [policy]);
+        }
     }
 
     #[test]
@@ -1313,6 +1405,7 @@ service bgp {
             .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "kitchen-sink".to_string(),
+            default_action: None,
             statements: vec![StatementConfig {
                 name: Some("st1".to_string()),
                 conditions: ConditionsConfig {
@@ -1447,6 +1540,7 @@ service bgp {
             .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "p".to_string(),
+            default_action: None,
             statements: vec![StatementConfig {
                 name: None,
                 conditions: ConditionsConfig::default(),
@@ -1476,6 +1570,7 @@ service bgp {
             .with_hold_time(HoldTime::new(90).unwrap());
         config.policy_definitions.push(PolicyDefinitionConfig {
             name: "rich".to_string(),
+            default_action: None,
             statements: vec![StatementConfig {
                 name: None,
                 conditions: ConditionsConfig {

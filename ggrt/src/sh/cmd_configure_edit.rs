@@ -21,10 +21,10 @@ use ggrt::conf::lang::{lines, push_block, push_stmt, remove_stmts, set_stmt, Ite
 use ggrt::conf::lang_bgp::{
     BgpKey, BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerKey,
     BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
-    JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
+    FilterAction, JsonBlock, OriginateRoute, PeerBlock, PeerKey, PeerStmt, PolicyBlock, PolicyRule,
     PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
     RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
-    ServerGracefulRestartStmt, Setting, TelemetryBlock, TelemetryStmt,
+    ServerGracefulRestartStmt, Setting, StatementBlock, TelemetryBlock, TelemetryStmt,
 };
 use ggrt::conf::lang_krib::{KribKey, KribServiceBody, KribStmt};
 use std::str::FromStr;
@@ -173,11 +173,10 @@ pub fn apply_set_policy_match(
 pub fn apply_set_policy_default(shell: &mut Shell, name: &str, action: &str) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
     let policy = policy_mut(body, name)?;
-    let rule = PolicyRule::Default {
-        action: action.to_string(),
-    };
+    let filter_action: FilterAction = action.parse()?;
+    let rule = PolicyRule::Default(StatementBlock::from(filter_action));
     set_stmt(&mut policy.items, rule, |rule| {
-        matches!(rule, PolicyRule::Default { .. })
+        matches!(rule, PolicyRule::Default(_))
     });
     Ok(())
 }
@@ -820,6 +819,7 @@ mod tests {
     use super::*;
     use crate::cmd_configure::tests::setup_bgp;
     use ggrt::conf::bgp::{Asn, HoldTime, TransportType};
+    use ggrt::conf::lang_bgp::PolicyStatementStmt;
 
     #[test]
     fn test_apply_set_top() {
@@ -968,7 +968,25 @@ mod tests {
         assert!(policy.rules().any(|r| matches!(r,
             PolicyRule::Match { set_name, action } if set_name == "other" && action == "accept")));
         assert!(policy.rules().any(|r| matches!(r,
-            PolicyRule::Default { action } if action == "reject")));
+            PolicyRule::Default(blk) if blk.filter_action() == Some(FilterAction::Reject))));
+    }
+
+    #[test]
+    fn test_apply_set_policy_default_replaces_block() {
+        let mut shell = setup_bgp();
+        let body = bgp_body_mut(&mut shell).unwrap();
+        let blk = StatementBlock {
+            name: None,
+            items: lines([PolicyStatementStmt::FilterAction(FilterAction::Accept)]),
+        };
+        policy_mut(body, "filter").unwrap().items = lines([PolicyRule::Default(blk)]);
+
+        apply_set_policy_default(&mut shell, "filter", "reject").unwrap();
+        let body = bgp_body_mut(&mut shell).unwrap();
+        assert_eq!(
+            body.policies().next().unwrap().to_string(),
+            "policy filter {\n  default reject\n}"
+        );
     }
 
     #[test]

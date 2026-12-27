@@ -42,9 +42,9 @@ use ggrt::conf::bgp::{
 use ggrt::conf::fs::{prev_path_for, ConfigChange};
 use ggrt::conf::lang::{lines, Root, Service};
 use ggrt::conf::lang_bgp::{
-    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, LsLinkBlock, LsNlriKind, LsNodeBlock,
-    LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock, PeerStmt,
-    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting,
+    BgpServiceBody, BgpStmt, FamilyBlock, FamilyDirective, FilterAction, LsLinkBlock, LsNlriKind,
+    LsNodeBlock, LsPrefixBlock, OriginateLsBlock, OriginateLsRoute, OriginateRoute, PeerBlock,
+    PeerStmt, PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, Setting, StatementBlock,
 };
 use ggrt::telemetry::CaptureSink;
 use std::fs;
@@ -2602,9 +2602,7 @@ async fn test_ggsh_set_then_commit_persists() {
                 set_name: "my-prefixes".to_string(),
                 action: "accept".to_string(),
             },
-            PolicyRule::Default {
-                action: "reject".to_string(),
-            },
+            PolicyRule::Default(StatementBlock::from(FilterAction::Reject)),
         ]),
     };
     let prefix_list = PrefixListBlock {
@@ -2649,7 +2647,17 @@ async fn test_ggsh_set_then_commit_persists() {
     // policy / prefix-list / family blocks now survive the round-trip.
     assert_eq!(after.policy_definitions.len(), 1);
     assert_eq!(after.policy_definitions[0].name, "mine-only");
-    assert_eq!(after.policy_definitions[0].statements.len(), 2);
+    assert_eq!(after.policy_definitions[0].statements.len(), 1);
+    let default_action = after.policy_definitions[0].default_action.as_ref().unwrap();
+    assert_eq!(default_action.reject, Some(true));
+
+    let policies = server.client.list_policies().await.unwrap();
+    let listed = policies
+        .iter()
+        .find(|policy| policy.name == "mine-only")
+        .unwrap();
+    assert_eq!(listed.statements.len(), 1);
+    assert_eq!(listed.default_action.as_ref().unwrap().reject, Some(true));
 
     assert_eq!(after.defined_sets.prefix_sets.len(), 1);
     assert_eq!(after.defined_sets.prefix_sets[0].name, "my-prefixes");

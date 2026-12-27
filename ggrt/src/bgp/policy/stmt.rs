@@ -1109,7 +1109,7 @@ fn add_actions(
 mod tests {
     use super::*;
     use crate::bgp::policy::test_helpers::{create_path, test_prefix};
-    use crate::bgp::policy::Policy;
+    use crate::bgp::policy::{Policy, PolicyContext};
     use crate::bgp::table::RouteSource;
     use crate::bgp::test_helpers::ebgp_source;
     use crate::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
@@ -1117,7 +1117,7 @@ mod tests {
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
     };
     use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
-    use crate::conf::bgp::{PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
+    use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
     use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1311,6 +1311,63 @@ mod tests {
     }
 
     #[test]
+    fn test_policy_default() {
+        // (rules, result and local-pref for 10.0.0.0/24)
+        let cases = [
+            (
+                "default accept\n match blocked reject",
+                PolicyResult::Reject,
+                None,
+            ),
+            (
+                "default accept\n match other reject",
+                PolicyResult::Accept,
+                None,
+            ),
+            ("default reject", PolicyResult::Reject, None),
+            ("match other reject", PolicyResult::Continue, None),
+            (
+                "default {\n set local-pref 50\n accept\n }\n match other reject",
+                PolicyResult::Accept,
+                Some(50),
+            ),
+            (
+                "default {\n set local-pref 50\n accept\n }\n match blocked reject",
+                PolicyResult::Reject,
+                None,
+            ),
+            (
+                "default {\n set local-pref 50\n }",
+                PolicyResult::Continue,
+                Some(50),
+            ),
+        ];
+        for (rules, want, want_local_pref) in cases {
+            let conf = format!(
+                "service bgp {{
+  asn 65001
+  router-id 1.1.1.1
+  prefix-list blocked {{
+    10.0.0.0/24
+  }}
+  prefix-list other {{
+    10.1.0.0/24
+  }}
+  policy filter {{
+    {rules}
+  }}
+}}"
+            );
+            let config = BgpConfig::from_conf_str(&conf).unwrap();
+            let policy_ctx = PolicyContext::from_config(&config).unwrap();
+            let mut path = create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)));
+            let result = policy_ctx.policies["filter"].evaluate(&test_prefix_key(), &mut path);
+            assert_eq!(result, want, "{rules}");
+            assert_eq!(path.local_pref(), want_local_pref, "{rules}");
+        }
+    }
+
+    #[test]
     fn test_policy_from_config() {
         use crate::conf::bgp::ConditionsConfig;
 
@@ -1318,6 +1375,7 @@ mod tests {
 
         let policy_def = PolicyDefinitionConfig {
             name: "test-policy".to_string(),
+            default_action: None,
             statements: vec![
                 StatementConfig {
                     name: Some("stmt1".to_string()),

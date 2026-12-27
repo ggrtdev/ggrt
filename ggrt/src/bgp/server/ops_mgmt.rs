@@ -28,8 +28,8 @@ use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey, RoutePath};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    bmp_block_from_config, rpki_block_from_config, BmpConfig, DefinedSetConfig, PeerConfig,
-    RpkiCacheConfig, StatementConfig,
+    bmp_block_from_config, rpki_block_from_config, ActionsConfig, BmpConfig, DefinedSetConfig,
+    PeerConfig, RpkiCacheConfig, StatementConfig,
 };
 use crate::conf::fs::config_hash;
 use crate::conf::lang::{parse, push_block, remove_stmts};
@@ -188,6 +188,7 @@ pub enum MgmtOp {
 pub struct PolicyInfoResponse {
     pub name: String,
     pub statements: Vec<StatementConfig>,
+    pub default_action: Option<ActionsConfig>,
 }
 
 /// Send initial BMP messages for existing peers after BMP server connects.
