@@ -21,7 +21,9 @@ use super::config::{
     without_originate, ValidatedConfig,
 };
 use super::ops::ServerOp;
-use super::{ConfigChange, ConfigSnapshot, Error, PolicyDirection, SERVICE_KIND};
+use super::{
+    check_originated_nh, ConfigChange, ConfigSnapshot, Error, PolicyDirection, SERVICE_KIND,
+};
 use crate::bgp::log::{error, info};
 use crate::bgp::policy::{DefinedSetType, Policy};
 use crate::bgp::table::{PathAttrs, RouteKey};
@@ -394,6 +396,8 @@ impl ConfigTask {
         for (key, attrs) in routes {
             match key {
                 RouteKey::Prefix(prefix) => {
+                    check_originated_nh(&prefix, &attrs.next_hop)
+                        .map_err(Error::InvalidArgument)?;
                     let entry = OriginateRoute::from_route(&prefix, &attrs)
                         .map_err(Error::InvalidArgument)?;
                     ip_entries.push((prefix, entry));

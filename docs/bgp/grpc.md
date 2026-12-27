@@ -242,7 +242,7 @@ Originates a route, like an [`originate`](configuration.md#originate) line. It r
 | Field | Type | Description |
 |---|---|---|
 | `prefix` | string | e.g. `10.0.0.0/24` |
-| `next_hop` | string | IPv4 or IPv6 address |
+| `next_hop` | string | IPv4 or IPv6 address. An IPv6 prefix needs an IPv6 address. `0.0.0.0` is our own address, for either |
 | `origin` | Origin | `IGP` (default), `EGP` or `INCOMPLETE` |
 | `as_path` | list of AsPathSegment | Each has `segment_type`, `AS_SEQUENCE` or `AS_SET`, and `asns`. `AS_SET` is the default, so always set the type |
 | `local_pref` | uint32, optional | LOCAL_PREF |
@@ -280,7 +280,7 @@ bgp.AddRoute(bgp_pb2.AddRouteRequest(ip=bgp_pb2.AddIpRouteRequest(
 
 ### AddRouteStream
 
-Originates many routes in one config change. Takes a stream of `AddRouteRequest`, and adds the routes when the stream ends. BGP-LS routes and routes that can't be parsed are skipped.
+Originates many routes in one config change. Takes a stream of `AddRouteRequest`, and adds the routes when the stream ends. BGP-LS routes and invalid routes, e.g. an IPv6 prefix with an IPv4 next hop, are skipped.
 
 Returns:
 
