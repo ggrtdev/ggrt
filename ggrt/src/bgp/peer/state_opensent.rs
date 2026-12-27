@@ -15,8 +15,6 @@
 use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError};
 use crate::bgp::peer::PeerDownReason;
-use crate::bgp::server::ops_peer::PeerEventBody;
-use crate::bgp::server::AdminState;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 
 impl Peer {
@@ -29,7 +27,7 @@ impl Peer {
         match (new_state, event) {
             // RFC 4271 8.2.2: ManualStop in session states
             (BgpState::Idle, FsmEvent::ManualStop) => {
-                self.set_manually_stopped();
+                self.set_stopped();
                 let notif = NotificationMessage::new(
                     BgpError::Cease(CeaseSubcode::AdministrativeShutdown),
                     Vec::new(),
@@ -51,13 +49,6 @@ impl Peer {
                 self.fsm.increment_connect_retry_counter();
                 self.fsm.timers.stop_hold_timer();
                 self.fsm.timers.stop_keepalive_timer();
-
-                let admin_state = match subcode {
-                    CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
-                    _ => AdminState::Down,
-                };
-                self.peer_event_tx
-                    .send(PeerEventBody::AutoStopped { admin_state });
                 return Err(PeerError::AutomaticStop(subcode.clone()));
             }
 

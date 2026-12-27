@@ -313,8 +313,9 @@ pub struct Peer {
     /// RFC 5492: peer rejected capabilities (NOTIFICATION code 2 subcode 4).
     /// When true, OPEN messages are sent without capabilities.
     capabilities_suppressed: bool,
-    /// True if ManualStop was received - disables auto-reconnect until ManualStart
-    manually_stopped: bool,
+    /// Stopped by the operator or over the max prefix limit. Stays down until
+    /// a manual start.
+    stopped: bool,
     /// Timestamp when Established state was entered (for stability-based damping reset)
     established_at: Option<Instant>,
     /// Number of the current or last Established session, counted from 1.
@@ -384,7 +385,7 @@ impl Peer {
             capabilities_suppressed: false,
             // Admin-down peers must not auto-start or accept connections
             // until an explicit ManualStart.
-            manually_stopped: config.admin_down,
+            stopped: config.admin_down,
             config,
             established_at: None,
             session_num: SessionNum::NONE,
@@ -464,11 +465,20 @@ impl Peer {
         }
     }
 
-    /// Operator stop: no automatic restart, and no GR restart timer, since
-    /// the server drops the routes GR would have kept.
-    fn set_manually_stopped(&mut self) {
-        self.manually_stopped = true;
+    /// Handle PeerOp::AutomaticStop in a state other than Idle.
+    async fn automatic_stop(&mut self, subcode: CeaseSubcode) {
+        self.try_process_event(&FsmEvent::AutomaticStop(subcode))
+            .await;
+        // After disconnect, so a GR restart timer is cancelled too
+        self.set_stopped();
+    }
+
+    /// Stay down until a manual start: no automatic restart, and no GR restart
+    /// timer, since the server drops the routes GR would have kept.
+    fn set_stopped(&mut self) {
+        self.stopped = true;
         self.cancel_gr_restart_timer();
+        self.peer_event_tx.send(PeerEventBody::SessionStopped);
     }
 
     /// Disconnect TCP and transition FSM.
@@ -749,7 +759,7 @@ pub mod test_helpers {
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
-            manually_stopped: false,
+            stopped: false,
             established_at: None,
             session_num: SessionNum::NONE,
             mrai_interval: Duration::from_secs(0),

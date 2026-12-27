@@ -90,7 +90,7 @@ impl Peer {
     ) -> bool {
         match self.fsm.state() {
             BgpState::Idle => {
-                let auto_restart = self.get_idle_hold_time().is_some() && !self.manually_stopped;
+                let auto_restart = self.get_idle_hold_time().is_some() && !self.stopped;
                 if !auto_restart {
                     // RFC 4271 8.2.2: refuse inbound while held down
                     // (admin down, manual stop, auto-start disabled).

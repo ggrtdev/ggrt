@@ -317,9 +317,7 @@ impl Peer {
                             return true;
                         }
                         PeerOp::AutomaticStop(subcode) => {
-                            self.try_process_event(&FsmEvent::AutomaticStop(subcode)).await;
-                            // After disconnect, so a GR restart timer is cancelled too
-                            self.set_manually_stopped();
+                            self.automatic_stop(subcode).await;
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
@@ -491,7 +489,7 @@ mod tests {
             peer.statistics.notification_sent, 1,
             "NOTIFICATION with Cease should be sent"
         );
-        assert!(peer.manually_stopped, "manually_stopped flag should be set");
+        assert!(peer.stopped, "stopped flag should be set");
     }
 
     #[tokio::test]

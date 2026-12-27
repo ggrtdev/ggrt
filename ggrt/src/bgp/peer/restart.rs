@@ -235,13 +235,19 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::peer::fsm::FsmEvent;
     use crate::bgp::peer::test_helpers::create_test_peer_with_state;
+    use crate::bgp::server::ops_peer::PeerEventSender;
+    use crate::bgp::server::test_helpers::{
+        announce, ipv4_unicast, make_established, peer_ip, received_prefixes,
+    };
     use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_notification::{BgpError, NotificationMessage};
     use crate::bgp::wire::msg_open_types::{
         GracefulRestartCapability, GracefulRestartFamily, LlgrCapability, LlgrEntry,
     };
     use crate::conf::bgp::RestartTime;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_should_preserve_routes_with_gr() {
@@ -309,6 +315,52 @@ mod tests {
             peer.capabilities.llgr = llgr;
             let preserves = peer.should_preserve_routes_with_gr(reason);
             assert_eq!(preserves, expected, "{name}");
+        }
+    }
+
+    /// The server handles DisablePeer before what the peer sent it earlier: its
+    /// last routes, and that the session dropped.
+    #[tokio::test]
+    async fn test_disable_as_session_drops_removes_routes() {
+        for enabled_again in [false, true] {
+            let (mut server, _dir, peer_op_rx) = make_established();
+            let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+            let mut peer = create_test_peer_with_state(BgpState::Established).await;
+            peer.addr = peer_ip();
+            peer.peer_op_rx = peer_op_rx;
+            peer.peer_event_tx =
+                PeerEventSender::new(server.peers[&peer_ip()].task_id, peer_event_tx);
+            peer.capabilities.graceful_restart = Some(GracefulRestartCapability {
+                restart_time: RestartTime::new(120).unwrap(),
+                restart_state: false,
+                families: vec![GracefulRestartFamily {
+                    afi_safi: ipv4_unicast(),
+                    forwarding_preserved: true,
+                }],
+            });
+
+            peer.pending_routes = vec![announce("10.1.0.0/24")];
+            peer.disconnect(true, PeerDownReason::RemoteNoNotification);
+            peer.try_process_event(&FsmEvent::TcpConnectionFails).await;
+            server.admin_stop_peer(peer_ip()).await;
+            if enabled_again {
+                server.admin_start_peer(peer_ip(), false);
+            }
+            peer.handle_idle_state().await;
+
+            let mut had_routes = false;
+            while let Ok(event) = peer_event_rx.try_recv() {
+                server.handle_peer_event(event).await;
+                had_routes |= !received_prefixes(&server).is_empty();
+            }
+            assert!(
+                had_routes,
+                "no route arrived after DisablePeer, enabled again: {enabled_again}"
+            );
+            assert!(
+                received_prefixes(&server).is_empty(),
+                "enabled again: {enabled_again}"
+            );
         }
     }
 }

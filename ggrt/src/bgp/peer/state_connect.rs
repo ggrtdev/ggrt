@@ -50,6 +50,10 @@ impl Peer {
                         self.try_process_event(&FsmEvent::ManualStop).await;
                         return false;
                     }
+                    PeerOp::AutomaticStop(subcode) => {
+                        self.automatic_stop(subcode).await;
+                        return false;
+                    }
                     PeerOp::Shutdown(_) => return true,
                     _ => {}
                 }
@@ -111,6 +115,10 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
+                        Some(PeerOp::AutomaticStop(subcode)) => {
+                            self.automatic_stop(subcode).await;
+                            return false;
+                        }
                         // RFC 4271 Section 6.8: keep dialing. The peer may already
                         // see our dial and resolve the collision on it.
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
@@ -164,6 +172,9 @@ impl Peer {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
+                    }
+                    Some(PeerOp::AutomaticStop(subcode)) => {
+                        self.automatic_stop(subcode).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
@@ -244,7 +255,7 @@ impl Peer {
             // RFC 4271 8.2.2: ManualStop in Connect state
             (BgpState::Idle, FsmEvent::ManualStop) => {
                 self.disconnect(true, PeerDownReason::RemoteNoNotification);
-                self.set_manually_stopped();
+                self.set_stopped();
                 self.fsm.reset_connect_retry_counter();
                 self.fsm.timers.stop_connect_retry();
             }
@@ -455,7 +466,7 @@ mod tests {
         peer.process_event(&FsmEvent::ManualStop).await.unwrap();
 
         assert_eq!(peer.state(), BgpState::Idle);
-        assert!(peer.manually_stopped);
+        assert!(peer.stopped);
         assert_eq!(peer.fsm.connect_retry_counter, 0);
         assert!(peer.fsm.timers.connect_retry_started.is_none());
         assert!(peer.conn.is_none());
