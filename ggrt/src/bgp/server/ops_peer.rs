@@ -23,7 +23,7 @@ use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, Sessi
 use crate::bgp::policy::AfiSafiPolicies;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{AddPathSend, Asn, PeerConfig};
-use crate::krib::InterfaceInfo;
+use crate::krib::{InterfaceInfo, SessionAddrs};
 use crate::telemetry::Unit;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -151,9 +151,13 @@ impl BgpServer {
         conn_info: ConnectionInfo,
         negotiated_capabilities: PeerCapabilities,
     ) {
-        let local_addr = conn_info.local_addr;
-        let iface = self.find_session_iface(local_addr, peer_ip).await;
-        let nhs = self.session_nhs(local_addr, peer_ip, iface.as_ref());
+        let addrs = SessionAddrs {
+            local: conn_info.local_addr,
+            peer: peer_ip,
+        };
+        let session_iface = self.find_session_iface(addrs).await;
+        let nh_iface = self.find_nh_iface(addrs).await;
+        let nhs = self.session_nhs(addrs, nh_iface.as_ref());
 
         if let Some(peer) = self.peers.get_mut(&peer_ip) {
             peer.conn.bgp_id = Some(conn_info.received_open.bgp_identifier);
@@ -161,49 +165,49 @@ impl BgpServer {
             peer.conn.next_hops = Some(nhs);
             peer.conn.capabilities = Some(negotiated_capabilities);
         }
-        self.set_session_iface(peer_ip, iface.map(|iface| iface.index))
+        self.set_session_iface(peer_ip, session_iface.map(|iface| iface.index))
             .await;
     }
 
-    /// The interface that the session between `local_addr` and `peer_addr` runs
-    /// on. If the config names it (`fe80::2%eth1`), it is that one. If not, krib
-    /// finds it by the addresses.
-    pub(super) async fn find_session_iface(
-        &self,
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
-    ) -> Option<InterfaceInfo> {
-        match self
-            .config
-            .find_peer(peer_addr)
-            .and_then(|cfg| cfg.interface())
-        {
+    /// The interface that the config names for the peer: eth1 for `fe80::2%eth1`.
+    pub(super) fn named_iface(&self, peer_addr: IpAddr) -> Option<&str> {
+        self.config.find_peer(peer_addr)?.interface()
+    }
+
+    /// The interface that the session runs on. If the config names it
+    /// (`fe80::2%eth1`), it is that one. If not, krib finds it by the addresses.
+    pub(super) async fn find_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+        match self.named_iface(addrs.peer) {
             Some(name) => self.krib.iface(name).await,
-            None => self.krib.get_session_iface(local_addr, peer_addr).await,
+            None => self.krib.get_session_iface(addrs).await,
         }
     }
 
-    /// Our next hops for a session to `peer_addr` from our `local_addr` over
-    /// `iface`.
+    /// The interface whose addresses we send the peer as next hops. If the
+    /// config names the session's interface, it is that one.
+    pub(super) async fn find_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+        match self.named_iface(addrs.peer) {
+            Some(name) => self.krib.iface(name).await,
+            None => self.krib.get_nh_iface(addrs).await,
+        }
+    }
+
+    /// Our next hops for a session: our address, and the others from `iface`.
     pub(super) fn session_nhs(
         &self,
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
+        addrs: SessionAddrs,
         iface: Option<&InterfaceInfo>,
     ) -> LocalNextHops {
-        let on_named_iface = self
-            .config
-            .find_peer(peer_addr)
-            .is_some_and(|cfg| cfg.interface().is_some());
+        let on_named_iface = self.named_iface(addrs.peer).is_some();
         let link_local = iface
             .filter(|_| on_named_iface)
             .and_then(InterfaceInfo::link_local);
-        let addrs = iface
+        let iface_addrs = iface
             .map(|iface| iface.addrs.as_slice())
             .unwrap_or_default();
-        let (ipv4, ipv6) = match local_addr {
-            IpAddr::V4(local) => (Some(local), ipv6_nh(addrs)),
-            IpAddr::V6(local) => (ipv4_nh(addrs), Some(local)),
+        let (ipv4, ipv6) = match addrs.local {
+            IpAddr::V4(local) => (Some(local), ipv6_nh(iface_addrs)),
+            IpAddr::V6(local) => (ipv4_nh(iface_addrs), Some(local)),
         };
         LocalNextHops {
             ipv4,
@@ -493,9 +497,12 @@ mod tests {
                 .config
                 .insert_peer(PeerConfig::new(addr, Asn::new(65001).unwrap()))
                 .unwrap();
-            let local_addr = "fe80::1".parse().unwrap();
-            let iface = server.find_session_iface(local_addr, peer_ip).await;
-            let nhs = server.session_nhs(local_addr, peer_ip, iface.as_ref());
+            let addrs = SessionAddrs {
+                local: "fe80::1".parse().unwrap(),
+                peer: peer_ip,
+            };
+            let iface = server.find_nh_iface(addrs).await;
+            let nhs = server.session_nhs(addrs, iface.as_ref());
             assert_eq!(
                 nhs,
                 LocalNextHops {

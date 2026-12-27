@@ -267,6 +267,13 @@ impl RouteInstall {
     }
 }
 
+/// The addresses of a session: ours and the peer's.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionAddrs {
+    pub local: IpAddr,
+    pub peer: IpAddr,
+}
+
 /// An operation on krib.
 #[derive(Debug)]
 pub enum KribOp {
@@ -281,11 +288,9 @@ pub enum KribOp {
     /// The interface with this name, if any.
     InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
     /// See `KribClient::get_session_iface`.
-    GetSessionInterface {
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
-        reply: oneshot::Sender<Option<InterfaceInfo>>,
-    },
+    GetSessionInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
+    /// See `KribClient::get_nh_iface`.
+    GetNextHopInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
     FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
     /// Tracks next hops, and sends their states as an event.
@@ -443,26 +448,37 @@ impl KribClient {
         reply_rx.await.ok()?
     }
 
-    /// Returns the interface that a session uses, from its two addresses.
+    /// Returns the interface that a session runs on, from our address and the
+    /// peer's. We use it for the peer's link-local next hops.
     ///
     /// Example: our address 172.20.0.1 is on both wg0 and wg1. The peer is
     /// 172.20.0.30, and the kernel's route to 172.20.0.30 uses wg1. So this
     /// returns wg1.
     ///
     /// None if we can't tell: no interface has our address, or several have it
-    /// and the kernel has no route to the peer.
-    pub async fn get_session_iface(
-        &self,
-        local_addr: IpAddr,
-        peer_addr: IpAddr,
-    ) -> Option<InterfaceInfo> {
+    /// and the kernel's route to the peer uses none of them.
+    pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let op = KribOp::GetSessionInterface {
-            local_addr,
-            peer_addr,
-            reply: reply_tx,
-        };
-        self.tx.send(op).ok()?;
+        self.tx
+            .send(KribOp::GetSessionInterface(addrs, reply_tx))
+            .ok()?;
+        reply_rx.await.ok()?
+    }
+
+    /// Returns the interface whose addresses we send the peer as next hops: the
+    /// one that the session runs on, or else the first one with our address.
+    ///
+    /// Example: our address 172.20.0.1 is on both lo and wg0. The peer is
+    /// 172.20.0.2, and the kernel's route to 172.20.0.2 uses eth0. So this
+    /// returns lo.
+    ///
+    /// None if no interface has our address, or several have it and the kernel
+    /// has no route to the peer. A default route or a blackhole doesn't count.
+    pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(KribOp::GetNextHopInterface(addrs, reply_tx))
+            .ok()?;
         reply_rx.await.ok()?
     }
 
