@@ -388,6 +388,7 @@ something is different:
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
 | BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
 | An interface changes, or we lost kernel events | write every failed route again, as the change may have fixed it | `Failed` until the kernel accepts it |
+| The kernel refused because it couldn't reach `192.168.1.1`, and then a route that covers `192.168.1.1` changes | write the same route again: the kernel may reach `192.168.1.1` now. See [below](#a-gateway-behind-another-gateway) | `Failed` until the kernel accepts it |
 | BGP withdraws the route, or its next hop no longer resolves | nothing to write | `NotInstalled` |
 
 **When it refuses to replace a route**, we also delete the old one. Say we
@@ -431,6 +432,17 @@ the address `2001:db8:1::10/64`. We delete our route for the subnet first, or
 the kernel would refuse gateways in it, like `2001:db8:1::12`.
 
 We delete other withdrawn routes only after we write the new ones.
+
+**If the kernel has refused a gateway already**, the route is `Failed`, and it
+would stay that way even once the kernel can reach the gateway again. Say another
+program has added `2001:db8::1/128 via 2001:db8::2`:
+
+1. We write `2001:db8:5::/48 via 2001:db8::1`, and the kernel refuses it.
+2. The other program deletes the `/128`. The kernel would accept our route now.
+3. We write `2001:db8:5::/48 via 2001:db8::1` again.
+
+We do this whenever another program adds, changes or deletes a route that covers
+the gateway, or we delete one of ours that covers it.
 
 ### Startup and shutdown
 
@@ -599,7 +611,8 @@ table each time a group changes.
 - If the kernel refuses a group, no route that points to it can be installed.
   All of them become `Failed`, and we delete any that are in the kernel, as
   they would still use the old gateway. We try the group again when its gateways
-  change, and on every interface event.
+  change, on every interface event, and when a route that covers one of its
+  gateways changes, as [above](#a-gateway-behind-another-gateway).
 
 **What we remember.** krib thinks in gateways, such as `192.0.2.1` on `eth0`,
 but a group in the kernel lists its next hops by id. So krib keeps a record of

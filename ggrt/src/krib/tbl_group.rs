@@ -18,6 +18,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use super::kernel::{KernelError, NextHopGroupId};
@@ -44,6 +45,10 @@ pub struct ResolvedGroup {
 }
 
 impl ResolvedGroup {
+    pub fn gateway_addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.gateways.keys().map(|gateway| gateway.addr)
+    }
+
     /// For a route with its own gateways.
     pub fn into_nhs(self) -> Vec<KernelNextHop> {
         let gateways = self.gateways.into_iter();
@@ -113,6 +118,9 @@ pub struct GroupTable {
     changed: HashSet<Arc<NextHopGroup>>,
     /// Installed groups that nothing uses anymore.
     to_delete: Vec<NextHopGroupId>,
+    /// Groups that the kernel refused, or routes with them, because it couldn't
+    /// reach one of the gateways. With what each resolved to.
+    unreachable: HashMap<Arc<NextHopGroup>, ResolvedGroup>,
 }
 
 impl GroupTable {
@@ -195,6 +203,7 @@ impl GroupTable {
         self.leave_installed(group);
         self.groups.remove(group);
         self.changed.remove(group);
+        self.unreachable.remove(group);
         true
     }
 
@@ -344,10 +353,15 @@ impl GroupTable {
                 self.sharing(id)
             }
             Err(err) => {
-                let mut failed = match write {
-                    GroupWrite::Create { groups, .. } => groups,
-                    GroupWrite::Replace { id, .. } => self.sharing(id),
+                let (mut failed, resolved) = match write {
+                    GroupWrite::Create { groups, resolved } => (groups, resolved),
+                    GroupWrite::Replace { id, resolved } => (self.sharing(id), resolved),
                 };
+                if err == KernelError::Unreachable {
+                    for group in &failed {
+                        self.set_unreachable(group, resolved.clone());
+                    }
+                }
                 // The others' routes failed already.
                 failed.retain(|group| self.error(group) != Some(&err));
                 for group in &failed {
@@ -357,6 +371,32 @@ impl GroupTable {
                 failed
             }
         }
+    }
+
+    /// The kernel couldn't reach one of the gateways the group resolves to.
+    pub fn set_unreachable(&mut self, group: &Arc<NextHopGroup>, resolved: ResolvedGroup) {
+        self.unreachable.insert(Arc::clone(group), resolved);
+    }
+
+    /// Whether the kernel refused anything because it couldn't reach a gateway.
+    pub fn has_unreachable(&self) -> bool {
+        !self.unreachable.is_empty()
+    }
+
+    /// The kernel may now reach gateways inside `prefix`: refused groups with one
+    /// have to be written. Returns the groups that only had routes refused.
+    pub fn retry_unreachable(&mut self, prefix: &IpNetwork) -> Vec<Arc<NextHopGroup>> {
+        let inside = |addr| prefix.contains(&IpNetwork::host(addr));
+        let retried: Vec<_> = self
+            .unreachable
+            .extract_if(|_, resolved| resolved.gateway_addrs().any(inside))
+            .collect();
+        let (refused, others): (Vec<_>, Vec<_>) = retried
+            .into_iter()
+            .map(|(group, _)| group)
+            .partition(|group| self.error(group).is_some());
+        self.changed.extend(refused);
+        others
     }
 
     /// The groups that share an installed one.

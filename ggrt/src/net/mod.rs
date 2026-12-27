@@ -93,13 +93,15 @@ impl IpNetwork {
             (IpNetwork::V4(net), IpNetwork::V4(p)) => {
                 let net_addr = u32::from_be_bytes(net.addr.octets());
                 let p_addr = u32::from_be_bytes(p.addr.octets());
-                let mask = !0u32 << (32 - net.prefix_length);
+                let mask = u32::MAX.checked_shl(32 - u32::from(net.prefix_length));
+                let mask = mask.unwrap_or(0);
                 (net_addr & mask) == (p_addr & mask)
             }
             (IpNetwork::V6(net), IpNetwork::V6(p)) => {
                 let net_addr = u128::from_be_bytes(net.addr.octets());
                 let p_addr = u128::from_be_bytes(p.addr.octets());
-                let mask = !0u128 << (128 - net.prefix_length);
+                let mask = u128::MAX.checked_shl(128 - u32::from(net.prefix_length));
+                let mask = mask.unwrap_or(0);
                 (net_addr & mask) == (p_addr & mask)
             }
             _ => false, // IPv4 vs IPv6 mismatch
@@ -516,30 +518,22 @@ mod tests {
 
     #[test]
     fn test_ipnetwork_contains() {
-        let net = IpNetwork::V4(Ipv4Net {
-            addr: Ipv4Addr::new(10, 0, 0, 0),
-            prefix_length: 8,
-        });
-
-        let contained = IpNetwork::V4(Ipv4Net {
-            addr: Ipv4Addr::new(10, 1, 2, 0),
-            prefix_length: 24,
-        });
-
-        let not_contained = IpNetwork::V4(Ipv4Net {
-            addr: Ipv4Addr::new(192, 168, 1, 0),
-            prefix_length: 24,
-        });
-
-        assert!(net.contains(&contained));
-        assert!(!net.contains(&not_contained));
-
-        // IPv4 vs IPv6 mismatch
-        let ipv6_net = IpNetwork::V6(Ipv6Net {
-            addr: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
-            prefix_length: 32,
-        });
-        assert!(!net.contains(&ipv6_net));
+        // (network, prefix, whether it is inside)
+        let cases = [
+            ("0.0.0.0/0", "10.1.2.3/32", true),
+            ("10.0.0.0/8", "10.1.0.0/16", true),
+            ("10.0.0.0/8", "11.0.0.0/16", false),
+            ("10.1.2.3/32", "10.1.2.3/32", true),
+            ("::/0", "2001:db8::1/128", true),
+            ("2001:db8::/32", "2001:db8:1::/48", true),
+            ("2001:db8::/32", "2001:db9::/48", false),
+            ("::/0", "10.1.2.3/32", false),
+        ];
+        for (network, prefix, expected) in cases {
+            let net: IpNetwork = network.parse().unwrap();
+            let inside = net.contains(&prefix.parse().unwrap());
+            assert_eq!(inside, expected, "{} in {}", prefix, network);
+        }
     }
 
     #[test]
