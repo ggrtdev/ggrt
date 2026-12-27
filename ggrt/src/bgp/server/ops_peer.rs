@@ -417,6 +417,7 @@ impl BgpServer {
 
         peer.conn.reset();
         self.rib.clear_adj_out(peer_ip);
+        self.restart_mgr.remove_eors(peer_ip);
         peer.rr_stale_timers.cancel_all();
         info!(%peer_ip, ?gr_afi_safis, "peer session ended");
 

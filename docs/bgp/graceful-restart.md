@@ -142,8 +142,9 @@ Speaker, and defer route selection until our peers have sent their routes
    peers' routes.
 2. While we wait, we install and advertise nothing, and don't send End-of-RIB.
    The kernel forwards with the old routes.
-3. Once every peer has sent End-of-RIB, we install the best routes, advertise
-   them and send End-of-RIB. The peer drops the routes we didn't send again.
+3. Once every peer has sent End-of-RIB in its current session, we install the
+   best routes, advertise them and send End-of-RIB. The peer drops the routes we
+   didn't send again.
 
 - Each address family waits on its own.
 - We don't wait for peers that are shut down, don't have graceful restart, or
