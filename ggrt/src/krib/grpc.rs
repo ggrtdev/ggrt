@@ -191,6 +191,7 @@ fn route_to_proto(route: &RouteInfo, iface_names: &InterfaceNames) -> proto::Rou
         RouteState::Failed(err) => (proto::RouteState::Failed, Some(err.to_string())),
         RouteState::Stale => (proto::RouteState::Stale, None),
         RouteState::Kernel => (proto::RouteState::Kernel, None),
+        RouteState::Skipped => (proto::RouteState::Skipped, None),
     };
     let kind = match route.kind {
         FibRouteKind::Unicast => proto::RouteKind::Unicast,
@@ -316,6 +317,7 @@ mod tests {
             prefix: net(prefix),
             metric,
             ours: false,
+            connected: kind == FibRouteKind::Unicast,
             kind,
             nhs,
             nh_group: None,
@@ -369,6 +371,7 @@ mod tests {
             bgp_route("10.0.2.0/24", &[NextHop::Direct(addr("192.0.2.1"))]),
             bgp_route("10.0.3.0/24", &[NextHop::Recursive(addr("203.0.113.1"))]),
             bgp_route("10.0.4.0/24", &[NextHop::Recursive(addr("10.0.0.1"))]),
+            bgp_route("192.0.2.0/24", &[NextHop::Direct(addr("192.0.2.1"))]),
         ]);
         // Handled only once everything before it is written.
         krib.converged();
@@ -419,14 +422,16 @@ mod tests {
             "10.0.2.0/24 Failed route exists: 192.0.2.1 eth0",
             "10.0.3.0/24 Blackhole -: ",
             "10.0.4.0/24 Installed -: 192.0.2.1 eth0, 192.0.2.2 eth0",
+            "192.0.2.0/24 Skipped -: 192.0.2.1 eth0",
             "192.0.2.0/24 Kernel -: - eth0",
             "203.0.113.0/24 Kernel -: ",
         ];
         // (prefix, state, expected routes)
-        let cases: [(Option<&str>, Option<RouteState>, &[&str]); 6] = [
+        let cases: [(Option<&str>, Option<RouteState>, &[&str]); 7] = [
             (None, None, &all),
             (None, Some(RouteState::Failed), &all[2..3]),
-            (None, Some(RouteState::Kernel), &all[5..]),
+            (None, Some(RouteState::Skipped), &all[5..6]),
+            (None, Some(RouteState::Kernel), &all[6..]),
             (Some("10.0.1.0/24"), None, &all[1..2]),
             (Some("10.0.1.0/24"), Some(RouteState::Installed), &[]),
             (Some("10.0.9.0/24"), None, &[]),

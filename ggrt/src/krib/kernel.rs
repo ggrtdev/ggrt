@@ -183,6 +183,9 @@ pub struct FibRoute {
     pub metric: u32,
     /// Installed by us, with our marking.
     pub ours: bool,
+    /// The subnet is directly on one of our links: the kernel or a router
+    /// advertisement added the route, and it has no gateway.
+    pub connected: bool,
     pub kind: FibRouteKind,
     /// Several with ECMP. None unless unicast.
     pub nhs: Vec<FibNextHop>,
@@ -230,6 +233,7 @@ pub(super) fn fib_route(route: &KernelRoute, metric: u32) -> FibRoute {
         prefix: route.prefix,
         metric,
         ours: true,
+        connected: false,
         kind: FibRouteKind::Unicast,
         nhs: nhs.iter().map(FibNextHop::from).collect(),
         nh_group: route.nhs.nh_group(),

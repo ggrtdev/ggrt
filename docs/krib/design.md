@@ -145,7 +145,7 @@ struct RouteTable {
 
 struct Destination {                  // one per prefix
     routes: Vec<Route>,               // lowest metric first, ours first when equal
-    fib_state: FibState,              // whether the kernel has our route
+    install_state: InstallState,      // where our route stands in the kernel
 }
 
 enum Route {
@@ -158,6 +158,7 @@ enum Route {
 
 struct KernelRouteInfo {
     metric: u32,
+    connected: bool,                  // directly on one of our links, see Connected subnets
     kind: FibRouteKind,
     nhs: Vec<FibNextHop>,
     other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
@@ -187,8 +188,12 @@ struct FibNextHop {
 
 struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
 
-// Installed has the group our route points to, if any
-enum FibState { NotInstalled, Installed(Option<NextHopGroupId>), Failed(KernelError) }
+enum InstallState {                   // of our route. Others' routes don't have one
+    NotInstalled,
+    Stale(Box<FibRoute>),             // in the kernel, from before a restart
+    Installed(Option<NextHopGroupId>), // with the group it points to, if any
+    Failed(KernelError),              // the kernel refused it
+}
 
 enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
 ```
@@ -220,7 +225,7 @@ krib follows every route in the main table, connected subnets included.
   removed, its route goes away, the other one stays, and next hops in that
   subnet are still reachable.
 - Ours are in the table already, as `Route::Protocol`. When the kernel
-  reports one of them, we don't store it a second time: `fib_state` says
+  reports one of them, we don't store it a second time: `install_state` says
   whether the kernel has it.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
@@ -251,6 +256,40 @@ We leave it alone, and the kernel uses the one with the lower metric.
 
 **When an interface goes up or down**, we resolve again the next hops that
 are reached through it.
+
+### Connected subnets
+
+We don't install a route for the subnet of one of our interfaces while the
+interface is up, whatever the metrics. Say eth0 has `2001:db8:1::10/64`. A
+peer on the same LAN, `2001:db8:1::11`, announces `2001:db8:1::/64` with itself
+as the next hop:
+
+| Route | Metric |
+|---|---|
+| `2001:db8:1::/64 dev eth0 proto kernel` | 256 |
+| `2001:db8:1::/64 via 2001:db8:1::11 proto 210` | 20 |
+
+The kernel would use ours, because its metric is lower. Then packets for any
+other host on the LAN, like `2001:db8:1::12`, would go to `2001:db8:1::11`
+first, although we can reach that host directly. If `2001:db8:1::11` goes down,
+we would lose the whole LAN until BGP removes the route.
+
+- A route is connected when the kernel or a router advertisement added it,
+  with no gateway:
+
+  | Route | Connected? |
+  |---|---|
+  | `2001:db8:1::/64 dev eth0 proto kernel` | yes, eth0 has an address in it |
+  | `2001:db8:1::/64 dev eth0 proto ra` | yes, a router on the LAN announced the subnet in a router advertisement (RA) |
+  | `10.5.0.0/16 dev eth0 proto static` | no, someone added it by hand |
+  | `10.6.0.0/16 via 192.0.2.1 dev eth0` | no, it has a gateway |
+
+- When a prefix becomes a connected subnet, we delete our route for it.
+  When it stops being one, or its interface goes down, we install ours.
+- After a restart, we normally keep our old routes until BGP has sent its routes
+  again. If the subnet became connected while we were stopped, we delete our old
+  route for it right away.
+- More specific routes inside the subnet are installed.
 
 ### When a route changes
 
@@ -305,6 +344,7 @@ A prefix of ours must be written to the kernel when:
 
 - its selected route changed,
 - one of its next hops resolves differently,
+- it became or stopped being a [connected subnet](#connected-subnets),
 - or the kernel lost or changed our route.
 
 With [next hop objects](#next-hop-objects), a next hop that resolves
@@ -336,14 +376,14 @@ write it once, with the last route.
 |---|---|---|
 | yes | no | add |
 | yes | yes | replace |
-| no | yes | delete |
+| no, or a connected subnet | yes | delete |
 
 **When the kernel refuses a new route**, we log it and set the prefix's
-`fib_state` to `Failed`. While it is `Failed`, next hops can't go through
+`install_state` to `Failed`. While it is `Failed`, next hops can't go through
 that route. We don't keep writing the same route. We write again only when
 something is different:
 
-| What happens | What we do | `fib_state` |
+| What happens | What we do | `install_state` |
 |---|---|---|
 | We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
 | BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
@@ -384,6 +424,11 @@ too. When BGP withdraws the `/128`, `2001:db8:5::/48` has to move back to router
 
 1. We delete `2001:db8::1/128` first, or the kernel would refuse router 1.
 2. We write `2001:db8:5::/48 via 2001:db8::1`.
+
+We do the same when one of our interfaces gets an address in a subnet we have a
+route for. Say we reach `2001:db8:1::/64` through router 3, and then eth0 gets
+the address `2001:db8:1::10/64`. We delete our route for the subnet first, or
+the kernel would refuse gateways in it, like `2001:db8:1::12`.
 
 We delete other withdrawn routes only after we write the new ones.
 
@@ -814,8 +859,9 @@ resolve(next_hop):
   return answers[next_hop]
 ```
 
-Three routes are always skipped: the default route, a route the kernel
-refused, and a route whose own next hop is `current`.
+Four routes are always skipped: the default route, a route the kernel
+refused, ours for a [connected subnet](#connected-subnets), and a route
+whose own next hop is `current`.
 
 For example, `10.5.0.1` is covered by our route `10.5.0.0/16`, which has next
 hop `10.9.0.1`:

@@ -30,6 +30,12 @@ objects, also with protocol 210: `ip nexthop show proto 210`. The
 metric is ours: we may replace or delete any route at it in the main
 table. We never change routes at other metrics.
 
+We don't install a route for a subnet that one of our interfaces is on, while
+the interface is up. Say eth0 has `192.0.2.10/24`, and a peer sends us
+`192.0.2.0/24`. With that route, the host would send traffic for its neighbors
+on eth0 to the peer. So we leave it out, and the host keeps reaching them
+directly.
+
 Installing routes needs root, or `CAP_NET_ADMIN`, and works on Linux
 only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 5.2 or later. On FreeBSD the daemon exits at startup if there is a
@@ -122,6 +128,7 @@ Total routes: 3
 | `failed` | The kernel refused it, with the kernel's error |
 | `stale` | Ours from before a restart, not sent again yet |
 | `kernel` | From the OS or another program. We only use it to reach next hops |
+| `skipped` | We don't install it, because one of our interfaces is on this subnet. The kernel reaches the subnet directly |
 
 `show krib routes failed` lists only the routes in that state.
 

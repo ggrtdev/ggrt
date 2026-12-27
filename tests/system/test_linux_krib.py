@@ -466,3 +466,55 @@ def test_next_hop_behind_gateway(topo: Topo) -> None:
         monitor.kill()
         monitor.wait()
     assert f"Deleted {PREFIX_V6}" not in monitor_path.read_text(), "route deleted"
+
+
+def test_connected_subnet(topo: Topo) -> None:
+    """We (r1) don't install a BGP route for a subnet that we are on ourselves.
+
+    Our interface gets the address 2001:db8:300::1/64, and r2 sends us a route for
+    that same subnet. If we installed it, we would send traffic for our neighbors
+    in the subnet, like 2001:db8:300::13, to r2. We must reach them directly.
+
+    r2 sends us:
+
+    route                   next hop
+    2001:db8:300::/64       2001:db8:200::2, r2
+    2001:db8:99::/48        2001:db8:300::13, a neighbor in the subnet
+
+    Before we have the address, we install both routes via r2. Once we have it, we
+    delete our route for 2001:db8:300::/64, and install 2001:db8:99::/48 via the
+    neighbor, 2001:db8:300::13. When the address is removed, we install both
+    routes via r2 again.
+    """
+    subnet = "2001:db8:300::/64"
+    r1, r2 = linked_pair(topo)
+    families = [block("family ipv4 unicast"), block("family ipv6 unicast")]
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "1.1.1.1", peer_conf("r2", r2.addr, *families),
+    ))
+    r2.start("ggrtd", bgp_conf(
+        "2.2.2.2",
+        f"originate {PREFIX_V6} nexthop 2001:db8:300::13",
+        f"originate {subnet} nexthop {r2.addr_v6}",
+        peer_conf("r1", r1.addr, *families),
+    ))
+
+    def both_via_r2() -> bool:
+        return all(
+            r1.has_our_route(prefix, r2.addr_v6, r1.iface) for prefix in [PREFIX_V6, subnet]
+        )
+
+    def on_link() -> bool:
+        return (
+            r1.has_our_route(PREFIX_V6, "2001:db8:300::13", r1.iface)
+            and len(r1.our_routes(6)) == 1
+        )
+
+    poll_until(both_via_r2, "routes not installed via r2")
+    r1.ip(f"-6 addr add 2001:db8:300::1/64 dev {r1.iface} nodad")
+    poll_until(on_link, "route for the connected subnet still used")
+    assert r1.krib_shows(
+        f"routes {subnet}", r"^2001:db8:300::/64 +bgp .* skipped: connected subnet$",
+    )
+    r1.ip(f"-6 addr del 2001:db8:300::1/64 dev {r1.iface}")
+    poll_until(both_via_r2, "routes not back via r2")

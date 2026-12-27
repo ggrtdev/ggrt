@@ -27,7 +27,7 @@ use super::kernel::{FibNextHop, FibRoute, FibRouteKind, KernelError, NextHopGrou
 use super::resolve::{split_weights, Gateways, ResolvedNextHop, Resolver};
 use super::tbl_group::{GroupTable, GroupWrite, NextHopMode, ResolvedGroup};
 use super::tbl_nh::NextHopTable;
-use super::tbl_route::{Destination, FibState, NextHopGroup, Route, RouteTable};
+use super::tbl_route::{Destination, InstallState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
     NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
@@ -99,17 +99,17 @@ impl Rib {
             let prefix = route.prefix;
             self.routes.get_or_insert(prefix);
             let stale = self.stale_state(route);
-            self.set_fib_state(&prefix, stale);
+            self.set_install_state(&prefix, stale);
         }
     }
 
     /// The state of a prefix with this route left from the last run.
-    fn stale_state(&self, mut route: FibRoute) -> FibState {
+    fn stale_state(&self, mut route: FibRoute) -> InstallState {
         if let Some(id) = route.nh_group {
             // The kernel's route has only the group's id, not its gateways.
             route.nhs = self.group_nhs(id);
         }
-        FibState::Stale(Box::new(route))
+        InstallState::Stale(Box::new(route))
     }
 
     /// The next hops of a group in the kernel. Empty if we don't know it.
@@ -129,7 +129,7 @@ impl Rib {
     /// Families of the stale routes.
     pub fn stale_families(&self) -> RouteFamilies {
         let mut families = RouteFamilies::default();
-        for prefix in self.prefixes(Destination::is_stale) {
+        for prefix in self.prefixes(Destination::has_stale_route) {
             match prefix {
                 IpNetwork::V4(_) => families.ipv4 = true,
                 IpNetwork::V6(_) => families.ipv6 = true,
@@ -141,14 +141,14 @@ impl Rib {
     /// Deletes the stale routes that no protocol sent again. Everything else
     /// has to be written before. Returns how many there are.
     pub fn delete_stale(&mut self) -> usize {
-        let stale = self.prefixes(Destination::is_stale);
+        let stale = self.prefixes(Destination::has_stale_route);
         let mut unused = 0;
         for prefix in stale {
-            let route = self.kernel_route(&prefix);
+            let route = self.route_to_install(&prefix);
             let same = route.is_some_and(|route| self.matches_stale(&route));
             // From now on, it is like any other of ours.
-            let nh_group = self.fib_state(&prefix).nh_group();
-            self.set_fib_state(&prefix, FibState::Installed(nh_group));
+            let nh_group = self.install_state(&prefix).nh_group();
+            self.set_install_state(&prefix, InstallState::Installed(nh_group));
             if !same {
                 self.changed_prefixes.insert(prefix);
                 unused += 1;
@@ -325,15 +325,23 @@ impl Rib {
         self.next_hops.take_changed()
     }
 
-    /// Sets which interfaces are up.
-    pub fn set_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
-        for ifindex in &self.up_ifaces ^ &up_ifaces {
+    /// Replaces the set of interfaces that are up. Our routes whose prefix
+    /// becomes or stops being a connected subnet have to be written.
+    pub fn replace_up_ifaces(&mut self, up_ifaces: HashSet<InterfaceIndex>) {
+        let before = mem::replace(&mut self.up_ifaces, up_ifaces);
+        for ifindex in &before ^ &self.up_ifaces {
             if let Some(routes) = self.iface_routes.get(&ifindex) {
                 self.to_resolve.extend(routes);
+                let changed = routes.iter().filter(|prefix| {
+                    self.routes.get(prefix).is_some_and(|dest| {
+                        dest.has_our_route()
+                            && dest.is_connected(&before) != dest.is_connected(&self.up_ifaces)
+                    })
+                });
+                self.changed_prefixes.extend(changed);
             }
             self.next_hops.iface_changed(&ifindex);
         }
-        self.up_ifaces = up_ifaces;
     }
 
     /// A route was added to the kernel. Returns false if we can't tell which
@@ -411,21 +419,21 @@ impl Rib {
     /// Compares our route with the one the kernel has in its place. If it is
     /// missing or different, returns true, and it has to be written again.
     fn check_installed(&mut self, prefix: IpNetwork, in_kernel: Option<&FibRoute>) -> bool {
-        if !self.fib_state(&prefix).is_installed() {
+        if !self.install_state(&prefix).is_installed() {
             return false;
         }
-        if self.fib_state(&prefix).stale().is_some() {
+        if self.install_state(&prefix).stale().is_some() {
             let state = match in_kernel {
                 Some(in_kernel) => self.stale_state(in_kernel.clone()),
-                None => FibState::NotInstalled,
+                None => InstallState::NotInstalled,
             };
-            self.set_fib_state(&prefix, state);
+            self.set_install_state(&prefix, state);
             return false;
         }
         match in_kernel {
             Some(in_kernel) => {
                 let same = self
-                    .kernel_route(&prefix)
+                    .route_to_install(&prefix)
                     .is_some_and(|route| route.matches(in_kernel));
                 if same {
                     return false;
@@ -433,7 +441,7 @@ impl Rib {
                 // It is still our route, to replace or delete: stays
                 // installed.
             }
-            None => self.set_fib_state(&prefix, FibState::NotInstalled),
+            None => self.set_install_state(&prefix, InstallState::NotInstalled),
         }
         self.changed_prefixes.insert(prefix);
         true
@@ -453,7 +461,7 @@ impl Rib {
                 ours.insert(route.prefix);
             }
         }
-        for prefix in self.prefixes(|dest| dest.fib_state.is_installed()) {
+        for prefix in self.prefixes(|dest| dest.install_state.is_installed()) {
             if !ours.contains(&prefix) {
                 self.check_installed(prefix, None);
             }
@@ -471,7 +479,8 @@ impl Rib {
     }
 
     /// Changes the kernel's routes or our stale one for a prefix with `update`,
-    /// which returns whether next hops may resolve differently.
+    /// which returns whether next hops may resolve differently. If the prefix
+    /// becomes or stops being a connected subnet, our route has to be written.
     fn update_kernel_routes(
         &mut self,
         prefix: IpNetwork,
@@ -479,8 +488,12 @@ impl Rib {
     ) {
         let dest = self.routes.get_or_insert(prefix);
         let before = dest.ifaces();
+        let was_connected = dest.is_connected(&self.up_ifaces);
         let updated = update(dest);
         let after = dest.ifaces();
+        if dest.has_our_route() && dest.is_connected(&self.up_ifaces) != was_connected {
+            self.changed_prefixes.insert(prefix);
+        }
         self.routes.remove_if_empty(&prefix);
         if !updated {
             return;
@@ -495,17 +508,22 @@ impl Rib {
         self.to_resolve.insert(prefix);
     }
 
-    /// Our routes in the kernel that are withdrawn and cover one of `gateways`.
-    /// Linux refuses an IPv6 gateway behind another gateway, so these have to
-    /// be deleted first.
-    pub fn withdrawn_covering(&self, gateways: impl Iterator<Item = IpAddr>) -> HashSet<IpNetwork> {
+    /// Our routes in the kernel that are withdrawn or for a connected subnet,
+    /// and cover one of `gateways`. Linux refuses an IPv6 gateway behind
+    /// another gateway, so these have to be deleted first.
+    pub fn unwanted_covering(&self, gateways: impl Iterator<Item = IpAddr>) -> HashSet<IpNetwork> {
         let gateways: HashSet<IpAddr> = gateways.filter(IpAddr::is_ipv6).collect();
         gateways
             .into_iter()
             .flat_map(|gateway| self.routes.covering(gateway))
-            .filter(|(_, dest)| matches!(dest.fib_state, FibState::Installed(_)))
+            .filter(|(prefix, dest)| match dest.install_state {
+                InstallState::Installed(_) => {
+                    dest.is_connected(&self.up_ifaces) || self.route_nhs(prefix).is_none()
+                }
+                InstallState::Stale(_) => dest.is_connected(&self.up_ifaces),
+                InstallState::NotInstalled | InstallState::Failed(_) => false,
+            })
             .map(|(prefix, _)| prefix)
-            .filter(|prefix| self.route_nhs(prefix).is_none())
             .collect()
     }
 
@@ -567,30 +585,32 @@ impl Rib {
     /// None if there is nothing to write: no route and none in the kernel, or
     /// a stale one that is the same or has to stay for now.
     fn route_write(&mut self, prefix: IpNetwork) -> Option<RouteWrite> {
-        if let Some(route) = self.kernel_route(&prefix) {
+        if let Some(route) = self.route_to_install(&prefix) {
             if self.matches_stale(&route) {
-                let installed = FibState::Installed(route.nhs.nh_group());
-                self.set_fib_state(&prefix, installed);
+                let installed = InstallState::Installed(route.nhs.nh_group());
+                self.set_install_state(&prefix, installed);
                 return None;
             }
             return Some(RouteWrite::Add(route));
         }
-        if let Some(err) = self.group_error(&prefix).cloned() {
-            return Some(RouteWrite::Refused(prefix, err));
+        if !self.is_connected(&prefix) {
+            if let Some(err) = self.group_error(&prefix).cloned() {
+                return Some(RouteWrite::Refused(prefix, err));
+            }
+            if self.install_state(&prefix).stale().is_some() {
+                return None;
+            }
         }
-        if self.fib_state(&prefix).stale().is_some() {
-            return None;
-        }
-        if self.fib_state(&prefix).is_installed() {
+        if self.install_state(&prefix).is_installed() {
             return Some(RouteWrite::Delete(prefix));
         }
-        self.set_fib_state(&prefix, FibState::NotInstalled);
+        self.set_install_state(&prefix, InstallState::NotInstalled);
         None
     }
 
     /// Whether the kernel has the same route from the last run.
     fn matches_stale(&self, route: &KernelRoute) -> bool {
-        let stale = self.fib_state(&route.prefix).stale();
+        let stale = self.install_state(&route.prefix).stale();
         stale.is_some_and(|stale| route.matches(stale))
     }
 
@@ -620,11 +640,17 @@ impl Rib {
             let routes = self.groups.routes(group).filter(|prefix| {
                 self.routes.get(prefix).is_some_and(|dest| {
                     dest.selected().map(|(_, selected)| selected) == Some(group)
-                        && (installed.is_none() || dest.fib_state.nh_group() != installed)
+                        && (installed.is_none() || dest.install_state.nh_group() != installed)
                 })
             });
             self.changed_prefixes.extend(routes);
         }
+    }
+
+    /// Whether the prefix is the subnet of an interface that is up.
+    fn is_connected(&self, prefix: &IpNetwork) -> bool {
+        let dest = self.routes.get(prefix);
+        dest.is_some_and(|dest| dest.is_connected(&self.up_ifaces))
     }
 
     /// Why the kernel refused the group of our route for `prefix`.
@@ -640,7 +666,7 @@ impl Rib {
         let lost_groups = self.groups.check_installed(in_kernel);
         let mut stale = Vec::new();
         if has_stale && !lost_groups.is_empty() {
-            stale = self.prefixes(Destination::is_stale);
+            stale = self.prefixes(Destination::has_stale_route);
         }
         for (id, groups) in lost_groups {
             debug!(id = id.get(), "our next hop group is gone from the kernel");
@@ -651,12 +677,12 @@ impl Rib {
                 .chain(&stale)
                 .filter(|prefix| {
                     let dest = self.routes.get(prefix);
-                    dest.is_some_and(|dest| dest.fib_state.nh_group() == Some(id))
+                    dest.is_some_and(|dest| dest.install_state.nh_group() == Some(id))
                 })
                 .copied()
                 .collect();
             for prefix in lost {
-                self.set_fib_state(&prefix, FibState::NotInstalled);
+                self.set_install_state(&prefix, InstallState::NotInstalled);
                 self.changed_prefixes.insert(prefix);
             }
         }
@@ -675,18 +701,18 @@ impl Rib {
         prefixes
     }
 
-    pub fn fib_state(&self, prefix: &IpNetwork) -> &FibState {
+    pub fn install_state(&self, prefix: &IpNetwork) -> &InstallState {
         match self.routes.get(prefix) {
-            Some(dest) => &dest.fib_state,
-            None => &FibState::NotInstalled,
+            Some(dest) => &dest.install_state,
+            None => &InstallState::NotInstalled,
         }
     }
 
-    pub fn set_fib_state(&mut self, prefix: &IpNetwork, state: FibState) {
+    pub fn set_install_state(&mut self, prefix: &IpNetwork, state: InstallState) {
         if self.routes.get(prefix).is_none() {
             return;
         }
-        let old_group = self.fib_state(prefix).nh_group();
+        let old_group = self.install_state(prefix).nh_group();
         let nh_group = state.nh_group();
         if old_group != nh_group {
             if let Some(id) = nh_group {
@@ -700,18 +726,22 @@ impl Rib {
         self.update_kernel_routes(*prefix, |dest| {
             // Next hops resolve through a stale route, but not a refused one.
             let was_refused = dest.is_refused();
-            let changed = dest.fib_state.stale() != state.stale();
+            let changed = dest.install_state.stale() != state.stale();
             let installed = state.is_installed();
-            dest.fib_state = state;
+            dest.install_state = state;
             // Ours took the place of any other route at our metric.
             let replaced = installed && dest.remove_kernel(metric);
             changed || replaced || dest.is_refused() != was_refused
         });
     }
 
-    /// What to write to the kernel for `prefix`. None if there is no route,
-    /// nothing resolves, or the kernel refused its group.
-    pub fn kernel_route(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
+    /// Our route to install for `prefix`. None if there is no route, nothing
+    /// resolves, the kernel refused its group, or the prefix is a connected
+    /// subnet.
+    pub fn route_to_install(&self, prefix: &IpNetwork) -> Option<KernelRoute> {
+        if self.is_connected(prefix) {
+            return None;
+        }
         let (_, group) = self.routes.get(prefix)?.selected()?;
         let nhs = match self.nh_mode() {
             NextHopMode::Group => KernelNextHops::Group(self.groups.installed_id(group)?),
@@ -734,13 +764,13 @@ impl Rib {
     pub fn installed_count(&self) -> usize {
         self.routes
             .iter()
-            .filter(|(_, dest)| dest.fib_state.is_installed())
+            .filter(|(_, dest)| dest.install_state.is_installed())
             .count()
     }
 
     /// Prefixes of the routes the kernel has from us.
     pub fn installed_prefixes(&self) -> Vec<IpNetwork> {
-        self.prefixes(|dest| dest.fib_state.is_installed())
+        self.prefixes(|dest| dest.install_state.is_installed())
     }
 
     /// Every prefix with a route, ours or the kernel's.
@@ -766,7 +796,7 @@ impl Rib {
             let state = if self.changed_prefixes.contains(prefix) {
                 RouteState::Pending
             } else {
-                self.route_state(&dest.fib_state, group, !gateways.is_empty())
+                self.route_state(dest, group, !gateways.is_empty())
             };
             infos.push(RouteInfo {
                 prefix: *prefix,
@@ -787,7 +817,7 @@ impl Rib {
             gateways: gateways.to_vec(),
             state,
         };
-        if let Some(stale) = dest.fib_state.stale() {
+        if let Some(stale) = dest.install_state.stale() {
             let info = in_kernel(stale.metric, stale.kind, &stale.nhs, RouteState::Stale);
             infos.push(info);
         }
@@ -806,16 +836,14 @@ impl Rib {
 
     /// The state of our route through `group`, with nothing left to write for
     /// its prefix.
-    fn route_state(
-        &self,
-        fib_state: &FibState,
-        group: &NextHopGroup,
-        reachable: bool,
-    ) -> RouteState {
-        match fib_state {
-            FibState::Installed(_) => return RouteState::Installed,
-            FibState::Failed(err) => return RouteState::Failed(err.clone()),
-            FibState::NotInstalled | FibState::Stale(_) => {}
+    fn route_state(&self, dest: &Destination, group: &NextHopGroup, reachable: bool) -> RouteState {
+        match &dest.install_state {
+            InstallState::Installed(_) => return RouteState::Installed,
+            InstallState::Failed(err) => return RouteState::Failed(err.clone()),
+            InstallState::NotInstalled | InstallState::Stale(_) => {}
+        }
+        if dest.is_connected(&self.up_ifaces) {
+            return RouteState::Skipped;
         }
         let mut blackhole = false;
         for nh in group.nhs.keys() {
@@ -938,7 +966,7 @@ mod tests {
     /// A rib with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn rib() -> Rib {
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)));
+        rib.replace_up_ifaces(HashSet::from([1, 2].map(iface_index)));
         rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
         rib.resolve_nhs();
         rib
@@ -951,6 +979,7 @@ mod tests {
             prefix: net(prefix),
             metric,
             ours: false,
+            connected: gateway.is_none(),
             kind: FibRouteKind::Unicast,
             nhs: vec![FibNextHop {
                 via: gateway.map_or(Via::Interface(ifindex), |gateway| {
@@ -969,7 +998,7 @@ mod tests {
 
     /// Our route for `prefix`, as the kernel has it once written.
     fn our_route(rib: &Rib, prefix: &str) -> FibRoute {
-        fib_route(&rib.kernel_route(&net(prefix)).unwrap(), 20)
+        fib_route(&rib.route_to_install(&net(prefix)).unwrap(), 20)
     }
 
     fn recursive(addr: &str) -> NextHop {
@@ -1179,19 +1208,19 @@ mod tests {
     }
 
     #[test]
-    fn test_fib_state() {
+    fn test_install_state() {
         let prefix = net("10.0.0.0/24");
         let mut rib = rib();
         rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
-        rib.set_fib_state(&prefix, FibState::Installed(None));
+        rib.set_install_state(&prefix, InstallState::Installed(None));
         assert_eq!(rib.installed_prefixes(), vec![prefix]);
 
         // The destination stays while the kernel still has the route.
         rib.apply(vec![remove(Bgp, "10.0.0.0/24")]);
         assert_eq!(selected(&rib, "10.0.0.0/24"), None);
-        assert_eq!(rib.fib_state(&prefix), &FibState::Installed(None));
+        assert_eq!(rib.install_state(&prefix), &InstallState::Installed(None));
 
-        rib.set_fib_state(&prefix, FibState::NotInstalled);
+        rib.set_install_state(&prefix, InstallState::NotInstalled);
         assert!(rib.routes.get(&prefix).is_none());
         assert!(rib.installed_prefixes().is_empty());
     }
@@ -1293,7 +1322,7 @@ mod tests {
         ];
         for (mode, group, added, removed) in cases {
             let mut rib = Rib::new(20, mode);
-            rib.set_up_ifaces(HashSet::from([iface_index(1)]));
+            rib.replace_up_ifaces(HashSet::from([iface_index(1)]));
             rib.kernel_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
             let steps = [
                 (set(Bgp, "10.0.0.0/24", "192.0.2.1"), added),
@@ -1316,11 +1345,11 @@ mod tests {
                                 let state = match route {
                                     RouteWrite::Add(route) => {
                                         assert_eq!(route.nhs.nh_group(), group, "{:?}", mode);
-                                        FibState::Installed(group)
+                                        InstallState::Installed(group)
                                     }
-                                    _ => FibState::NotInstalled,
+                                    _ => InstallState::NotInstalled,
                                 };
-                                rib.set_fib_state(&prefix, state);
+                                rib.set_install_state(&prefix, state);
                             }
                             "routes"
                         }
@@ -1358,7 +1387,7 @@ mod tests {
 
         type Change = Box<dyn Fn(&mut Rib)>;
         let through_igp = vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24"];
-        let refused = || FibState::Failed(KernelError::Unreachable);
+        let refused = || InstallState::Failed(KernelError::Unreachable);
         // (name, what changes, prefixes to write)
         let steps: Vec<(&str, Change, Vec<&str>)> = vec![
             (
@@ -1384,22 +1413,24 @@ mod tests {
             ),
             (
                 "the kernel refuses our route that covers a next hop",
-                Box::new(move |rib| rib.set_fib_state(&net("10.5.0.0/16"), refused())),
+                Box::new(move |rib| rib.set_install_state(&net("10.5.0.0/16"), refused())),
                 vec!["20.0.0.0/24"],
             ),
             (
                 "the kernel accepts it",
-                Box::new(|rib| rib.set_fib_state(&net("10.5.0.0/16"), FibState::Installed(None))),
+                Box::new(|rib| {
+                    rib.set_install_state(&net("10.5.0.0/16"), InstallState::Installed(None))
+                }),
                 vec!["20.0.0.0/24"],
             ),
             (
                 "the interface goes down",
-                Box::new(|rib| rib.set_up_ifaces(HashSet::from([iface_index(2)]))),
+                Box::new(|rib| rib.replace_up_ifaces(HashSet::from([iface_index(2)]))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
                 "the interface comes back up",
-                Box::new(|rib| rib.set_up_ifaces(HashSet::from([1, 2].map(iface_index)))),
+                Box::new(|rib| rib.replace_up_ifaces(HashSet::from([1, 2].map(iface_index)))),
                 vec!["10.0.0.0/24", "10.5.0.0/16", "20.0.0.0/24", "30.0.0.0/24"],
             ),
             (
@@ -1423,14 +1454,14 @@ mod tests {
         let other = |metric| kernel_route(prefix, metric, Some("192.0.2.9"), 1);
         type Change = Box<dyn Fn(&mut Rib)>;
         // (name, what the kernel does, whether we write again, our state)
-        let cases: Vec<(&str, Change, bool, FibState)> = vec![
+        let cases: Vec<(&str, Change, bool, InstallState)> = vec![
             (
                 "same metric, another program's route",
                 Box::new(move |rib| {
                     rib.kernel_route_added(other(20));
                 }),
                 true,
-                FibState::NotInstalled,
+                InstallState::NotInstalled,
             ),
             (
                 "another metric",
@@ -1438,7 +1469,7 @@ mod tests {
                     rib.kernel_route_added(other(0));
                 }),
                 false,
-                FibState::Installed(None),
+                InstallState::Installed(None),
             ),
             (
                 "ours with another gateway",
@@ -1449,7 +1480,7 @@ mod tests {
                     });
                 }),
                 true,
-                FibState::Installed(None),
+                InstallState::Installed(None),
             ),
             (
                 "ours deleted",
@@ -1457,39 +1488,39 @@ mod tests {
                     rib.kernel_route_deleted(&our_route(rib, prefix));
                 }),
                 true,
-                FibState::NotInstalled,
+                InstallState::NotInstalled,
             ),
             (
                 "a fresh read has ours",
                 Box::new(move |rib| rib.replace_kernel_routes(vec![our_route(rib, prefix)])),
                 false,
-                FibState::Installed(None),
+                InstallState::Installed(None),
             ),
             (
                 "a fresh read has another program's route in its place",
                 Box::new(move |rib| rib.replace_kernel_routes(vec![other(20)])),
                 true,
-                FibState::NotInstalled,
+                InstallState::NotInstalled,
             ),
             (
                 "a fresh read misses it",
                 Box::new(|rib| rib.replace_kernel_routes(vec![])),
                 true,
-                FibState::NotInstalled,
+                InstallState::NotInstalled,
             ),
         ];
         for (name, change, written, state) in cases {
             let mut rib = rib();
             rib.apply(vec![set(Bgp, prefix, "192.0.2.1")]);
             take_changed_prefixes(&mut rib);
-            rib.set_fib_state(&net(prefix), FibState::Installed(None));
+            rib.set_install_state(&net(prefix), InstallState::Installed(None));
 
             change(&mut rib);
             assert_eq!(rib.needs_writing(), written, "{}", name);
-            assert_eq!(rib.fib_state(&net(prefix)), &state, "{}", name);
+            assert_eq!(rib.install_state(&net(prefix)), &state, "{}", name);
 
             // Ours replaces any other route at our metric.
-            rib.set_fib_state(&net(prefix), FibState::Installed(None));
+            rib.set_install_state(&net(prefix), InstallState::Installed(None));
             rib.resolve_nhs();
             let routes = rib.routes.get(&net(prefix)).unwrap().routes();
             let at_our_metric = |route: &&Route| route.metric() == 20;
@@ -1518,7 +1549,7 @@ mod tests {
         let second = Some("192.0.2.2".to_string());
 
         let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.set_up_ifaces(HashSet::from([iface_index(2)]));
+        rib.replace_up_ifaces(HashSet::from([iface_index(2)]));
         rib.track_nhs(&[nh]);
         rib.add_stale(vec![stale("192.0.2.1")], HashMap::new());
         assert_eq!(gateway_of(&mut rib), first);
@@ -1531,9 +1562,9 @@ mod tests {
         assert_eq!(gateway_of(&mut rib), second);
         assert_consistent(&rib, "changed");
 
-        rib.set_up_ifaces(HashSet::new());
+        rib.replace_up_ifaces(HashSet::new());
         assert_eq!(gateway_of(&mut rib), None);
-        rib.set_up_ifaces(HashSet::from([iface_index(2)]));
+        rib.replace_up_ifaces(HashSet::from([iface_index(2)]));
         assert_eq!(gateway_of(&mut rib), second);
 
         // A protocol's route takes its place, until it is removed.
@@ -1575,7 +1606,7 @@ mod tests {
         for (name, up, expected) in cases {
             let mut rib = rib();
             rib.replace_kernel_routes(vec![on(1), on(2)]);
-            rib.set_up_ifaces(up.into_iter().map(iface_index).collect());
+            rib.replace_up_ifaces(up.into_iter().map(iface_index).collect());
             rib.apply(vec![set(Bgp, "10.0.0.0/24", "192.0.2.1")]);
             rib.resolve_nhs();
             let expected: Vec<_> = expected
@@ -1583,6 +1614,69 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(gateways(&rib, "10.0.0.0/24"), expected, "{}", name);
+            assert_consistent(&rib, name);
+        }
+    }
+
+    #[test]
+    fn test_connected_subnet_on_two_ifaces() {
+        let subnet = "10.5.0.0/16";
+        let on = |ifindex| kernel_route(subnet, 256, None, ifindex);
+        let mut rib = rib();
+        rib.apply(vec![
+            set(Bgp, subnet, "192.0.2.5"),
+            KribChange::Set(ProtocolRoute {
+                protocol: Bgp,
+                prefix: net("20.0.0.0/24"),
+                nhs: BTreeMap::from([(recursive("10.5.0.1"), Weight::ONE)]),
+            }),
+        ]);
+        take_changed_prefixes(&mut rib);
+
+        let direct = |ifindex| Some(("10.5.0.1", ifindex));
+        let ours = Some(("192.0.2.5", 1));
+        // (name, interfaces with an address in the subnet, prefixes to write,
+        // the gateway of our route for the subnet, and of the route with a
+        // next hop inside it)
+        let steps = [
+            (
+                "on both",
+                vec![1, 2],
+                vec!["10.5.0.0/16", "20.0.0.0/24"],
+                None,
+                direct(1),
+            ),
+            (
+                "on the second",
+                vec![2],
+                vec!["20.0.0.0/24"],
+                None,
+                direct(2),
+            ),
+            (
+                "on neither",
+                vec![],
+                vec!["10.5.0.0/16", "20.0.0.0/24"],
+                ours,
+                ours,
+            ),
+        ];
+        for (name, ifindexes, to_write, subnet_gateway, inside_gateway) in steps {
+            let mut kernel_routes = vec![kernel_route("192.0.2.0/24", 0, None, 1)];
+            kernel_routes.extend(ifindexes.into_iter().map(on));
+            rib.replace_kernel_routes(kernel_routes);
+            assert_eq!(take_changed_prefixes(&mut rib), to_write, "{}", name);
+            for (prefix, expected) in [(subnet, subnet_gateway), ("20.0.0.0/24", inside_gateway)] {
+                let expected: Vec<_> = expected
+                    .map(|(addr, ifindex)| (addr.to_string(), ifindex))
+                    .into_iter()
+                    .collect();
+                let written = match rib.route_to_install(&net(prefix)) {
+                    Some(_) => gateways(&rib, prefix),
+                    None => Vec::new(),
+                };
+                assert_eq!(written, expected, "{} {}", name, prefix);
+            }
             assert_consistent(&rib, name);
         }
     }
@@ -1606,7 +1700,7 @@ mod tests {
                 nhs: BTreeMap::from([(recursive("10.5.0.1"), Weight::ONE)]),
             }),
         ]);
-        rib.set_fib_state(&refused, FibState::Failed(KernelError::Unreachable));
+        rib.set_install_state(&refused, InstallState::Failed(KernelError::Unreachable));
         take_changed_prefixes(&mut rib);
         let broader = vec![("192.0.2.254".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
@@ -1615,7 +1709,7 @@ mod tests {
         assert_eq!(take_changed_prefixes(&mut rib), vec!["10.5.0.0/16"]);
         assert_eq!(gateways(&rib, "20.0.0.0/24"), broader);
 
-        rib.set_fib_state(&refused, FibState::Installed(None));
+        rib.set_install_state(&refused, InstallState::Installed(None));
         assert_eq!(take_changed_prefixes(&mut rib), vec!["20.0.0.0/24"]);
         let through_it = vec![("192.0.2.5".to_string(), 1)];
         assert_eq!(gateways(&rib, "20.0.0.0/24"), through_it);
@@ -1708,19 +1802,19 @@ mod tests {
                 }
                 7 => {
                     let up = [1, 2].into_iter().filter(|_| random.gen_bool(0.7));
-                    rib.set_up_ifaces(up.map(iface_index).collect());
+                    rib.replace_up_ifaces(up.map(iface_index).collect());
                 }
-                _ if rib.kernel_route(&prefix).is_some() => {
+                _ if rib.route_to_install(&prefix).is_some() => {
                     let state = match random.gen_range(0..3) {
-                        0 => FibState::NotInstalled,
-                        1 => FibState::Installed(None),
-                        _ => FibState::Failed(KernelError::Unreachable),
+                        0 => InstallState::NotInstalled,
+                        1 => InstallState::Installed(None),
+                        _ => InstallState::Failed(KernelError::Unreachable),
                     };
                     if state.is_installed() {
                         // Ours replaces them.
                         kernel.retain(|other| other.prefix != prefix || other.metric != 20);
                     }
-                    rib.set_fib_state(&prefix, state);
+                    rib.set_install_state(&prefix, state);
                 }
                 _ => {}
             }
@@ -1753,7 +1847,7 @@ mod tests {
         }
         rib.remove_protocol(Bgp);
         for prefix in rib.take_changed_prefixes(usize::MAX) {
-            rib.set_fib_state(&prefix, FibState::NotInstalled);
+            rib.set_install_state(&prefix, InstallState::NotInstalled);
         }
         rib.replace_kernel_routes(vec![]);
         rib.resolve_nhs();

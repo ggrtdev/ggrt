@@ -92,6 +92,7 @@ pub async fn show_nhs(client: &mut KribServiceClient<Channel>) -> Result<(), Box
 fn route_rows(route: &Route) -> Vec<[String; 7]> {
     let state = match (route.state(), &route.error) {
         (RouteState::Failed, Some(error)) => format!("failed: {}", error),
+        (RouteState::Skipped, _) => "skipped: connected subnet".to_string(),
         (state, _) => route_state_name(state).to_string(),
     };
     let protocol = match route.protocol {
@@ -202,6 +203,7 @@ pub fn route_state_name(state: RouteState) -> &'static str {
         RouteState::Failed => "failed",
         RouteState::Stale => "stale",
         RouteState::Kernel => "kernel",
+        RouteState::Skipped => "skipped",
         RouteState::Unspecified => "unknown",
     }
 }
@@ -290,6 +292,10 @@ mod tests {
                 error: Some("route exists".to_string()),
                 ..bgp_route("10.0.2.0/24", &["192.0.2.7"], RouteState::Failed)
             },
+            Route {
+                gateways: vec![gateway(Some("192.0.2.7"), 1)],
+                ..bgp_route("192.0.2.0/24", &["192.0.2.7"], RouteState::Skipped)
+            },
             kernel_route("192.0.2.0/24", RouteKind::Unicast, vec![gateway(None, 1)]),
             kernel_route("203.0.113.0/24", RouteKind::Blackhole, Vec::new()),
         ];
@@ -300,6 +306,7 @@ Prefix          Proto   Metric  Next hop    Gateway             Interface  State
                                 192.0.2.2   192.0.2.2 weight 3  eth0
 10.0.1.0/24     bgp     20      10.255.0.9  -                   -          unreachable
 10.0.2.0/24     bgp     20      192.0.2.7   192.0.2.7           eth0       failed: route exists
+192.0.2.0/24    bgp     20      192.0.2.7   192.0.2.7           eth0       skipped: connected subnet
 192.0.2.0/24    kernel  0       -           -                   eth0       kernel
 203.0.113.0/24  kernel  0       -           blackhole           -          kernel
 ";
