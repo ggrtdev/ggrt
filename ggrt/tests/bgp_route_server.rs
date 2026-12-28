@@ -692,6 +692,64 @@ async fn test_rs_client_skips_unchanged_routes() {
     expect_next(&mut sink, "10.0.0.0/24", "policy commit, other path").await;
 }
 
+/// A policy commit that changes several peers' paths for a prefix sends the
+/// prefix once.
+///
+/// FakePeer source(AS65001) --+
+/// FakePeer other(AS65003) ---+-- RS(AS65000) -- FakePeer sink(AS65002)
+#[tokio::test]
+async fn test_rs_client_gets_changed_route_once() {
+    let rs = start_test_server(test_config(65000, 2)).await;
+    let mut source = connect_rs_client(&rs, "127.0.0.5", 65001).await;
+    let mut other = connect_rs_client(&rs, "127.0.0.6", 65003).await;
+    let mut sink = connect_rs_client(&rs, "127.0.0.7", 65002).await;
+
+    // `source` has the shorter AS_PATH, so the sink gets only its path.
+    fake_announce_prefix(&rs, &mut source, &[24, 10, 0, 0], "10.0.0.0/24").await;
+    expect_next(&mut sink, "10.0.0.0/24", "first announcement").await;
+    other
+        .send_raw(&build_raw_update(
+            &[],
+            &[
+                &attr_origin_igp(),
+                &attr_as_path_2byte(vec![65003, 65003]),
+                &attr_nh(Ipv4Addr::new(127, 0, 0, 6)),
+            ],
+            &[24, 10, 0, 0],
+            None,
+        ))
+        .await;
+    poll_until(
+        || async {
+            let routes = rs.client.list_routes(ListRoutesRequest::default()).await;
+            routes.is_ok_and(|routes| routes.iter().any(|route| route.paths.len() == 2))
+        },
+        "Timeout waiting for both paths",
+    )
+    .await;
+
+    // Every peer imports with "permit-all", so this changes both paths.
+    let set_med = proto::ActionsConfig {
+        accept: Some(true),
+        med: Some(50),
+        ..Default::default()
+    };
+    rs.client
+        .add_policy(
+            "permit-all".to_string(),
+            vec![proto::StatementConfig {
+                conditions: None,
+                actions: Some(set_med),
+            }],
+        )
+        .await
+        .unwrap();
+    expect_next(&mut sink, "10.0.0.0/24", "policy commit").await;
+
+    fake_announce_prefix(&rs, &mut source, &[24, 10, 0, 1], "10.0.1.0/24").await;
+    expect_next(&mut sink, "10.0.1.0/24", "nothing else sent").await;
+}
+
 /// Connect a FakePeer at `addr` as an rs-client with accept-all policies.
 async fn connect_rs_client(rs: &TestServer, addr: &str, asn: u32) -> FakePeer {
     rs.client

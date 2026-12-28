@@ -504,50 +504,75 @@ impl<A: PathIdAllocator> Rib<A> {
         (delta, over_limit)
     }
 
-    /// Run `check` and `import` again on the peer's paths at `keys`, or on
-    /// all of them. The delta has only keys whose Loc-RIB paths changed.
+    /// Run `import` again on the paths `peer_ips` sent, at `keys` or at all of
+    /// them. The delta has only keys whose Loc-RIB paths changed.
     pub fn reimport(
         &mut self,
-        peer_ip: IpAddr,
+        peer_ips: &[IpAddr],
         keys: Option<&[RouteKey]>,
-        check: impl FnOnce(&mut [PendingRoute]),
-        import: impl Fn(&RouteKey, &mut Path) -> ImportDecision,
+        import: impl Fn(IpAddr, &RouteKey, &mut Arc<Path>) -> ImportDecision,
     ) -> RouteDelta {
-        let mut routes: Vec<PendingRoute> = match keys {
-            Some(keys) => keys
+        let keys: HashSet<RouteKey> = match keys {
+            Some(keys) => keys.iter().cloned().collect(),
+            None => peer_ips
                 .iter()
-                .filter_map(|key| self.routes.get(key))
-                .flat_map(|dest| announcements(dest, peer_ip))
-                .collect(),
-            None => self
-                .peer_keys(peer_ip, None)
-                .iter()
-                .filter_map(|key| self.routes.get(key))
-                .flat_map(|dest| announcements(dest, peer_ip))
+                .filter_map(|peer_ip| self.peer_keys.get(peer_ip))
+                .flat_map(|keys| keys.keys(None))
+                .cloned()
                 .collect(),
         };
-        if routes.is_empty() {
-            return RouteDelta::new();
+        let mut delta = RouteDelta::new();
+        for key in &keys {
+            self.reimport_key(key, peer_ips, &import, &mut delta);
         }
-        check(&mut routes);
-        let loc_rib = self.loc();
-        let before: HashMap<RouteKey, Vec<Arc<Path>>> = routes
-            .iter()
-            .map(|route| route.route_key())
-            .map(|key| (key.clone(), loc_rib.get_all_paths(&key)))
-            .collect();
-        let mut delta = self.import(peer_ip, &routes, import);
-        let loc_rib = self.loc();
-        delta.changed.retain(|key| {
-            let before = before.get(key).map_or(&[][..], Vec::as_slice);
-            let after = loc_rib.get_all_paths(key);
-            before.len() != after.len()
-                || before
-                    .iter()
-                    .zip(&after)
-                    .any(|(before, after)| !Arc::ptr_eq(before, after))
-        });
         delta
+    }
+
+    /// Run `import` again on the paths `peer_ips` sent for one route.
+    fn reimport_key(
+        &mut self,
+        key: &RouteKey,
+        peer_ips: &[IpAddr],
+        import: &impl Fn(IpAddr, &RouteKey, &mut Arc<Path>) -> ImportDecision,
+        delta: &mut RouteDelta,
+    ) {
+        let Some(dest) = self.routes.get(key) else {
+            return;
+        };
+        let received = dest.received.clone();
+        let before = self.loc().get_all_paths(key);
+        for mut path in received {
+            let Some(peer_ip) = path.source().peer_ip() else {
+                continue;
+            };
+            if !peer_ips.contains(&peer_ip) {
+                continue;
+            }
+            match import(peer_ip, key, &mut path) {
+                ImportDecision::Accept { igp_metric } => {
+                    if !self.upsert_path(key, AcceptedPath { path, igp_metric }) {
+                        warn!(route_key = ?key, %peer_ip, "route rejected: max LS entries reached");
+                    }
+                }
+                ImportDecision::Wait => {}
+                ImportDecision::Reject => {
+                    debug!(route_key = ?key, %peer_ip, "route rejected on import");
+                    self.remove_peer_path(key, peer_ip, path.remote_path_id);
+                }
+            }
+        }
+        let after = self.loc().get_all_paths(key);
+        let same = before.len() == after.len()
+            && before
+                .iter()
+                .zip(&after)
+                .all(|(old, new)| Arc::ptr_eq(old, new));
+        if same {
+            return;
+        }
+        if let Some(dest) = self.routes.get(key) {
+            delta.record(dest, before.first());
+        }
     }
 
     /// Apply the peer's routes to the Loc-RIB in order, so a later route
@@ -783,16 +808,6 @@ fn remove_peer_paths(
     }
 }
 
-/// The paths `peer_ip` sent at `dest`, as announcements.
-fn announcements(dest: &Destination, peer_ip: IpAddr) -> impl Iterator<Item = PendingRoute> + '_ {
-    dest.received_from(peer_ip).map(|path| {
-        PendingRoute::Announce(RoutePath {
-            key: dest.key.clone(),
-            path: Arc::clone(path),
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,7 +939,7 @@ mod tests {
             ("waits, used before", ImportDecision::Wait, true, false),
         ];
         for (name, decision, is_best, reported) in steps {
-            let delta = rib.reimport(test_peer_ip(), Some(&[key(1)]), |_| {}, |_, _| decision);
+            let delta = rib.reimport(&[test_peer_ip()], Some(&[key(1)]), |_, _, _| decision);
             let loc = rib.loc();
             let best = loc.get_best_path(&key(1)).unwrap();
             assert_eq!(best.is_from_peer(test_peer_ip()), is_best, "{}", name);
@@ -1063,12 +1078,9 @@ mod tests {
             (
                 "reimport rejects",
                 |rib| {
-                    rib.reimport(
-                        test_peer_ip(),
-                        Some(&[key(1), key(3)]),
-                        |_| {},
-                        |_, _| ImportDecision::Reject,
-                    );
+                    rib.reimport(&[test_peer_ip()], Some(&[key(1), key(3)]), |_, _, _| {
+                        ImportDecision::Reject
+                    });
                 },
                 vec![(key(2), None)],
                 all.clone(),
@@ -1076,9 +1088,9 @@ mod tests {
             (
                 "reimport all rejects, then accepts",
                 |rib| {
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| ImportDecision::Reject);
+                    rib.reimport(&[test_peer_ip()], None, |_, _, _| ImportDecision::Reject);
                     assert!(rib.loc().is_empty());
-                    rib.reimport(test_peer_ip(), None, |_| {}, |_, _| ACCEPT);
+                    rib.reimport(&[test_peer_ip()], None, |_, _, _| ACCEPT);
                 },
                 all.clone(),
                 all.clone(),

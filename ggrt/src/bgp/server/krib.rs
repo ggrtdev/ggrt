@@ -394,28 +394,24 @@ impl BgpServer {
     /// Runs import again for the routes with these next hops. Those that pass
     /// go into the Loc-RIB, the others are taken out.
     fn reimport_routes(&mut self, nhs: &HashSet<NextHop>) -> RouteDelta {
-        let mut delta = RouteDelta::new();
         if nhs.is_empty() {
-            return delta;
+            return RouteDelta::new();
         }
-        let mut routes: HashMap<IpAddr, HashSet<RouteKey>> = HashMap::new();
+        let mut peer_ips: HashSet<IpAddr> = HashSet::new();
+        let mut routes: HashSet<RouteKey> = HashSet::new();
         for ((source, nh), keys) in self.rib.routes_by_nh() {
             let Some(peer_ip) = source.peer_ip() else {
                 continue;
             };
             let krib_nh = forwarding_nh(*source, *nh, self.session_iface(peer_ip));
             if krib_nh.is_some_and(|nh| nhs.contains(&nh)) {
-                routes
-                    .entry(peer_ip)
-                    .or_default()
-                    .extend(keys.iter().cloned());
+                peer_ips.insert(peer_ip);
+                routes.extend(keys.iter().cloned());
             }
         }
-        for (peer_ip, keys) in routes {
-            let keys: Vec<RouteKey> = keys.into_iter().collect();
-            delta.extend(self.reapply_import_policy(peer_ip, Some(&keys)));
-        }
-        delta
+        let peer_ips: Vec<IpAddr> = peer_ips.into_iter().collect();
+        let keys: Vec<RouteKey> = routes.into_iter().collect();
+        self.reapply_import_policy(&peer_ips, Some(&keys))
     }
 
     /// Resets the sessions whose interface is gone.
@@ -499,7 +495,7 @@ impl BgpServer {
             None => info!(%peer_ip, "session has no known interface"),
         }
         self.track_nhs(nhs);
-        let delta = self.reapply_import_policy(peer_ip, Some(&keys));
+        let delta = self.reapply_import_policy(&[peer_ip], Some(&keys));
         self.apply_delta(delta).await;
         // The paths are the same, but krib has them on the old interface.
         self.install_best_routes(&keys);

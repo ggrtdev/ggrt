@@ -23,7 +23,6 @@ use crate::bgp::log::{error, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::policy::PolicyContext;
-use crate::bgp::table::RouteDelta;
 use crate::bgp::table::{PathAttrs, RouteKey};
 use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::{format_ext_comm, parse_ext_comm};
@@ -326,11 +325,10 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
 /// Rebuild the peers' policies, re-run import on their Adj-RIB-In and
 /// send the exports that changed.
 async fn refresh_peers(server: &mut BgpServer, peer_ips: &[IpAddr]) {
-    let mut delta = RouteDelta::new();
     for peer_ip in peer_ips {
         server.refresh_peer_policies(*peer_ip);
-        delta.extend(server.reapply_import_policy(*peer_ip, None));
     }
+    let delta = server.reapply_import_policy(peer_ips, None);
     if delta.has_changes() {
         server.apply_delta(delta).await;
     }
