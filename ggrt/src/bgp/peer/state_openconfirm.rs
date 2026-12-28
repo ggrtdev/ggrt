@@ -16,7 +16,7 @@ use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError};
 use crate::bgp::metrics;
 use crate::bgp::peer::PeerDownReason;
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::PeerEventBody;
 use crate::bgp::server::ConnectionInfo;
 use crate::telemetry::Unit;
 use std::time::Instant;
@@ -86,8 +86,7 @@ impl Peer {
                     if let (Some(local_addr), Some(remote_addr)) =
                         (conn.local_addr, conn.remote_addr)
                     {
-                        let _ = self.server_tx.send(ServerOp::PeerConnectionInfo {
-                            peer_ip: self.addr,
+                        self.peer_event_tx.send(PeerEventBody::ConnectionInfo {
                             conn_info: ConnectionInfo {
                                 // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d.
                                 local_addr: local_addr.ip().to_canonical(),
@@ -124,6 +123,8 @@ mod tests {
     use crate::bgp::peer::GracefulRestartState;
     use crate::bgp::peer::PeerCapabilities;
     use crate::bgp::peer::{BgpOpenParams, SessionNum};
+    use crate::bgp::server::ops_peer::PeerEventSender;
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::wire::msg_notification::{
         BgpError, CeaseSubcode, NotificationMessage, UpdateMessageError,
     };
@@ -579,8 +580,8 @@ mod tests {
             eor_received: HashSet::new(),
             afi_safis: HashSet::new(),
         });
-        let (server_tx, mut server_rx) = mpsc::unbounded_channel();
-        peer.server_tx = server_tx;
+        let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+        peer.peer_event_tx = PeerEventSender::new(peer_task_id(), peer_event_tx);
         peer.session_num = SessionNum(1);
 
         peer.process_event(&FsmEvent::BgpKeepaliveReceived)
@@ -591,11 +592,8 @@ mod tests {
         assert!(peer.established_at.is_some());
         assert_eq!(peer.session_num, SessionNum(2));
         let mut reported = None;
-        while let Ok(op) = server_rx.try_recv() {
-            if let ServerOp::PeerStateChanged {
-                state, session_num, ..
-            } = op
-            {
+        while let Ok(event) = peer_event_rx.try_recv() {
+            if let PeerEventBody::StateChanged { state, session_num } = event.body {
                 reported = Some((state, session_num));
             }
         }

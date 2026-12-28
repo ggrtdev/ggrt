@@ -225,7 +225,7 @@ impl BgpServer {
             }
             self.send_routes_to_peer(peer_ip, afi_safi.afi, afi_safi.safi);
             if let Some(peer) = self.peers.get(&peer_ip) {
-                let _ = peer.peer_tx.send(PeerOp::LocalRibSent {
+                let _ = peer.peer_op_tx.send(PeerOp::SendEndOfRib {
                     session_num: peer.conn.session_num,
                     afi_safi,
                 });
@@ -238,7 +238,8 @@ impl BgpServer {
 mod tests {
     use super::*;
     use crate::bgp::peer::{BgpState, PeerCapabilities, SessionNum};
-    use crate::bgp::server::ops::ServerOp;
+    use crate::bgp::server::ops_peer::{PeerEvent, PeerEventBody};
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::table::PathAttrs;
     use crate::bgp::wire::msg_open_types::GracefulRestartCapability;
     use crate::bgp::wire::msg_update::NextHopAddr;
@@ -314,8 +315,8 @@ mod tests {
             server.start_deferral().await;
             assert!(server.restart_mgr.deferral.is_some(), "{}", name);
 
-            let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
-            let mut peer = PeerInfo::new(false, peer_tx);
+            let (peer_op_tx, mut peer_op_rx) = mpsc::unbounded_channel();
+            let mut peer = PeerInfo::new(peer_task_id(), false, peer_op_tx);
             peer.conn.asn = Asn::new(65000);
             peer.conn.capabilities = Some(PeerCapabilities {
                 graceful_restart,
@@ -336,25 +337,27 @@ mod tests {
                 assert!(server.restart_mgr.is_deferred(&ipv4), "{}", name);
             }
             server
-                .handle_server_op(ServerOp::PeerStateChanged {
-                    peer_ip,
-                    state: BgpState::Established,
-                    session_num: SessionNum(1),
+                .handle_peer_event(PeerEvent {
+                    task_id: peer_task_id(),
+                    body: PeerEventBody::StateChanged {
+                        state: BgpState::Established,
+                        session_num: SessionNum(1),
+                    },
                 })
                 .await;
-            assert!(peer_rx.try_recv().is_err(), "{}: sent too early", name);
+            assert!(peer_op_rx.try_recv().is_err(), "{}: sent too early", name);
 
             if eor_received {
-                let eor = ServerOp::EndOfRib {
-                    peer_ip,
-                    afi_safi: ipv4,
+                let eor = PeerEvent {
+                    task_id: peer_task_id(),
+                    body: PeerEventBody::EndOfRib { afi_safi: ipv4 },
                 };
-                server.handle_server_op(eor).await;
+                server.handle_peer_event(eor).await;
             }
             server.check_deferral();
             assert_eq!(server.restart_mgr.deferral.is_none(), selected, "{}", name);
-            let sent_route = matches!(peer_rx.try_recv(), Ok(PeerOp::SendUpdate { .. }));
-            let sent_eor = matches!(peer_rx.try_recv(), Ok(PeerOp::LocalRibSent { .. }));
+            let sent_route = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendUpdate { .. }));
+            let sent_eor = matches!(peer_op_rx.try_recv(), Ok(PeerOp::SendEndOfRib { .. }));
             assert_eq!((sent_route, sent_eor), (selected, selected), "{}", name);
         }
     }

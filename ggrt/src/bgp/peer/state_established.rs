@@ -117,7 +117,7 @@ impl Peer {
     }
 
     /// Handle Established state with MRAI rate limiting (RFC 4271 9.2.1.1)
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     pub(super) async fn handle_established(&mut self) -> bool {
         let peer_ip = self.addr;
 
@@ -218,8 +218,12 @@ impl Peer {
                     }
                 }
 
-                Some(msg) = self.peer_rx.recv() => {
-                    match msg {
+                op = self.peer_op_rx.recv() => {
+                    // Channel closed: the server is gone.
+                    let Some(op) = op else {
+                        return true;
+                    };
+                    match op {
                         PeerOp::SendUpdate { session_num, update } => {
                             // The server resends its routes for this session.
                             if session_num != self.session_num {
@@ -324,11 +328,11 @@ impl Peer {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                             return false;
                         }
-                        PeerOp::LocalRibSent { session_num, afi_safi } => {
+                        PeerOp::SendEndOfRib { session_num, afi_safi } => {
                             if session_num != self.session_num {
                                 continue;
                             }
-                            debug!(peer_ip = %peer_ip, %afi_safi, "loc-rib sent");
+                            debug!(peer_ip = %peer_ip, %afi_safi, "SendEndOfRib received");
 
                             self.queue_eor(afi_safi);
                             if !self.send_queue_if_mrai_open() {
@@ -403,7 +407,8 @@ mod tests {
     use crate::bgp::peer::states::tests::create_test_peer_with_state;
     use crate::bgp::peer::{BgpOpenParams, SessionNum};
     use crate::bgp::peer::{PeerCapabilities, PeerConn, PendingRoute};
-    use crate::bgp::server::ops::ServerOp;
+    use crate::bgp::server::ops_peer::{PeerEventBody, PeerEventSender};
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_notification::{
@@ -994,10 +999,10 @@ mod tests {
             peer.session_num = SessionNum(2);
             peer.mrai_interval = mrai_interval;
             peer.last_update_sent = last_update_sent;
-            let (peer_tx, peer_rx) = mpsc::unbounded_channel();
-            peer.peer_rx = peer_rx;
+            let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+            peer.peer_op_rx = peer_op_rx;
             for session_num in sessions {
-                peer_tx
+                peer_op_tx
                     .send(PeerOp::SendUpdate {
                         session_num: SessionNum(session_num),
                         update: vec![0; 19],
@@ -1020,8 +1025,10 @@ mod tests {
         // One route update of at most 10 routes at the server
         peer.route_flush_watermark = 10;
         peer.route_update_permits = Arc::new(Semaphore::new(1));
-        let (server_tx, mut server_rx) = mpsc::unbounded_channel();
-        peer.server_tx = server_tx;
+        let (_peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        peer.peer_op_rx = peer_op_rx;
+        let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+        peer.peer_event_tx = PeerEventSender::new(peer_task_id(), peer_event_tx);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -1055,11 +1062,11 @@ mod tests {
         // The server is busy: hold every batch unprocessed.
         let mut held = Vec::new();
         let mut routes = 0;
-        while let Ok(Some(op)) = timeout(Duration::from_secs(1), server_rx.recv()).await {
-            if let ServerOp::PeerUpdate { routes: batch, .. } = &op {
+        while let Ok(Some(event)) = timeout(Duration::from_secs(1), peer_event_rx.recv()).await {
+            if let PeerEventBody::Update { routes: batch, .. } = &event.body {
                 assert!(batch.iter().all(|r| matches!(r, PendingRoute::Withdraw(_))));
                 routes += batch.len();
-                held.push(op);
+                held.push(event);
             }
         }
         assert_eq!(held.len(), 1);
@@ -1068,11 +1075,11 @@ mod tests {
         // The server catches up: the rest arrives.
         drop(held);
         while routes < ROUTES {
-            let op = timeout(Duration::from_secs(5), server_rx.recv())
+            let event = timeout(Duration::from_secs(5), peer_event_rx.recv())
                 .await
                 .expect("peer did not read again after the server caught up")
                 .unwrap();
-            if let ServerOp::PeerUpdate { routes: batch, .. } = op {
+            if let PeerEventBody::Update { routes: batch, .. } = event.body {
                 routes += batch.len();
             }
         }
@@ -1106,26 +1113,26 @@ mod tests {
         peer.fsm.timers.keepalive_time = Duration::from_secs(3600);
         peer.fsm.timers.start_hold_timer();
         peer.fsm.timers.start_keepalive_timer();
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
-        peer.peer_rx = peer_rx;
+        let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        peer.peer_op_rx = peer_op_rx;
 
         let mut queued = Vec::new();
         for idx in 0..64u8 {
             let update = vec![idx; 4096];
             queued.extend(&update);
-            peer_tx
+            peer_op_tx
                 .send(PeerOp::SendUpdate {
                     session_num: peer.session_num,
                     update,
                 })
                 .unwrap();
         }
-        (peer, peer_tx, remote, queued)
+        (peer, peer_op_tx, remote, queued)
     }
 
     #[tokio::test]
     async fn test_established_hold_timer_expires_while_peer_not_reading() {
-        let (mut peer, _peer_tx, _remote, _) = peer_with_full_socket().await;
+        let (mut peer, _peer_op_tx, _remote, _) = peer_with_full_socket().await;
 
         timeout(Duration::from_secs(10), peer.handle_established())
             .await
@@ -1136,7 +1143,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_established_peer_not_reading_stays_up_on_keepalives() {
-        let (mut peer, _peer_tx, remote, queued) = peer_with_full_socket().await;
+        let (mut peer, _peer_op_tx, remote, queued) = peer_with_full_socket().await;
         let (mut remote_rx, mut remote_tx) = remote.into_split();
         let _keepalives = tokio::spawn(async move {
             let mut ticks = interval(Duration::from_secs(1));
@@ -1168,7 +1175,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_notification_skips_queued_updates() {
-        let (mut peer, _peer_tx, remote, queued) = peer_with_full_socket().await;
+        let (mut peer, _peer_op_tx, remote, queued) = peer_with_full_socket().await;
         // Moves the UPDATEs into the connection's queue.
         let _ = timeout(Duration::from_millis(100), peer.handle_established()).await;
 
@@ -1201,10 +1208,10 @@ mod tests {
         let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let mut peer = create_test_peer_with_state(BgpState::Established).await;
         peer.session_num = SessionNum(2);
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
-        peer.peer_rx = peer_rx;
-        peer_tx
-            .send(PeerOp::LocalRibSent {
+        let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        peer.peer_op_rx = peer_op_rx;
+        peer_op_tx
+            .send(PeerOp::SendEndOfRib {
                 session_num: SessionNum(1),
                 afi_safi,
             })

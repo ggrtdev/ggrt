@@ -51,7 +51,7 @@ const RTR_SSH_SUBSYSTEM: &str = "rpki-rtr";
 /// Manages a single RTR connection to an RPKI cache server.
 pub struct CacheSession {
     config: RtrCacheConfig,
-    manager_tx: mpsc::UnboundedSender<CacheEvent>,
+    cache_event_tx: mpsc::UnboundedSender<CacheEvent>,
     shutdown_rx: oneshot::Receiver<()>,
     /// RTR session ID from the cache (set after first CacheResponse).
     session_id: Option<u16>,
@@ -83,7 +83,7 @@ pub struct CacheSession {
 impl CacheSession {
     pub fn new(
         config: RtrCacheConfig,
-        manager_tx: mpsc::UnboundedSender<CacheEvent>,
+        cache_event_tx: mpsc::UnboundedSender<CacheEvent>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> Self {
         let refresh_interval = config.refresh_interval.unwrap_or(DEFAULT_REFRESH_INTERVAL);
@@ -92,7 +92,7 @@ impl CacheSession {
 
         CacheSession {
             config,
-            manager_tx,
+            cache_event_tx,
             shutdown_rx,
             session_id: None,
             serial_number: None,
@@ -154,7 +154,7 @@ impl CacheSession {
             }
         }
 
-        let _ = self.manager_tx.send(CacheEvent::Disconnected(addr));
+        let _ = self.cache_event_tx.send(CacheEvent::Disconnected(addr));
 
         let backoff = Instant::now() + self.reconnect_delay;
         loop {
@@ -673,7 +673,7 @@ impl CacheSession {
         info!(%addr, session_id = eod.session_id, serial = ?eod.serial,
               total_vrps = self.local_vrps.len(), "sync cycle complete");
 
-        let _ = self.manager_tx.send(CacheEvent::Batch(VrpBatch {
+        let _ = self.cache_event_tx.send(CacheEvent::Batch(VrpBatch {
             cache_addr: self.config.addr,
             session_id: eod.session_id,
             serial: eod.serial,
@@ -763,7 +763,9 @@ impl CacheSession {
         self.syncing = false;
         self.reset_session();
         self.expire_deadline = None;
-        let _ = self.manager_tx.send(CacheEvent::Expired(self.config.addr));
+        let _ = self
+            .cache_event_tx
+            .send(CacheEvent::Expired(self.config.addr));
     }
 
     /// Clear session state for reconnection with a fresh Reset Query.

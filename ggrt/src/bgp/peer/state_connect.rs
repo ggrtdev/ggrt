@@ -28,7 +28,7 @@ const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
 impl Peer {
     /// Handle Connect state - attempt TCP connection or wait for DelayOpen timer.
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     pub(super) async fn handle_connect_state(&mut self) -> bool {
         if self.fsm.timers.delay_open_timer_running() {
             return self.handle_connect_delay_open_wait().await;
@@ -38,7 +38,7 @@ impl Peer {
             self.connection_ready().await;
         } else {
             // No connection - first check if incoming connection is already queued
-            if let Ok(op) = self.peer_rx.try_recv() {
+            if let Ok(op) = self.peer_op_rx.try_recv() {
                 match op {
                     PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx } => {
                         // Accept incoming connection when no outgoing attempt yet
@@ -105,7 +105,7 @@ impl Peer {
                         self.on_dial_ended(FsmEvent::ConnectRetryTimerExpires).await;
                         return false;
                     }
-                    op = self.peer_rx.recv() => match op {
+                    op = self.peer_op_rx.recv() => match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
@@ -132,7 +132,7 @@ impl Peer {
 
     /// Wait for DelayOpen timer in Connect state (RFC 4271 8.2.2).
     /// Monitors both ConnectRetryTimer and DelayOpenTimer.
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     async fn handle_connect_delay_open_wait(&mut self) -> bool {
         let Some(conn) = self.conn.as_mut() else {
             self.try_process_event(&FsmEvent::TcpConnectionFails).await;
@@ -161,7 +161,7 @@ impl Peer {
                     }
                 }
             }
-            op = self.peer_rx.recv() => {
+            op = self.peer_op_rx.recv() => {
                 match op {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {

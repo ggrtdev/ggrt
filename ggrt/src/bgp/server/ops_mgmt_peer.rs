@@ -220,12 +220,12 @@ impl BgpServer {
         };
 
         // Hard reset only applies to the established connection
-        let Some(peer_tx) = peer.established_peer_tx() else {
+        let Some(peer_op_tx) = peer.established_peer_op_tx() else {
             let _ = response.send(Err(Error::PeerNotEstablished(peer_ip)));
             return;
         };
 
-        if peer_tx.send(PeerOp::HardReset).is_err() {
+        if peer_op_tx.send(PeerOp::HardReset).is_err() {
             let _ = response.send(Err(Error::Internal(format!(
                 "failed to send hard reset to peer {}",
                 peer_ip
@@ -243,13 +243,13 @@ impl BgpServer {
         afi_safis: &[AfiSafi],
         response: Option<oneshot::Sender<Result<(), Error>>>,
     ) {
-        if let Some(peer_tx) = self
+        if let Some(peer_op_tx) = self
             .peers
             .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
+            .and_then(|p| p.established_peer_op_tx())
         {
             for afi_safi in afi_safis {
-                let _ = peer_tx.send(PeerOp::SendRouteRefresh {
+                let _ = peer_op_tx.send(PeerOp::SendRouteRefresh {
                     afi: afi_safi.afi,
                     safi: afi_safi.safi,
                     subtype: RouteRefreshSubtype::Normal,

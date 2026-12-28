@@ -19,7 +19,6 @@ use crate::bgp::log::{debug, info, warn};
 use crate::bgp::rpki::rtr::Serial;
 use crate::bgp::rpki::session::CacheSession;
 use crate::bgp::rpki::vrp::Vrp;
-use crate::bgp::server::ops::ServerOp;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use tokio::sync::{mpsc, oneshot};
@@ -79,13 +78,19 @@ pub struct RpkiManagerState {
     pub caches: Vec<RpkiCacheState>,
 }
 
-/// Operations sent from the server to the RtrManager.
+/// Ops for the RTR manager.
 pub enum RpkiOp {
     AddCache(RtrCacheConfig),
     RemoveCache(SocketAddr),
     GetState {
         response: oneshot::Sender<RpkiManagerState>,
     },
+}
+
+/// Events from the RTR manager.
+pub enum RpkiEvent {
+    /// The VRPs changed.
+    VrpUpdate { added: Vec<Vrp>, removed: Vec<Vrp> },
 }
 
 /// A batch of VRP changes from a single cache sync cycle.
@@ -101,7 +106,7 @@ pub struct VrpBatch {
     pub vrps: HashSet<Vrp>,
 }
 
-/// Events sent from CacheSession to RtrManager.
+/// Events from a cache session.
 pub enum CacheEvent {
     /// Successful sync cycle completed.
     Batch(VrpBatch),
@@ -133,14 +138,11 @@ struct CacheSessionHandle {
 
 /// Manages RTR cache sessions and delivers merged VRP diffs to the server.
 pub struct RtrManager {
-    /// Receives commands (AddCache, RemoveCache) from the server.
-    command_rx: mpsc::UnboundedReceiver<RpkiOp>,
-    /// Receives events (Batch, Disconnected, Expired) from cache sessions.
-    event_rx: mpsc::UnboundedReceiver<CacheEvent>,
-    /// Cloned to each cache session so they can send events back.
-    event_tx: mpsc::UnboundedSender<CacheEvent>,
-    /// Sends VRP updates to the server.
-    server_tx: mpsc::UnboundedSender<ServerOp>,
+    rpki_op_rx: mpsc::UnboundedReceiver<RpkiOp>,
+    cache_event_rx: mpsc::UnboundedReceiver<CacheEvent>,
+    /// Cloned for each cache session.
+    cache_event_tx: mpsc::UnboundedSender<CacheEvent>,
+    rpki_event_tx: mpsc::UnboundedSender<RpkiEvent>,
     sessions: HashMap<SocketAddr, CacheSessionHandle>,
     /// VRPs currently held by each cache, for cross-cache diff computation.
     per_cache_vrps: HashMap<SocketAddr, HashSet<Vrp>>,
@@ -150,15 +152,15 @@ pub struct RtrManager {
 
 impl RtrManager {
     pub fn new(
-        command_rx: mpsc::UnboundedReceiver<RpkiOp>,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
+        rpki_op_rx: mpsc::UnboundedReceiver<RpkiOp>,
+        rpki_event_tx: mpsc::UnboundedSender<RpkiEvent>,
     ) -> Self {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (cache_event_tx, cache_event_rx) = mpsc::unbounded_channel();
         RtrManager {
-            command_rx,
-            event_rx,
-            event_tx,
-            server_tx,
+            rpki_op_rx,
+            cache_event_rx,
+            cache_event_tx,
+            rpki_event_tx,
             sessions: HashMap::new(),
             per_cache_vrps: HashMap::new(),
             all_configs: HashMap::new(),
@@ -169,7 +171,7 @@ impl RtrManager {
         info!("RTR manager started");
         loop {
             tokio::select! {
-                rpki_op = self.command_rx.recv() => {
+                rpki_op = self.rpki_op_rx.recv() => {
                     match rpki_op {
                         Some(RpkiOp::AddCache(config)) => {
                             self.handle_add_cache(config);
@@ -186,7 +188,7 @@ impl RtrManager {
                         }
                     }
                 }
-                event = self.event_rx.recv() => {
+                event = self.cache_event_rx.recv() => {
                     match event {
                         Some(CacheEvent::Batch(batch)) => {
                             self.handle_batch(batch);
@@ -198,7 +200,7 @@ impl RtrManager {
                             self.handle_expired(addr);
                         }
                         None => {
-                            // All senders dropped (shouldn't happen while we hold event_tx)
+                            // All senders dropped (shouldn't happen while we hold cache_event_tx)
                             break;
                         }
                     }
@@ -406,9 +408,9 @@ impl RtrManager {
     fn spawn_session(&mut self, config: RtrCacheConfig) {
         let addr = config.addr;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let manager_tx = self.event_tx.clone();
+        let cache_event_tx = self.cache_event_tx.clone();
 
-        let session = CacheSession::new(config.clone(), manager_tx, shutdown_rx);
+        let session = CacheSession::new(config.clone(), cache_event_tx, shutdown_rx);
         let join_handle = tokio::spawn(async move {
             session.run().await;
         });
@@ -452,7 +454,9 @@ impl RtrManager {
             removed = removed.len(),
             "sending VRP update to server"
         );
-        let _ = self.server_tx.send(ServerOp::VrpUpdate { added, removed });
+        let _ = self
+            .rpki_event_tx
+            .send(RpkiEvent::VrpUpdate { added, removed });
     }
 }
 
@@ -505,9 +509,9 @@ mod tests {
     // Test diff computation when two caches have overlapping VRPs
     #[tokio::test]
     async fn test_batch_diff_overlapping_vrps() {
-        let (rpki_tx, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, mut server_op_rx) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (rpki_op_tx, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, mut rpki_event_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         // Manually set up per_cache_vrps (bypassing session spawn)
         let vrp_a = vrp("10.0.0.0/8", 24, 65001);
@@ -532,25 +536,21 @@ mod tests {
         manager.handle_batch(batch);
 
         // Only vrp_b should be in the server update (vrp_shared already covered by cache 1)
-        let update = server_op_rx.try_recv().expect("should have update");
-        match update {
-            ServerOp::VrpUpdate { added, removed } => {
-                assert_eq!(added.len(), 1);
-                assert_eq!(added[0], vrp_b);
-                assert!(removed.is_empty());
-            }
-            _ => panic!("expected VrpUpdate"),
-        }
+        let RpkiEvent::VrpUpdate { added, removed } =
+            rpki_event_rx.try_recv().expect("should have update");
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0], vrp_b);
+        assert!(removed.is_empty());
 
-        drop(rpki_tx);
+        drop(rpki_op_tx);
     }
 
     // Test removal diff when cache is removed but shared VRPs stay
     #[tokio::test]
     async fn test_remove_cache_shared_vrps_stay() {
-        let (rpki_tx, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, _server_op_rx) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (rpki_op_tx, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, _rpki_event_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         let vrp_shared = vrp("10.0.0.0/8", 24, 65001);
         let vrp_unique = vrp("192.168.0.0/16", 24, 65002);
@@ -576,15 +576,15 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0], vrp_unique);
 
-        drop(rpki_tx);
+        drop(rpki_op_tx);
     }
 
     // A second add for a configured address is ignored
     #[test]
     fn test_add_cache_ignores_duplicate() {
-        let (_, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, _) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (_, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, _) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         manager.handle_add_cache(config(8282, 1));
         manager.handle_add_cache(config(8282, 0));
@@ -594,9 +594,9 @@ mod tests {
     // Test expired handling clears VRPs and sends diff
     #[tokio::test]
     async fn test_expired_clears_vrps() {
-        let (_, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, mut server_op_rx) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (_, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, mut rpki_event_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         let vrp1 = vrp("10.0.0.0/8", 24, 65001);
         let mut cache_vrps = HashSet::new();
@@ -609,23 +609,19 @@ mod tests {
         assert!(!manager.per_cache_vrps.contains_key(&addr(8282)));
         assert_eq!(manager.sessions[&addr(8282)].state, SyncState::Connecting);
 
-        let update = server_op_rx.try_recv().expect("should have update");
-        match update {
-            ServerOp::VrpUpdate { added, removed } => {
-                assert!(added.is_empty());
-                assert_eq!(removed.len(), 1);
-                assert_eq!(removed[0], vrp1);
-            }
-            _ => panic!("expected VrpUpdate"),
-        }
+        let RpkiEvent::VrpUpdate { added, removed } =
+            rpki_event_rx.try_recv().expect("should have update");
+        assert!(added.is_empty());
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0], vrp1);
     }
 
     // Test batch withdrawal removes globally unique VRP
     #[tokio::test]
     async fn test_batch_withdrawal() {
-        let (_, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, mut server_op_rx) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (_, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, mut rpki_event_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         let vrp1 = vrp("10.0.0.0/8", 24, 65001);
         let mut cache_vrps = HashSet::new();
@@ -643,23 +639,19 @@ mod tests {
 
         manager.handle_batch(batch);
 
-        let update = server_op_rx.try_recv().expect("should have update");
-        match update {
-            ServerOp::VrpUpdate { added, removed } => {
-                assert!(added.is_empty());
-                assert_eq!(removed.len(), 1);
-                assert_eq!(removed[0], vrp1);
-            }
-            _ => panic!("expected VrpUpdate"),
-        }
+        let RpkiEvent::VrpUpdate { added, removed } =
+            rpki_event_rx.try_recv().expect("should have update");
+        assert!(added.is_empty());
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0], vrp1);
     }
 
     // A batch from a session that was stopped after sending it is dropped
     #[tokio::test]
     async fn test_batch_from_stopped_session_ignored() {
-        let (_, command_rx) = mpsc::unbounded_channel();
-        let (server_tx, mut server_op_rx) = mpsc::unbounded_channel();
-        let mut manager = RtrManager::new(command_rx, server_tx);
+        let (_, rpki_op_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, mut rpki_event_rx) = mpsc::unbounded_channel();
+        let mut manager = RtrManager::new(rpki_op_rx, rpki_event_tx);
 
         manager.handle_batch(VrpBatch {
             cache_addr: addr(8282),
@@ -669,6 +661,6 @@ mod tests {
         });
 
         assert!(manager.per_cache_vrps.is_empty());
-        assert!(server_op_rx.try_recv().is_err());
+        assert!(rpki_event_rx.try_recv().is_err());
     }
 }

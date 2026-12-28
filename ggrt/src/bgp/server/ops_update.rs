@@ -237,8 +237,8 @@ impl BgpServer {
             return;
         };
 
-        // Extract peer_tx and BMP info before mutating
-        let peer_tx = peer.established_peer_tx().cloned();
+        // Extract peer_op_tx and BMP info before mutating
+        let peer_op_tx = peer.established_peer_op_tx().cloned();
         let bmp_info = peer
             .established_conn()
             .and_then(|c| match (c.asn, c.bgp_id) {
@@ -258,7 +258,7 @@ impl BgpServer {
         }
 
         // Tell peer to send NOTIFICATION and close TCP
-        if let Some(tx) = peer_tx {
+        if let Some(tx) = peer_op_tx {
             let _ = tx.send(PeerOp::AutomaticStop(CeaseSubcode::MaxPrefixesReached));
         }
 

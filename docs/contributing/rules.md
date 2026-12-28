@@ -31,6 +31,12 @@ write tests is in [Testing](testing.md).
   same short form: `nh` (next hop), `comm` (community), `attr`, `msg`, `stmt`,
   `iface`, `idx`, `dest`, `stats`, `rd` (route distinguisher), `ls`
   (BGP-LS), `mp` (multiprotocol).
+- A message between tasks is an `Op` or an `Event`:
+  - An `Op` is a request: "do this". `PeerOp::Shutdown` tells a peer task to close
+    its session.
+  - An `Event` is a fact: "this happened". `RpkiEvent::VrpUpdate` says that the
+    VRPs changed.
+- Name channel ends after the message: `peer_op_tx`, not `peer_tx`.
 - Don't repeat the directory in a file name: `bgp/wire/ls.rs`, not
   `bgp/wire/bgpls.rs`.
 - Spell out type names: `NextHopGroup`, not `NhGroup`. Also spell out what users

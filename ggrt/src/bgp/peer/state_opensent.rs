@@ -15,7 +15,7 @@
 use super::fsm::{BgpState, FsmEvent};
 use super::{Peer, PeerError};
 use crate::bgp::peer::PeerDownReason;
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::PeerEventBody;
 use crate::bgp::server::AdminState;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 
@@ -56,10 +56,8 @@ impl Peer {
                     CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
                     _ => AdminState::Down,
                 };
-                let _ = self.server_tx.send(ServerOp::SetAdminState {
-                    peer_ip: self.addr,
-                    state: admin_state,
-                });
+                self.peer_event_tx
+                    .send(PeerEventBody::AutoStopped { admin_state });
                 return Err(PeerError::AutomaticStop(subcode.clone()));
             }
 

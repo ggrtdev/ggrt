@@ -31,12 +31,12 @@ pub use handle::{Error, Server, ServerInfo};
 pub use peer_info::{
     AdminState, ConnectionInfo, ConnectionState, LastSession, LocalNextHops, PeerInfo,
 };
-pub use timers::ServerOpTimers;
+pub use timers::PeerEventTimers;
 pub(crate) mod ops;
 pub(crate) mod ops_mgmt;
 mod ops_mgmt_peer;
 mod ops_mgmt_policy;
-mod ops_peer;
+pub(crate) mod ops_peer;
 mod ops_stale;
 mod ops_update;
 pub(crate) mod prometheus;
@@ -46,7 +46,7 @@ use crate::bgp::log::{error, info, warn};
 use crate::bgp::peer::BgpState;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::policy::{Policy, PolicyContext};
-use crate::bgp::rpki::manager::RpkiOp;
+use crate::bgp::rpki::manager::{RpkiEvent, RpkiOp};
 use crate::bgp::rpki::vrp::VrpTable;
 use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
@@ -66,6 +66,7 @@ use crate::telemetry::Telemetry;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
+use ops_peer::PeerEvent;
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -151,8 +152,6 @@ pub enum PolicyDirection {
     Export,
 }
 
-// Re-exported from ops_mgmt where the handler lives
-
 pub struct BgpServer {
     pub(crate) peers: HashMap<IpAddr, PeerInfo>,
     /// BGP's RIB: every Adj-RIB-In, the Loc-RIB and every Adj-RIB-Out.
@@ -162,13 +161,19 @@ pub struct BgpServer {
     local_bgp_id: u32,
     pub(crate) local_addr: IpAddr,
     pub(crate) local_port: u16,
-    mgmt_tx: mpsc::Sender<MgmtOp>,
-    mgmt_rx: mpsc::Receiver<MgmtOp>,
-    pub(crate) op_tx: mpsc::UnboundedSender<ServerOp>,
-    op_rx: mpsc::UnboundedReceiver<ServerOp>,
+    mgmt_op_tx: mpsc::Sender<MgmtOp>,
+    mgmt_op_rx: mpsc::Receiver<MgmtOp>,
+    pub(crate) server_op_tx: mpsc::UnboundedSender<ServerOp>,
+    server_op_rx: mpsc::UnboundedReceiver<ServerOp>,
+    peer_event_tx: mpsc::UnboundedSender<PeerEvent>,
+    peer_event_rx: mpsc::UnboundedReceiver<PeerEvent>,
+    rpki_event_tx: mpsc::UnboundedSender<RpkiEvent>,
+    rpki_event_rx: mpsc::UnboundedReceiver<RpkiEvent>,
+    /// Number of the last peer task spawned.
+    last_peer_task_num: u64,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
     /// Channel to send operations to the RtrManager (RPKI).
-    pub(crate) rpki_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
+    pub(crate) rpki_op_tx: Option<mpsc::UnboundedSender<RpkiOp>>,
     /// RPKI VRP table for origin validation (RFC 6811).
     pub(crate) vrp_table: VrpTable,
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
@@ -233,8 +238,10 @@ impl BgpServer {
         })?;
         let local_addr = sock_addr.ip();
 
-        let (mgmt_tx, mgmt_rx) = mpsc::channel(100);
-        let (op_tx, op_rx) = mpsc::unbounded_channel();
+        let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(100);
+        let (server_op_tx, server_op_rx) = mpsc::unbounded_channel();
+        let (peer_event_tx, peer_event_rx) = mpsc::unbounded_channel();
+        let (rpki_event_tx, rpki_event_rx) = mpsc::unbounded_channel();
 
         let telemetry = Telemetry::new(config.router_id.to_string());
         telemetry.set_sink(build_telemetry_sink(&config));
@@ -250,12 +257,17 @@ impl BgpServer {
             local_bgp_id,
             local_addr,
             local_port: sock_addr.port(),
-            mgmt_tx,
-            mgmt_rx,
-            op_tx,
-            op_rx,
+            mgmt_op_tx,
+            mgmt_op_rx,
+            server_op_tx,
+            server_op_rx,
+            peer_event_tx,
+            peer_event_rx,
+            rpki_event_tx,
+            rpki_event_rx,
+            last_peer_task_num: 0,
             bmp_tasks: HashMap::new(),
-            rpki_tx: None,
+            rpki_op_tx: None,
             vrp_table: VrpTable::new(),
             listener_fd: None,
             config_path: None,
@@ -268,7 +280,7 @@ impl BgpServer {
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
-        Server::new(self.mgmt_tx.clone())
+        Server::new(self.mgmt_op_tx.clone())
     }
 
     /// Uses this krib. Without one, the server starts its own, which
@@ -325,7 +337,7 @@ impl BgpServer {
         // Swap out the server's own sender so only handles keep the
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
-        drop(mem::replace(&mut self.mgmt_tx, unused_tx));
+        drop(mem::replace(&mut self.mgmt_op_tx, unused_tx));
         tokio::spawn(ServerThread::spawn(self.serve(listener)).wait());
         Ok(bgp)
     }
@@ -388,25 +400,32 @@ impl BgpServer {
                 }
 
                 // Handle management requests. All handles gone means shut down.
-                req = self.mgmt_rx.recv() => match req {
+                op = self.mgmt_op_rx.recv() => match op {
                     Some(MgmtOp::Shutdown { response }) => {
                         self.shutdown().await;
                         let _ = response.send(Ok(()));
                         return;
                     }
-                    Some(req) => self.handle_mgmt_op(req).await,
+                    Some(op) => self.handle_mgmt_op(op).await,
                     None => {
                         self.shutdown().await;
                         return;
                     }
                 },
 
-                // Handle server operations from peers
-                Some(op) = self.op_rx.recv() => {
+                Some(event) = self.peer_event_rx.recv() => {
+                    self.handle_peer_event(event).await;
+                }
+
+                Some(event) = self.rpki_event_rx.recv() => {
+                    self.handle_rpki_event(event).await;
+                }
+
+                Some(op) = self.server_op_rx.recv() => {
                     self.handle_server_op(op).await;
                 }
 
-                Some(event) = self.krib.events_rx.recv() => {
+                Some(event) = self.krib.krib_event_rx.recv() => {
                     self.handle_krib_event(event).await;
                 }
 
@@ -439,13 +458,17 @@ impl BgpServer {
         if retains_fib != Ok(Some(true)) {
             self.krib.remove_protocol(RouteProtocol::Bgp);
         }
-        let peer_txs: Vec<_> = self.peers.drain().map(|(_, peer)| peer.peer_tx).collect();
-        for peer_tx in &peer_txs {
-            let _ = peer_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
+        let peer_op_txs: Vec<_> = self
+            .peers
+            .drain()
+            .map(|(_, peer)| peer.peer_op_tx)
+            .collect();
+        for peer_op_tx in &peer_op_txs {
+            let _ = peer_op_tx.send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown));
         }
         let peers_done = async {
-            for peer_tx in &peer_txs {
-                peer_tx.closed().await;
+            for peer_op_tx in &peer_op_txs {
+                peer_op_tx.closed().await;
             }
         };
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, peers_done)
@@ -456,7 +479,7 @@ impl BgpServer {
         }
 
         self.bmp_tasks.clear();
-        self.rpki_tx = None;
+        self.rpki_op_tx = None;
         if let Some((_, task)) = self.prometheus_listener.take() {
             task.abort();
         }
@@ -543,6 +566,7 @@ impl Drop for ServerThread {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
+    use super::ops_peer::PeerTaskId;
     use super::*;
     use crate::bgp::peer::PeerCapabilities;
     use crate::bgp::table::{PendingRoute, RoutePath};
@@ -553,8 +577,16 @@ pub(crate) mod test_helpers {
     use std::net::Ipv4Addr;
 
     pub(crate) fn peer_info() -> PeerInfo {
-        let (peer_tx, _peer_rx) = mpsc::unbounded_channel();
-        PeerInfo::new(false, peer_tx)
+        let (peer_op_tx, _peer_op_rx) = mpsc::unbounded_channel();
+        PeerInfo::new(peer_task_id(), false, peer_op_tx)
+    }
+
+    /// The task of `peer_info()`.
+    pub(crate) fn peer_task_id() -> PeerTaskId {
+        PeerTaskId {
+            peer_ip: peer_ip(),
+            num: 1,
+        }
     }
 
     /// Returns the server plus the TempDir guard. The caller must keep the
@@ -577,8 +609,8 @@ pub(crate) mod test_helpers {
     /// returns what the server sends to the peer task.
     pub(crate) fn make_established() -> (BgpServer, TempDir, mpsc::UnboundedReceiver<PeerOp>) {
         let (mut server, dir) = make_server();
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
-        let mut peer = PeerInfo::new(false, peer_tx);
+        let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        let mut peer = PeerInfo::new(peer_task_id(), false, peer_op_tx);
         peer.conn.state = BgpState::Established;
         peer.conn.asn = Asn::new(65000);
         peer.conn.capabilities = Some(PeerCapabilities {
@@ -591,7 +623,7 @@ pub(crate) mod test_helpers {
             local_addr: None,
         });
         server.peers.insert(peer_ip(), peer);
-        (server, dir, peer_rx)
+        (server, dir, peer_op_rx)
     }
 
     pub(crate) fn ipv4_unicast() -> AfiSafi {
@@ -763,10 +795,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_stopped_after_server_panic() {
-        let (mgmt_tx, mgmt_rx) = mpsc::channel(1);
-        let bgp = Server::new(mgmt_tx);
+        let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(1);
+        let bgp = Server::new(mgmt_op_tx);
         let thread = ServerThread::spawn(async move {
-            let _mgmt_rx = mgmt_rx;
+            let _mgmt_op_rx = mgmt_op_rx;
             panic!("server panic");
         });
         timeout(Duration::from_secs(10), bgp.stopped())

@@ -14,7 +14,8 @@
 
 //! What the server knows about a peer.
 
-use super::{BmpPeerIdentity, ServerOpTimers};
+use super::ops_peer::PeerTaskId;
+use super::{BmpPeerIdentity, PeerEventTimers};
 use crate::bgp::peer::{BgpState, SessionNum};
 use crate::bgp::peer::{PeerCapabilities, PeerOp, PeerStatistics};
 use crate::bgp::policy::{AfiSafiPolicies, Policy};
@@ -164,13 +165,15 @@ pub struct PeerInfo {
     /// Resolved export policies.
     pub export_policies: AfiSafiPolicies,
     /// Channel to this peer's task.
-    pub peer_tx: mpsc::UnboundedSender<PeerOp>,
+    pub peer_op_tx: mpsc::UnboundedSender<PeerOp>,
+    /// The peer's current task.
+    pub task_id: PeerTaskId,
     /// Session state reported by the peer task.
     pub conn: ConnectionState,
     /// RFC 9494: Running LLGR stale timers per AFI/SAFI
-    pub llgr_timers: ServerOpTimers<AfiSafi>,
+    pub llgr_timers: PeerEventTimers<AfiSafi>,
     /// RFC 7313: Running enhanced route refresh stale timers per AFI/SAFI
-    pub rr_stale_timers: ServerOpTimers<AfiSafi>,
+    pub rr_stale_timers: PeerEventTimers<AfiSafi>,
     /// Start of the last route refresh resend per AFI/SAFI.
     pub last_resend: HashMap<AfiSafi, Instant>,
     /// AFI/SAFIs with routes still stale from the last GR restart.
@@ -194,7 +197,11 @@ pub struct LastSession {
 }
 
 impl PeerInfo {
-    pub fn new(admin_down: bool, peer_tx: mpsc::UnboundedSender<PeerOp>) -> Self {
+    pub fn new(
+        task_id: PeerTaskId,
+        admin_down: bool,
+        peer_op_tx: mpsc::UnboundedSender<PeerOp>,
+    ) -> Self {
         let admin_state = if admin_down {
             AdminState::Down
         } else {
@@ -204,10 +211,11 @@ impl PeerInfo {
             admin_state,
             import_policies: HashMap::new(),
             export_policies: HashMap::new(),
-            peer_tx,
+            peer_op_tx,
+            task_id,
             conn: ConnectionState::default(),
-            llgr_timers: ServerOpTimers::new(),
-            rr_stale_timers: ServerOpTimers::new(),
+            llgr_timers: PeerEventTimers::new(),
+            rr_stale_timers: PeerEventTimers::new(),
             last_resend: HashMap::new(),
             gr_stale_afi_safis: HashSet::new(),
             bmp_session: None,
@@ -238,15 +246,15 @@ impl PeerInfo {
     }
 
     /// Channel to the peer task if the session is Established
-    pub fn established_peer_tx(&self) -> Option<&mpsc::UnboundedSender<PeerOp>> {
-        (self.conn.state == BgpState::Established).then_some(&self.peer_tx)
+    pub fn established_peer_op_tx(&self) -> Option<&mpsc::UnboundedSender<PeerOp>> {
+        (self.conn.state == BgpState::Established).then_some(&self.peer_op_tx)
     }
 
     /// Ask the peer task for its statistics if the session is Established.
     pub fn request_statistics(&self) -> Option<oneshot::Receiver<PeerStatistics>> {
-        let peer_tx = self.established_peer_tx()?;
+        let peer_op_tx = self.established_peer_op_tx()?;
         let (tx, rx) = oneshot::channel();
-        peer_tx.send(PeerOp::GetStatistics(tx)).ok()?;
+        peer_op_tx.send(PeerOp::GetStatistics(tx)).ok()?;
         Some(rx)
     }
 

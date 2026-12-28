@@ -19,10 +19,10 @@ flowchart TD
   subgraph bgp["BGP"]
     grpc["gRPC service"] -->|MgmtOp| server["server task: routes, policies, config"]
     server -->|PeerOp| peer["peer tasks, one per peer"]
-    peer -->|ServerOp| server
+    peer -->|PeerEvent| server
     server -->|BmpOp| bmp["BMP tasks, one per collector"]
     server -->|RpkiOp| rtr["RPKI manager task"]
-    rtr -->|"ServerOp: VRP changes"| server
+    rtr -->|"RpkiEvent: VRP changes"| server
   end
   peer <-->|TCP| remote["peers"]
   bmp -->|TCP| collectors["BMP collectors"]
@@ -35,15 +35,19 @@ krib is outside the box because it isn't part of BGP: it has its own task and it
 own routes, and BGP only exchanges messages with it. It does run in the same
 process. See [krib Design](../krib/design.md).
 
+An `Op` is a request: "do this". An `Event` is a fact: "this happened".
+
 | Channel | From | To | Carries |
 |---|---|---|---|
 | `MgmtOp` | gRPC, library users | server | Requests: add a peer, show routes, commit a config. At most 100 wait, then the sender waits. |
-| `ServerOp` | peer, BMP, RPKI and Prometheus tasks, timers | server | Received routes, session changes, expired timers, VRP changes, and requests for statistics. |
+| `PeerEvent` | peer tasks and their timers | server | Received routes, session changes, expired timers, and metrics. Has the ID of the peer task. |
+| `ServerOp` | BMP and Prometheus tasks | server | Requests for statistics, and BMP metrics. |
 | `PeerOp` | server | one peer task | UPDATEs to send, start and stop, config changes, and accepted connections. |
 | `KribOp` | server | krib | Best routes, and next hops to track. |
 | `KribEvent` | krib | server | New states of next hops, and interface changes. Only with `service krib`. |
 | `BmpOp` | server | every BMP task | Peer Up, Peer Down and received routes. |
 | `RpkiOp` | server | RPKI manager | Caches to add and remove, and requests for their state. |
+| `RpkiEvent` | RPKI manager | server | VRP changes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. Lists of routes and peers are streamed. |
 
 - **The server** decides which routes are best and what each peer is sent. It is
@@ -51,13 +55,26 @@ process. See [krib Design](../krib/design.md).
   stay up while it works through a large table.
 - **A peer task** runs one BGP session: connecting, the OPEN handshake,
   keepalives, and reading and writing messages. It holds no routes. It lives as
-  long as the peer is configured and reconnects after failures. See
+  long as the peer is configured and reconnects after failures. It also exits
+  when the server is gone, so that no session stays up without it. See
   [Peer Sessions](sessions.md).
+- All peer tasks share one `PeerEvent` channel. With a channel per peer, the
+  server would have to check every peer's channel for each message. With 1000
+  idle peers, small messages like route refresh markers took 6 times as long
+  that way.
 - The server accepts all incoming connections, and hands each to the task of
   the peer it comes from.
 - All channels but `MgmtOp` are unbounded, so sending never waits. What keeps a
-  fast peer from filling up `ServerOp` is a limit on its route updates, see
+  fast peer from filling up `PeerEvent` is a limit on its route updates, see
   below.
+
+### Events of a replaced peer task
+
+Some config changes, like `add-path-receive`, replace a peer's task with a new
+one. Events of the old task can still be waiting at the server then, such as
+routes of the old session. Each task has its own ID, and every `PeerEvent` has
+it. The server drops events that aren't from the peer's current task, except
+metrics.
 
 ### Inside a peer task
 
@@ -74,7 +91,7 @@ flowchart LR
   read -->|"messages, at most 16 wait"| peer["peer task: FSM, timers"]
   peer -->|"messages to send"| write
   write --> socket
-  peer -->|"ServerOp: routes, at most 4 updates"| server["server task"]
+  peer -->|"PeerEvent: routes, at most 4 updates"| server["server task"]
   server -->|"PeerOp: UPDATEs"| peer
 ```
 

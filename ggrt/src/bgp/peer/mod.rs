@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::bgp::log::{debug, error};
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::{PeerEventBody, PeerEventSender};
 use crate::bgp::table::{PendingRoute, RoutePath, SessionType, Withdrawal};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, MessageFormat, PRE_OPEN_FORMAT};
@@ -28,7 +28,7 @@ use crate::net::{TTL_MAX, TTL_ONE_HOP};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::Error;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use std::time::{Duration, Instant};
@@ -224,7 +224,7 @@ impl fmt::Display for SessionNum {
     }
 }
 
-/// Operations that can be sent to a peer task
+/// Ops for a peer task.
 pub enum PeerOp {
     /// An UPDATE built for the given session.
     SendUpdate {
@@ -262,10 +262,10 @@ pub enum PeerOp {
     },
     /// Config for the running session, changed by a commit.
     SetConfig(Box<PeerConfig>),
-    /// Server notifies that loc-rib has been sent for an AFI/SAFI
-    LocalRibSent {
+    /// Send End-of-RIB for an AFI/SAFI, once per session.
+    SendEndOfRib {
         session_num: SessionNum,
-        afi_safi: crate::bgp::wire::mp::AfiSafi,
+        afi_safi: AfiSafi,
     },
 }
 
@@ -301,8 +301,8 @@ pub struct Peer {
     conn_pending: Option<PendingConn>,
     /// True if `conn` was initiated by us (dialed), false if accepted.
     conn_dialed: bool,
-    peer_rx: mpsc::UnboundedReceiver<PeerOp>,
-    server_tx: mpsc::UnboundedSender<ServerOp>,
+    peer_op_rx: mpsc::UnboundedReceiver<PeerOp>,
+    peer_event_tx: PeerEventSender,
     /// Local router configuration
     local_config: LocalConfig,
     /// Address families whose routes the kernel preserved over our restart.
@@ -351,17 +351,17 @@ impl Peer {
     /// Create a new Peer in Idle state (RFC 4271 8.2.2).
     /// Peer starts without TCP connection - use ManualStart to initiate connection.
     pub fn new(
-        addr: SocketAddr,
-        peer_rx: mpsc::UnboundedReceiver<PeerOp>,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
+        addr: IpAddr,
+        peer_op_rx: mpsc::UnboundedReceiver<PeerOp>,
+        peer_event_tx: PeerEventSender,
         local_config: LocalConfig,
         preserved_afi_safis: AfiSafiMask,
         config: PeerConfig,
         krib: KribClient,
     ) -> Self {
         Peer {
-            addr: addr.ip(),
-            port: addr.port(),
+            addr,
+            port: config.port,
             fsm: Fsm::new(config.delay_open_time(), config.passive_mode),
             conn: None,
             conn_pending: None,
@@ -375,8 +375,8 @@ impl Peer {
             ),
             last_update_sent: None,
             send_queue: Vec::new(),
-            peer_rx,
-            server_tx,
+            peer_op_rx,
+            peer_event_tx,
             local_config,
             preserved_afi_safis,
             krib,
@@ -412,7 +412,7 @@ impl Peer {
         context: &[(&str, &dyn fmt::Display)],
     ) {
         let record = MetricRecord::new(name, value, unit, dimensions, dimension_sets, context);
-        let _ = self.server_tx.send(ServerOp::Metric(record));
+        self.peer_event_tx.send(PeerEventBody::Metric(record));
     }
 
     /// Attribute types skipped unparsed in UPDATEs from this peer.
@@ -432,9 +432,9 @@ impl Peer {
 
     /// Flush accumulated route events to the server in temporal order.
     fn flush_pending_routes(&mut self) {
-        let _ = self.server_tx.send(ServerOp::PeerUpdate {
-            peer_ip: self.addr,
-            routes: std::mem::take(&mut self.pending_routes),
+        let routes = std::mem::take(&mut self.pending_routes);
+        self.peer_event_tx.send(PeerEventBody::Update {
+            routes,
             permit: self.route_update_permits.clone().try_acquire_owned().ok(),
         });
     }
@@ -445,38 +445,21 @@ impl Peer {
     }
 
     /// Main peer task - handles the full lifecycle of a BGP peer.
-    /// Runs forever, handling all FSM states including Idle, Connect, Active.
+    /// Runs until shut down or the server is gone.
     pub async fn run(mut self) {
         let peer_ip = self.addr;
         debug!(peer_ip = %peer_ip, "starting peer task");
 
         loop {
-            match self.fsm.state() {
-                BgpState::Idle => {
-                    if self.handle_idle_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Connect => {
-                    if self.handle_connect_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Active => {
-                    if self.handle_active_state().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::OpenSent | BgpState::OpenConfirm => {
-                    if self.handle_open_states().await {
-                        return; // Shutdown requested
-                    }
-                }
-                BgpState::Established => {
-                    if self.handle_established().await {
-                        return; // Shutdown requested
-                    }
-                }
+            let must_stop = match self.fsm.state() {
+                BgpState::Idle => self.handle_idle_state().await,
+                BgpState::Connect => self.handle_connect_state().await,
+                BgpState::Active => self.handle_active_state().await,
+                BgpState::OpenSent | BgpState::OpenConfirm => self.handle_open_states().await,
+                BgpState::Established => self.handle_established().await,
+            };
+            if must_stop {
+                return;
             }
         }
     }
@@ -549,8 +532,7 @@ impl Peer {
             if !self.pending_routes.is_empty() {
                 self.flush_pending_routes();
             }
-            let _ = self.server_tx.send(ServerOp::PeerDisconnected {
-                peer_ip: self.addr,
+            self.peer_event_tx.send(PeerEventBody::Disconnected {
                 reason,
                 gr_afi_safis,
             });
@@ -573,8 +555,7 @@ impl Peer {
 
     /// Notify server of state change.
     fn notify_state_change(&self) {
-        let _ = self.server_tx.send(ServerOp::PeerStateChanged {
-            peer_ip: self.addr,
+        self.peer_event_tx.send(PeerEventBody::StateChanged {
             state: self.fsm.state(),
             session_num: self.session_num,
         });
@@ -712,6 +693,7 @@ impl Peer {
 #[cfg(test)]
 pub mod test_helpers {
     use super::*;
+    use crate::bgp::server::test_helpers::peer_task_id;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -733,8 +715,8 @@ pub mod test_helpers {
         let (tcp_rx, tcp_tx) = client.into_split();
 
         // Create dummy channels for testing
-        let (server_tx, _server_rx) = mpsc::unbounded_channel();
-        let (_peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let (_peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        let (peer_event_tx, _peer_event_rx) = mpsc::unbounded_channel();
 
         // Create peer directly for testing
         let local_config = LocalConfig {
@@ -757,8 +739,8 @@ pub mod test_helpers {
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
             config: PeerConfig::default(),
-            peer_rx,
-            server_tx,
+            peer_op_rx,
+            peer_event_tx: PeerEventSender::new(peer_task_id(), peer_event_tx),
             local_config,
             preserved_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),
@@ -846,7 +828,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_stops_in_connect_and_active() {
+    async fn test_run_stops() {
         // Nothing listens on this port, so a dial in Connect fails.
         let closed_port = {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -854,20 +836,30 @@ mod tests {
         };
         // (state, close the channel instead of sending Shutdown)
         for (state, close) in [
+            (BgpState::Idle, false),
+            (BgpState::Idle, true),
             (BgpState::Connect, false),
             (BgpState::Connect, true),
             (BgpState::Active, false),
             (BgpState::Active, true),
+            (BgpState::OpenSent, false),
+            (BgpState::OpenSent, true),
+            (BgpState::OpenConfirm, false),
+            (BgpState::OpenConfirm, true),
+            (BgpState::Established, false),
+            (BgpState::Established, true),
         ] {
             let mut peer = create_test_peer_with_state(state).await;
-            let (peer_tx, peer_rx) = mpsc::unbounded_channel();
-            peer.peer_rx = peer_rx;
-            peer.conn = None;
+            let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+            peer.peer_op_rx = peer_op_rx;
+            if matches!(state, BgpState::Idle | BgpState::Connect | BgpState::Active) {
+                peer.conn = None;
+            }
             peer.port = closed_port;
             if close {
-                drop(peer_tx);
+                drop(peer_op_tx);
             } else {
-                peer_tx
+                peer_op_tx
                     .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown))
                     .unwrap();
             }

@@ -17,7 +17,7 @@ use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::peer::PeerDownReason;
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::PeerEventBody;
 use crate::bgp::server::AdminState;
 use crate::bgp::wire::msg::{BgpMessage, Message};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 impl Peer {
     /// Handle OpenSent and OpenConfirm states
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     pub(super) async fn handle_open_states(&mut self) -> bool {
         let peer_ip = self.addr;
 
@@ -114,8 +114,12 @@ impl Peer {
                     self.on_pending_msg(result).await;
                 }
 
-                Some(msg) = self.peer_rx.recv() => {
-                    match msg {
+                op = self.peer_op_rx.recv() => {
+                    // Channel closed: the server is gone.
+                    let Some(op) = op else {
+                        return true;
+                    };
+                    match op {
                         PeerOp::SendUpdate { .. } => {
                             // RFC violation: UPDATEs not allowed in OpenSent/OpenConfirm
                             // Drop silently
@@ -124,7 +128,7 @@ impl Peer {
                             // ROUTE_REFRESH only allowed in Established state
                             // Drop silently
                         }
-                        PeerOp::LocalRibSent { .. } => {
+                        PeerOp::SendEndOfRib { .. } => {
                             // Only relevant in Established state
                             // Drop silently
                         }
@@ -338,10 +342,8 @@ impl Peer {
             CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
             _ => AdminState::Down,
         };
-        let _ = self.server_tx.send(ServerOp::SetAdminState {
-            peer_ip: self.addr,
-            state: admin_state,
-        });
+        self.peer_event_tx
+            .send(PeerEventBody::AutoStopped { admin_state });
         Err(PeerError::AutomaticStop(subcode.clone()))
     }
 
@@ -402,6 +404,8 @@ pub(super) mod tests {
         BgpState, Fsm, LocalConfig, PeerCapabilities, PeerConn, PeerStatistics, SessionType,
         ROUTE_FLUSH_WATERMARK, ROUTE_UPDATE_PERMITS,
     };
+    use crate::bgp::server::ops_peer::PeerEventSender;
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, UpdateMessageError};
     use crate::conf::bgp::{Asn, HoldTime, PeerConfig};
@@ -431,8 +435,8 @@ pub(super) mod tests {
         let (tcp_rx, tcp_tx) = client.into_split();
 
         // Create dummy channels for testing
-        let (server_tx, _server_rx) = mpsc::unbounded_channel();
-        let (_peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let (_peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        let (peer_event_tx, _peer_event_rx) = mpsc::unbounded_channel();
 
         // Create peer directly for testing
         let local_config = LocalConfig {
@@ -457,8 +461,8 @@ pub(super) mod tests {
             session_type: Some(SessionType::Ebgp),
             statistics: PeerStatistics::default(),
             config: PeerConfig::default(),
-            peer_rx,
-            server_tx,
+            peer_op_rx,
+            peer_event_tx: PeerEventSender::new(peer_task_id(), peer_event_tx),
             local_config,
             preserved_afi_safis: AfiSafiMask::NONE,
             krib: KribClient::disconnected(),

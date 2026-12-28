@@ -25,7 +25,7 @@ const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
 impl Peer {
     /// Handle Active state - listen for incoming connections.
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     pub(super) async fn handle_active_state(&mut self) -> bool {
         if self.fsm.timers.delay_open_timer_running() {
             return self.handle_active_delay_open_wait().await;
@@ -41,7 +41,7 @@ impl Peer {
                     debug!(peer_ip = %self.addr, "ConnectRetryTimer expired in Active");
                     self.try_process_event(&FsmEvent::ConnectRetryTimerExpires).await;
                 }
-                op = self.peer_rx.recv() => {
+                op = self.peer_op_rx.recv() => {
                     match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
                         Some(PeerOp::ManualStop) => {
@@ -64,7 +64,7 @@ impl Peer {
 
     /// Wait for DelayOpen timer in Active state (RFC 4271 8.2.2).
     /// Does not monitor ConnectRetryTimer.
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     async fn handle_active_delay_open_wait(&mut self) -> bool {
         let Some(conn) = self.conn.as_mut() else {
             self.try_process_event(&FsmEvent::TcpConnectionFails).await;
@@ -89,7 +89,7 @@ impl Peer {
                     }
                 }
             }
-            op = self.peer_rx.recv() => {
+            op = self.peer_op_rx.recv() => {
                 match op {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {

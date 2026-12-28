@@ -34,7 +34,7 @@ impl BgpServer {
     pub(crate) fn broadcast_bmp(&self, op: BmpOp) {
         let op = Arc::new(op);
         for task_info in self.bmp_tasks.values() {
-            let _ = task_info.task_tx.send(Arc::clone(&op));
+            let _ = task_info.bmp_op_tx.send(Arc::clone(&op));
         }
     }
 
@@ -104,7 +104,7 @@ impl BgpServer {
                 continue;
             };
 
-            let peer_tx = entry.peer_tx.clone();
+            let peer_op_tx = entry.peer_op_tx.clone();
             let Some(capabilities) = conn.capabilities.clone() else {
                 continue;
             };
@@ -118,7 +118,7 @@ impl BgpServer {
 
             let ctx = PeerExportContext {
                 peer_addr: *peer_addr,
-                peer_tx: &peer_tx,
+                peer_op_tx: &peer_op_tx,
                 session_num: conn.session_num,
                 local_asn,
                 peer_asn,
@@ -159,7 +159,7 @@ impl BgpServer {
         }
         let (
             peer_asn,
-            peer_tx,
+            peer_op_tx,
             session_num,
             capabilities,
             send_format,
@@ -168,7 +168,7 @@ impl BgpServer {
             local_link_local,
             negotiated_afi_safis,
         ) = {
-            let peer_tx = peer_info.peer_tx.clone();
+            let peer_op_tx = peer_info.peer_op_tx.clone();
             let Some(conn) = peer_info.established_conn() else {
                 return;
             };
@@ -185,7 +185,7 @@ impl BgpServer {
             let negotiated_afi_safis = conn.negotiated_afi_safis();
             (
                 peer_asn,
-                peer_tx,
+                peer_op_tx,
                 conn.session_num,
                 capabilities,
                 send_format,
@@ -202,7 +202,7 @@ impl BgpServer {
         };
         let ctx = PeerExportContext {
             peer_addr: peer_ip,
-            peer_tx: &peer_tx,
+            peer_op_tx: &peer_op_tx,
             session_num,
             local_asn: self.config.asn,
             peer_asn,
@@ -259,7 +259,7 @@ impl BgpServer {
             .collect();
         announce_routes(
             peer_ip,
-            &peer.peer_tx,
+            &peer.peer_op_tx,
             conn.session_num,
             &routes,
             conn.send_format(),

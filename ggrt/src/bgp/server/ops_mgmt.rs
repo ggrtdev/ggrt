@@ -39,7 +39,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-// Management operations that can be sent to the BGP server
+/// Ops from gRPC and library users.
 pub enum MgmtOp {
     AddPeer {
         addr: IpAddr,
@@ -193,7 +193,7 @@ pub struct PolicyInfoResponse {
 
 /// Send initial BMP messages for existing peers after BMP server connects.
 pub(super) fn send_initial_bmp_state(
-    task_tx: &mpsc::UnboundedSender<Arc<BmpOp>>,
+    bmp_op_tx: &mpsc::UnboundedSender<Arc<BmpOp>>,
     established_peers: Vec<(IpAddr, &PeerInfo)>,
     rib: &Rib,
 ) {
@@ -205,7 +205,7 @@ pub(super) fn send_initial_bmp_state(
         if let (Some(asn), Some(bgp_id), Some(conn_info)) = (conn.asn, conn.bgp_id, &conn.conn_info)
         {
             let use_4byte_asn = peer_info.supports_4byte_asn();
-            let _ = task_tx.send(Arc::new(BmpOp::PeerUp {
+            let _ = bmp_op_tx.send(Arc::new(BmpOp::PeerUp {
                 peer_ip: *peer_ip,
                 peer_as: asn,
                 peer_bgp_id: bgp_id,
@@ -240,7 +240,7 @@ pub(super) fn send_initial_bmp_state(
                 .collect();
             let batches = batch_announcements(&announcements, &format.add_path);
             for update in batches.iter().flat_map(|batch| batch.to_updates(format)) {
-                let _ = task_tx.send(Arc::new(BmpOp::RouteMonitoring {
+                let _ = bmp_op_tx.send(Arc::new(BmpOp::RouteMonitoring {
                     peer_ip,
                     peer_as: asn,
                     peer_bgp_id: bgp_id,
@@ -672,13 +672,13 @@ impl BgpServer {
     ) {
         let vrp_table_len = self.vrp_table.len();
 
-        let Some(rpki_tx) = &self.rpki_tx else {
+        let Some(rpki_op_tx) = &self.rpki_op_tx else {
             let _ = response.send(Ok((vec![], vrp_table_len)));
             return;
         };
 
         let (state_tx, state_rx) = oneshot::channel();
-        if rpki_tx
+        if rpki_op_tx
             .send(RpkiOp::GetState { response: state_tx })
             .is_err()
         {
@@ -773,7 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_routes() {
-        let (mut server, _dir, _peer_rx) = make_established();
+        let (mut server, _dir, _peer_op_rx) = make_established();
         server
             .handle_peer_update(peer_ip(), vec![announce("10.1.0.0/24")])
             .await;

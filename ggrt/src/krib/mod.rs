@@ -146,7 +146,7 @@ pub enum NextHopState {
     },
 }
 
-/// A change that krib tells the protocols about.
+/// Events from krib to the protocols.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KribEvent {
     /// New states of tracked next hops. Sent when a protocol starts to track a
@@ -274,7 +274,7 @@ pub struct SessionAddrs {
     pub peer: IpAddr,
 }
 
-/// An operation on krib.
+/// Ops for krib.
 #[derive(Debug)]
 pub enum KribOp {
     /// Changes to a protocol's best routes.

@@ -54,8 +54,8 @@ fn peer_header(peer_ip: IpAddr, peer_as: Asn, peer_bgp_id: u32, use_4byte_asn: b
 pub struct BmpTask {
     addr: SocketAddr,
     destination: BmpDestination,
-    rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,
-    server_tx: mpsc::UnboundedSender<ServerOp>,
+    bmp_op_rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,
+    server_op_tx: mpsc::UnboundedSender<ServerOp>,
     statistics_timeout: Option<u64>,
 
     // Batching state
@@ -67,15 +67,15 @@ impl BmpTask {
     pub fn new(
         addr: SocketAddr,
         destination: BmpDestination,
-        rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
+        bmp_op_rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,
+        server_op_tx: mpsc::UnboundedSender<ServerOp>,
         statistics_timeout: Option<u64>,
     ) -> Self {
         Self {
             addr,
             destination,
-            rx,
-            server_tx,
+            bmp_op_rx,
+            server_op_tx,
             statistics_timeout,
             batch: Vec::new(),
             last_flush: Instant::now(),
@@ -118,7 +118,7 @@ impl BmpTask {
 
         loop {
             tokio::select! {
-                op = self.rx.recv() => {
+                op = self.bmp_op_rx.recv() => {
                     match op {
                         Some(op) => {
                             if let Some(msg) = self.convert_to_bmp(&op) {
@@ -167,7 +167,7 @@ impl BmpTask {
                 &[&["Destination"]],
                 &[],
             );
-            let _ = self.server_tx.send(ServerOp::Metric(record));
+            let _ = self.server_op_tx.send(ServerOp::Metric(record));
         }
     }
 
@@ -235,7 +235,7 @@ impl BmpTask {
     async fn send_statistics(&mut self) {
         let (tx, rx) = oneshot::channel();
         if self
-            .server_tx
+            .server_op_tx
             .send(ServerOp::GetBmpStatistics { response: tx })
             .is_err()
         {

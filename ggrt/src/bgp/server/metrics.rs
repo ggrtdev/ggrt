@@ -63,7 +63,7 @@ pub struct PeerMetricsSnapshot {
     pub adj_rib_out_families: Vec<(AfiSafi, usize)>,
     /// Channel to the peer task, for counter fan-out outside the server
     /// loop. Set for established sessions only.
-    pub peer_tx: Option<mpsc::UnboundedSender<PeerOp>>,
+    pub peer_op_tx: Option<mpsc::UnboundedSender<PeerOp>>,
 }
 
 impl BgpServer {
@@ -90,7 +90,7 @@ impl BgpServer {
                             .map(AdjRibOut::family_counts)
                             .unwrap_or_default(),
                     ),
-                    peer_tx: peer.established_peer_tx().cloned(),
+                    peer_op_tx: peer.established_peer_op_tx().cloned(),
                 }
             })
             .collect();
@@ -240,11 +240,11 @@ pub(crate) async fn collect_peer_statistics(
 ) -> Vec<(IpAddr, PeerStatistics)> {
     let mut pending = Vec::new();
     for peer in peers {
-        let Some(peer_tx) = &peer.peer_tx else {
+        let Some(peer_op_tx) = &peer.peer_op_tx else {
             continue;
         };
         let (stats_tx, stats_rx) = oneshot::channel();
-        if peer_tx.send(PeerOp::GetStatistics(stats_tx)).is_ok() {
+        if peer_op_tx.send(PeerOp::GetStatistics(stats_tx)).is_ok() {
             pending.push((peer.peer_ip, stats_rx));
         }
     }
@@ -343,6 +343,7 @@ mod tests {
     use super::{emit_message_counter_metrics, PeerMetricsSnapshot};
     use crate::bgp::metrics;
     use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::server::{BgpServer, PeerInfo};
     use crate::conf::bgp::{Asn, BgpConfig};
     use crate::conf::testutil::TempDir;
@@ -366,8 +367,8 @@ mod tests {
         server.telemetry.set_sink(Some(Arc::new(capture.clone())));
 
         let peer_ip: IpAddr = "10.99.99.1".parse().unwrap();
-        let (peer_tx, _peer_rx) = mpsc::unbounded_channel();
-        let mut peer_info = PeerInfo::new(false, peer_tx);
+        let (peer_op_tx, _peer_op_rx) = mpsc::unbounded_channel();
+        let mut peer_info = PeerInfo::new(peer_task_id(), false, peer_op_tx);
         peer_info.conn.state = BgpState::Established;
         peer_info.conn.state_changed_at = Some(Instant::now());
         server.peers.insert(peer_ip, peer_info);
@@ -431,9 +432,9 @@ mod tests {
         telemetry.set_sink(Some(Arc::new(capture.clone())));
 
         // Fake peer task: answer one GetStatistics request.
-        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        let (peer_op_tx, mut peer_op_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            if let Some(PeerOp::GetStatistics(response)) = peer_rx.recv().await {
+            if let Some(PeerOp::GetStatistics(response)) = peer_op_rx.recv().await {
                 let _ = response.send(PeerStatistics {
                     open_received: 1,
                     update_received: 7,
@@ -454,7 +455,7 @@ mod tests {
                 adj_rib_out_total: 0,
                 adj_rib_in_families: vec![],
                 adj_rib_out_families: vec![],
-                peer_tx: Some(peer_tx),
+                peer_op_tx: Some(peer_op_tx),
             }],
         )
         .await;
