@@ -17,8 +17,8 @@
 
 use ggrt::krib::{
     self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
-    KernelError, KernelEvent, KernelEventSender, KernelRoute, KribChange, NextHop, NextHopGroupId,
-    NextHopId, NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
+    KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId, NextHopId,
+    NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
 use std::collections::BTreeMap;
@@ -42,7 +42,7 @@ struct CountingKernel {
     writes: Arc<AtomicUsize>,
     /// Whether it has next hop groups.
     nh_groups: bool,
-    subscribers: UnboundedSender<KernelEventSender>,
+    subscribers: UnboundedSender<UnboundedSender<KernelEvent>>,
 }
 
 impl Kernel for CountingKernel {
@@ -117,8 +117,11 @@ impl Kernel for CountingKernel {
         }])
     }
 
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
-        let _ = self.subscribers.send(events_tx);
+    fn subscribe(
+        &mut self,
+        kernel_event_tx: UnboundedSender<KernelEvent>,
+    ) -> Result<(), KernelError> {
+        let _ = self.subscribers.send(kernel_event_tx);
         Ok(())
     }
 }
@@ -198,7 +201,7 @@ async fn run(nhs: usize, nh_groups: bool) {
     )
     .await
     .unwrap();
-    let events: KernelEventSender = subscribed.recv().await.unwrap();
+    let kernel_event_tx = subscribed.recv().await.unwrap();
 
     let rss_before = rss_mb();
     let started = Instant::now();
@@ -240,7 +243,7 @@ async fn run(nhs: usize, nh_groups: bool) {
             let gateway = format!("192.0.2.{}", 100 + round);
             let started = Instant::now();
             let changed = KernelEvent::RouteReplaced(kernel_route(prefix, Some(&gateway)));
-            assert!(events.send(changed));
+            kernel_event_tx.send(changed).unwrap();
             wait_for_writes(&writes, before + expected).await;
             times.push(started.elapsed().as_micros());
             // Answered between writes: any extra ones are counted by now.

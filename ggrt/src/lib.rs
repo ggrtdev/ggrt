@@ -40,6 +40,8 @@
 
 #[cfg(feature = "bgp")]
 pub mod bgp;
+#[cfg(feature = "krib")]
+mod channel;
 pub mod conf;
 #[cfg(feature = "krib")]
 pub mod krib;

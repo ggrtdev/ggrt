@@ -52,6 +52,7 @@ use crate::bgp::table::rib_loc::LocRibConfig;
 use crate::bgp::table::{PathAttrs, Rib, RouteKey};
 use crate::bgp::wire::msg_notification::CeaseSubcode;
 use crate::bgp::wire::msg_update::NextHopAddr;
+use crate::channel::{BoundedChannel, UnboundedChannel};
 use crate::conf::bgp::{Asn, BgpConfig, PeerConfig, PrometheusConfig};
 use crate::conf::fs::read_service_block;
 use crate::conf::lang::parse;
@@ -150,32 +151,6 @@ pub struct GetPeerResponse {
 pub enum PolicyDirection {
     Import,
     Export,
-}
-
-/// Both ends of a bounded channel.
-struct BoundedChannel<T> {
-    tx: mpsc::Sender<T>,
-    rx: mpsc::Receiver<T>,
-}
-
-impl<T> BoundedChannel<T> {
-    fn new(capacity: usize) -> Self {
-        let (tx, rx) = mpsc::channel(capacity);
-        Self { tx, rx }
-    }
-}
-
-/// Both ends of an unbounded channel.
-struct UnboundedChannel<T> {
-    tx: mpsc::UnboundedSender<T>,
-    rx: mpsc::UnboundedReceiver<T>,
-}
-
-impl<T> UnboundedChannel<T> {
-    fn new() -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Self { tx, rx }
-    }
 }
 
 pub struct BgpServer {

@@ -46,8 +46,8 @@ use tokio::sync::{mpsc, oneshot};
 pub use bsd::BsdKernel;
 pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
 pub use kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via,
+    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
+    NextHopId, NextHopObject, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
@@ -298,8 +298,6 @@ pub enum KribOp {
     UntrackNextHops(Vec<NextHop>),
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
-    /// Something changed in the kernel.
-    KernelEvent(KernelEvent),
     /// Every interface.
     ListInterfaces(oneshot::Sender<Vec<InterfaceInfo>>),
     /// Every prefix with a route, ours or the kernel's.
