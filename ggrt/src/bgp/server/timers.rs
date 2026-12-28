@@ -12,20 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::ops::ServerOp;
+use super::ops_peer::{PeerEventBody, PeerEventSender};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Keyed timer map. Each key has at most one running timer that sends a
-/// ServerOp on expiry. Used for LLGR (RFC 9494) and enhanced RR (RFC 7313).
-pub struct ServerOpTimers<K: Eq + Hash + Copy> {
+/// PeerEvent on expiry. Used for LLGR (RFC 9494) and enhanced RR (RFC 7313).
+pub struct PeerEventTimers<K: Eq + Hash + Copy> {
     timers: HashMap<K, JoinHandle<()>>,
 }
 
-impl<K: Eq + Hash + Copy> Default for ServerOpTimers<K> {
+impl<K: Eq + Hash + Copy> Default for PeerEventTimers<K> {
     fn default() -> Self {
         Self {
             timers: HashMap::new(),
@@ -33,26 +32,26 @@ impl<K: Eq + Hash + Copy> Default for ServerOpTimers<K> {
     }
 }
 
-impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
+impl<K: Eq + Hash + Copy> PeerEventTimers<K> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Start a timer that sends `op` after `duration_secs`.
+    /// Start a timer that sends `body` after `duration_secs`.
     /// Cancels any existing timer for the same key first.
     pub fn run(
         &mut self,
         key: K,
         duration_secs: u64,
-        op: ServerOp,
-        server_tx: mpsc::UnboundedSender<ServerOp>,
+        body: PeerEventBody,
+        peer_event_tx: PeerEventSender,
     ) {
         self.cancel(&key);
         self.timers.insert(
             key,
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(duration_secs)).await;
-                let _ = server_tx.send(op);
+                peer_event_tx.send(body);
             }),
         );
     }
@@ -85,22 +84,21 @@ impl<K: Eq + Hash + Copy> ServerOpTimers<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::sync::mpsc;
 
     #[tokio::test]
-    async fn test_server_op_timers_contains() {
-        let (op_tx, _op_rx) = mpsc::unbounded_channel();
+    async fn test_peer_event_timers_contains() {
         let ipv4 = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
         let ipv6 = AfiSafi::new(Afi::Ipv6, Safi::Unicast);
-        let op = ServerOp::LlgrTimerExpired {
-            peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            afi_safi: ipv4,
-        };
-        let mut timers = ServerOpTimers::new();
+        let (peer_event_tx, _peer_event_rx) = mpsc::unbounded_channel();
+        let peer_event_tx = PeerEventSender::new(peer_task_id(), peer_event_tx);
+        let body = PeerEventBody::LlgrTimerExpired { afi_safi: ipv4 };
+        let mut timers = PeerEventTimers::new();
 
         assert!(!timers.contains(&ipv4));
-        timers.run(ipv4, 3600, op, op_tx);
+        timers.run(ipv4, 3600, body, peer_event_tx);
         assert!(timers.contains(&ipv4));
         assert!(!timers.contains(&ipv6));
         timers.cancel(&ipv4);

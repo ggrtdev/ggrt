@@ -15,6 +15,7 @@
 //! The peer tasks: spawning, stopping, and handing them connections.
 
 use super::config::{session_effect, SessionEffect};
+use super::ops_peer::{PeerEventSender, PeerTaskId};
 use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{error, info, warn};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -86,25 +87,22 @@ impl BgpServer {
     pub(super) fn init_configured_peers(&mut self) {
         let peer_specs: Vec<PeerConfig> = self.config.peers.clone();
         for peer_cfg in peer_specs {
-            let Some(peer_addr) = peer_cfg.socket_addr() else {
+            let Some(peer_ip) = peer_cfg.ip() else {
                 error!(peer = %peer_cfg.name, "peer has no address in config");
                 continue;
             };
-            let peer_ip = peer_addr.ip();
             let passive = peer_cfg.passive_mode;
             let admin_down = peer_cfg.admin_down;
             let allow_auto_start = peer_cfg.allow_automatic_start();
 
-            let peer_tx = self.spawn_peer(peer_addr, peer_cfg);
-            self.peers
-                .insert(peer_ip, PeerInfo::new(admin_down, peer_tx.clone()));
+            let peer_op_tx = self.spawn_peer(peer_ip, peer_cfg);
 
             // RFC 4271: AutomaticStart for configured peers (if allowed and not admin-down)
             if allow_auto_start && !admin_down {
                 if passive {
-                    let _ = peer_tx.send(PeerOp::AutomaticStartPassive);
+                    let _ = peer_op_tx.send(PeerOp::AutomaticStartPassive);
                 } else {
-                    let _ = peer_tx.send(PeerOp::AutomaticStart);
+                    let _ = peer_op_tx.send(PeerOp::AutomaticStart);
                 }
             }
             info!(%peer_ip, passive, admin_down, "configured peer");
@@ -157,7 +155,7 @@ impl BgpServer {
             };
             if let Some(peer) = self.peers.get(&ip) {
                 let _ = peer
-                    .peer_tx
+                    .peer_op_tx
                     .send(PeerOp::SetConfig(Box::new(new_cfg.clone())));
             }
             if old_cfg.admin_down != new_cfg.admin_down {
@@ -205,7 +203,7 @@ impl BgpServer {
             return false;
         };
         entry.admin_state = AdminState::Down;
-        let _ = entry.peer_tx.send(PeerOp::ManualStop);
+        let _ = entry.peer_op_tx.send(PeerOp::ManualStop);
         self.remove_peer_routes(peer_ip).await;
         true
     }
@@ -217,7 +215,7 @@ impl BgpServer {
         };
         entry.admin_state = AdminState::Up;
         // RFC 4271 Section 8.1.2: ManualStart for admin-enabled peers.
-        let _ = entry.peer_tx.send(if passive {
+        let _ = entry.peer_op_tx.send(if passive {
             PeerOp::ManualStartPassive
         } else {
             PeerOp::ManualStart
@@ -225,13 +223,15 @@ impl BgpServer {
         true
     }
 
-    /// Spawn a new Peer task in Idle state
-    pub(crate) fn spawn_peer(
-        &self,
-        addr: SocketAddr,
-        config: PeerConfig,
-    ) -> mpsc::UnboundedSender<PeerOp> {
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+    /// Spawn a new Peer task in Idle state and add its `PeerInfo`.
+    fn spawn_peer(&mut self, peer_ip: IpAddr, config: PeerConfig) -> mpsc::UnboundedSender<PeerOp> {
+        let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+        let admin_down = config.admin_down;
+        self.last_peer_task_num += 1;
+        let task_id = PeerTaskId {
+            peer_ip,
+            num: self.last_peer_task_num,
+        };
 
         let llgr = get_peer_llgr(&self.config.llgr, &config.llgr);
         let local_config = LocalConfig {
@@ -243,9 +243,9 @@ impl BgpServer {
             connect_retry_secs: self.config.connect_retry_secs,
         };
         let peer = Peer::new(
-            addr,
-            peer_rx,
-            self.op_tx.clone(),
+            peer_ip,
+            peer_op_rx,
+            PeerEventSender::new(task_id, self.peer_events.tx.clone()),
             local_config,
             self.restart_mgr.preserved_afi_safis(),
             config,
@@ -256,18 +256,17 @@ impl BgpServer {
             peer.run().await;
         });
 
-        peer_tx
+        self.peers.insert(
+            peer_ip,
+            PeerInfo::new(task_id, admin_down, peer_op_tx.clone()),
+        );
+        peer_op_tx
     }
 
     /// Spawn a peer task and start it. Honors `config.admin_down`: the task is
     /// spawned but no Start op is sent.
     pub(crate) fn spawn_and_start_peer(&mut self, peer_ip: IpAddr, config: PeerConfig) {
-        let peer_addr = SocketAddr::new(peer_ip, config.port);
-
-        let peer_tx = self.spawn_peer(peer_addr, config.clone());
-
-        self.peers
-            .insert(peer_ip, PeerInfo::new(config.admin_down, peer_tx.clone()));
+        let peer_op_tx = self.spawn_peer(peer_ip, config.clone());
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let (Some(fd), Some(key)) = (self.listener_fd, config.read_md5_key()) {
@@ -278,9 +277,9 @@ impl BgpServer {
 
         if !config.admin_down {
             if config.passive_mode {
-                let _ = peer_tx.send(PeerOp::ManualStartPassive);
+                let _ = peer_op_tx.send(PeerOp::ManualStartPassive);
             } else {
-                let _ = peer_tx.send(PeerOp::ManualStart);
+                let _ = peer_op_tx.send(PeerOp::ManualStart);
             }
         }
 
@@ -294,7 +293,7 @@ impl BgpServer {
         };
 
         let _ = entry
-            .peer_tx
+            .peer_op_tx
             .send(PeerOp::Shutdown(CeaseSubcode::PeerDeconfigured));
 
         // BMP PeerDown only if a PeerUp was emitted for this peer.
@@ -382,7 +381,7 @@ impl BgpServer {
 
         let (tcp_rx, tcp_tx) = stream.into_split();
         let _ = peer
-            .peer_tx
+            .peer_op_tx
             .send(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx });
         info!(%peer_ip, "forwarded incoming connection to peer task");
     }
@@ -401,12 +400,19 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::server::test_helpers::{make_server, peer_info};
+    use crate::bgp::metrics;
+    use crate::bgp::peer::{BgpState, SessionNum};
+    use crate::bgp::server::ops_peer::PeerEventBody;
+    use crate::bgp::server::test_helpers::{
+        announce, make_server, peer_info, peer_ip, received_prefixes,
+    };
     use crate::conf::bgp::{Asn, PeerAddr};
     use crate::krib::{
         start as start_krib, InterfaceIndex, InterfaceInfo, MemoryKernel, RouteInstall,
     };
+    use crate::telemetry::{CaptureSink, MetricRecord, Unit};
     use std::net::{Ipv6Addr, SocketAddrV6};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn test_should_accept_peer() {
@@ -479,6 +485,73 @@ mod tests {
                 "{}",
                 tc.desc
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_events_of_removed_peer_dropped() {
+        // (name, removed, added again, expected state, expected routes)
+        let cases = [
+            ("replaced", true, true, Some(BgpState::Idle), vec![]),
+            ("removed", true, false, None, vec![]),
+            (
+                "kept",
+                false,
+                false,
+                Some(BgpState::Established),
+                vec!["10.1.0.0/24"],
+            ),
+        ];
+        for (name, removed, added_again, expected_state, expected_routes) in cases {
+            let (mut server, _dir) = make_server();
+            let capture = CaptureSink::new();
+            server.telemetry.set_sink(Some(Arc::new(capture.clone())));
+            // Admin-down, so that the task itself sends nothing.
+            let config = PeerConfig {
+                addr: Some("10.0.0.1".parse().unwrap()),
+                admin_down: true,
+                ..Default::default()
+            };
+            server.spawn_and_start_peer(peer_ip(), config.clone());
+
+            let task_id = server.peers[&peer_ip()].task_id;
+            let peer_event_tx = PeerEventSender::new(task_id, server.peer_events.tx.clone());
+            peer_event_tx.send(PeerEventBody::HandshakeComplete {
+                asn: Asn::new(65000).unwrap(),
+            });
+            peer_event_tx.send(PeerEventBody::StateChanged {
+                state: BgpState::Established,
+                session_num: SessionNum(1),
+            });
+            peer_event_tx.send(PeerEventBody::Update {
+                routes: vec![announce("10.1.0.0/24")],
+                permit: None,
+            });
+            peer_event_tx.send(PeerEventBody::Metric(MetricRecord::new(
+                metrics::SESSION_DOWN_COUNT,
+                1,
+                Unit::Count,
+                &[],
+                &[],
+                &[],
+            )));
+            if removed {
+                server.shutdown_and_remove_peer(peer_ip()).await;
+            }
+            if added_again {
+                server.spawn_and_start_peer(peer_ip(), config);
+            }
+
+            while let Ok(event) = server.peer_events.rx.try_recv() {
+                server.handle_peer_event(event).await;
+            }
+
+            let state = server.peers.get(&peer_ip()).map(|peer| peer.conn.state);
+            assert_eq!(state, expected_state, "{name}");
+            assert_eq!(received_prefixes(&server), expected_routes, "{name}");
+            // Metrics are never dropped.
+            let session_downs = capture.find(metrics::SESSION_DOWN_COUNT, &[]);
+            assert_eq!(session_downs.len(), 1, "{name}");
         }
     }
 }

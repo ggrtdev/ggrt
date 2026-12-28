@@ -80,7 +80,7 @@ impl AnnouncementBatch {
 /// Bundles per-peer parameters needed for route export
 pub struct PeerExportContext<'a> {
     pub peer_addr: IpAddr,
-    pub peer_tx: &'a mpsc::UnboundedSender<PeerOp>,
+    pub peer_op_tx: &'a mpsc::UnboundedSender<PeerOp>,
     /// Peer session the UPDATEs are for.
     pub session_num: SessionNum,
     pub local_asn: Asn,
@@ -214,7 +214,7 @@ fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format:
         ));
     let mut sent = 0;
     for update in updates {
-        if let Err(e) = ctx.peer_tx.send(PeerOp::SendUpdate {
+        if let Err(e) = ctx.peer_op_tx.send(PeerOp::SendUpdate {
             session_num: ctx.session_num,
             update: update.serialize(),
         }) {
@@ -393,14 +393,14 @@ fn encode_announcements(
 /// Send encoded UPDATEs, which announce `count` routes.
 fn send_updates(
     peer_addr: IpAddr,
-    peer_tx: &mpsc::UnboundedSender<PeerOp>,
+    peer_op_tx: &mpsc::UnboundedSender<PeerOp>,
     session_num: SessionNum,
     updates: Vec<Vec<u8>>,
     count: usize,
 ) {
     let sent = updates.len();
     for update in updates {
-        if let Err(e) = peer_tx.send(PeerOp::SendUpdate {
+        if let Err(e) = peer_op_tx.send(PeerOp::SendUpdate {
             session_num,
             update,
         }) {
@@ -416,14 +416,14 @@ fn send_updates(
 /// Encode routes into UPDATEs and send them.
 pub fn announce_routes(
     peer_addr: IpAddr,
-    peer_tx: &mpsc::UnboundedSender<PeerOp>,
+    peer_op_tx: &mpsc::UnboundedSender<PeerOp>,
     session_num: SessionNum,
     routes: &[RoutePath],
     format: MessageFormat,
 ) {
     let encoded = encode_announcements(peer_addr, routes, format);
     let count = routes.len() - encoded.skipped.len();
-    send_updates(peer_addr, peer_tx, session_num, encoded.updates, count);
+    send_updates(peer_addr, peer_op_tx, session_num, encoded.updates, count);
 }
 
 /// Select paths for export to a peer, applying export policy.
@@ -562,7 +562,7 @@ pub fn propagate_routes_to_peer(
         let count = announcements.len() - encoded.skipped.len();
         send_updates(
             ctx.peer_addr,
-            ctx.peer_tx,
+            ctx.peer_op_tx,
             ctx.session_num,
             encoded.updates,
             count,
@@ -667,7 +667,7 @@ pub(crate) mod tests {
 
         PeerExportContext {
             peer_addr: test_ip(1),
-            peer_tx: tx_static,
+            peer_op_tx: tx_static,
             session_num: SessionNum::NONE,
             local_asn,
             peer_asn,
@@ -790,7 +790,7 @@ pub(crate) mod tests {
         .collect();
         let ctx = PeerExportContext {
             peer_addr,
-            peer_tx: &tx,
+            peer_op_tx: &tx,
             session_num: SessionNum::NONE,
             local_asn: Asn::new(65000).unwrap(),
             peer_asn: Asn::new(65001).unwrap(),

@@ -15,7 +15,7 @@
 //! ROUTE-REFRESH from a peer (RFC 2918, RFC 7313), and stale routes of Graceful
 //! Restart (RFC 4724), LLGR (RFC 9494) and enhanced route refresh.
 
-use super::ops::ServerOp;
+use super::ops_peer::{PeerEventBody, PeerEventSender};
 use super::BgpServer;
 use crate::bgp::log::{debug, info};
 use crate::bgp::metrics;
@@ -91,8 +91,8 @@ impl BgpServer {
                 peer_info.llgr_timers.run(
                     afi_safi,
                     llst.get().into(),
-                    ServerOp::LlgrTimerExpired { peer_ip, afi_safi },
-                    self.op_tx.clone(),
+                    PeerEventBody::LlgrTimerExpired { afi_safi },
+                    PeerEventSender::new(peer_info.task_id, self.peer_events.tx.clone()),
                 );
             }
         }
@@ -197,21 +197,21 @@ impl BgpServer {
 
     /// RFC 7313: Wrap route resend with BoRR/EoRR demarcation.
     fn send_enhanced_route_refresh(&mut self, peer_ip: IpAddr, afi: Afi, safi: Safi) {
-        let peer_tx = self
+        let peer_op_tx = self
             .peers
             .get(&peer_ip)
-            .and_then(|p| p.established_peer_tx())
+            .and_then(|p| p.established_peer_op_tx())
             .cloned();
 
-        let Some(peer_tx) = peer_tx else { return };
+        let Some(peer_op_tx) = peer_op_tx else { return };
 
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
+        let _ = peer_op_tx.send(PeerOp::SendRouteRefresh {
             afi,
             safi,
             subtype: RouteRefreshSubtype::BoRR,
         });
         self.resend_routes_to_peer(peer_ip, afi, safi);
-        let _ = peer_tx.send(PeerOp::SendRouteRefresh {
+        let _ = peer_op_tx.send(PeerOp::SendRouteRefresh {
             afi,
             safi,
             subtype: RouteRefreshSubtype::EoRR,
@@ -234,8 +234,8 @@ impl BgpServer {
                 peer_info.rr_stale_timers.run(
                     afi_safi,
                     ttl,
-                    ServerOp::EnhancedRrStaleTimerExpired { peer_ip, afi_safi },
-                    self.op_tx.clone(),
+                    PeerEventBody::EnhancedRrStaleTimerExpired { afi_safi },
+                    PeerEventSender::new(peer_info.task_id, self.peer_events.tx.clone()),
                 );
             }
         }
@@ -291,7 +291,7 @@ mod tests {
             ("LLGR", Some(3600), true),
         ];
         for (name, stale_time, kept) in cases {
-            let (mut server, _dir, _peer_rx) = make_established();
+            let (mut server, _dir, _peer_op_rx) = make_established();
             server
                 .handle_peer_update(peer_ip(), vec![announce("10.1.0.0/24")])
                 .await;
@@ -310,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_eorr_removes_routes_not_sent_again() {
-        let (mut server, _dir, _peer_rx) = make_established();
+        let (mut server, _dir, _peer_op_rx) = make_established();
         let routes = vec![announce("10.1.0.0/24"), announce("10.2.0.0/24")];
         server.handle_peer_update(peer_ip(), routes).await;
 
@@ -326,7 +326,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_route_refresh_answered_once() {
-        let (mut server, _dir, mut peer_rx) = make_established();
+        let (mut server, _dir, mut peer_op_rx) = make_established();
         let received_at = Instant::now();
         let later = received_at + Duration::from_secs(3600);
         // (name, when the request was received, whether we resend)
@@ -340,7 +340,7 @@ mod tests {
                 .handle_route_refresh(peer_ip(), Afi::Ipv4, Safi::Unicast, received_at)
                 .await;
             let mut subtypes = Vec::new();
-            while let Ok(op) = peer_rx.try_recv() {
+            while let Ok(op) = peer_op_rx.try_recv() {
                 if let PeerOp::SendRouteRefresh { subtype, .. } = op {
                     subtypes.push(subtype);
                 }

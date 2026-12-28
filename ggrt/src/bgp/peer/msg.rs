@@ -17,7 +17,7 @@ use super::{BgpOpenParams, PeerCapabilities, PendingRoute, QueuedMessage};
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::SessionNum;
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::PeerEventBody;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, BgpMessage, Message};
 use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
@@ -447,10 +447,8 @@ impl Peer {
         info!(peer_ip = %self.addr, %hold_time, "timers initialized");
 
         // Notify server that handshake is complete
-        let _ = self.server_tx.send(ServerOp::PeerHandshakeComplete {
-            peer_ip: self.addr,
-            asn: peer_asn,
-        });
+        self.peer_event_tx
+            .send(PeerEventBody::HandshakeComplete { asn: peer_asn });
 
         Ok(())
     }
@@ -522,7 +520,7 @@ impl Peer {
 
                 // Accumulate into ordered event list; the established loop
                 // flushes periodically so multiple UPDATEs coalesce into
-                // a single ServerOp::PeerUpdate preserving temporal order.
+                // a single PeerEventBody::Update preserving temporal order.
                 if let Some((announced, withdrawn)) = delta {
                     self.pending_routes
                         .extend(withdrawn.into_iter().map(PendingRoute::Withdraw));
@@ -673,8 +671,7 @@ impl Peer {
 
         match subtype {
             RouteRefreshSubtype::Normal => {
-                let _ = self.server_tx.send(ServerOp::RouteRefresh {
-                    peer_ip: self.addr,
+                self.peer_event_tx.send(PeerEventBody::RouteRefresh {
                     afi,
                     safi,
                     received_at: Instant::now(),
@@ -692,11 +689,8 @@ impl Peer {
                 }
                 // Routes received before BoRR must be marked stale by it.
                 self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshBoRR {
-                    peer_ip: self.addr,
-                    afi,
-                    safi,
-                });
+                self.peer_event_tx
+                    .send(PeerEventBody::RouteRefreshBoRR { afi, safi });
             }
             RouteRefreshSubtype::EoRR => {
                 if !self.capabilities.enhanced_route_refresh {
@@ -712,11 +706,8 @@ impl Peer {
                 // Flush pending routes so the server processes them
                 // before the stale sweep triggered by EoRR.
                 self.flush_pending_routes();
-                let _ = self.server_tx.send(ServerOp::RouteRefreshEoRR {
-                    peer_ip: self.addr,
-                    afi,
-                    safi,
-                });
+                self.peer_event_tx
+                    .send(PeerEventBody::RouteRefreshEoRR { afi, safi });
             }
             RouteRefreshSubtype::Unknown(val) => {
                 // RFC 7313 Section 5: unknown subtypes silently ignored

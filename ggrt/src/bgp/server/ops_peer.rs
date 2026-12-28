@@ -12,22 +12,132 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Session changes reported by the peer tasks.
+//! Events from the peer tasks, and the session changes they report.
 
 use super::{
-    BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops, PeerInfo,
+    AdminState, BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops,
+    PeerInfo,
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerCapabilities, PeerDownReason, PeerOp, SessionNum};
 use crate::bgp::policy::AfiSafiPolicies;
+use crate::bgp::table::PendingRoute;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::conf::bgp::{AddPathSend, Asn, PeerConfig};
+use crate::conf::bgp::{AddPathSend, Asn, PeerConfig, StaleTime};
 use crate::krib::{InterfaceInfo, SessionAddrs};
-use crate::telemetry::Unit;
+use crate::telemetry::{MetricRecord, Unit};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Instant, SystemTime};
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
+
+/// Events from a peer task and its timers.
+pub struct PeerEvent {
+    /// The task that sent it.
+    pub task_id: PeerTaskId,
+    pub body: PeerEventBody,
+}
+
+/// Sends the events of one peer task.
+#[derive(Clone)]
+pub struct PeerEventSender {
+    task_id: PeerTaskId,
+    peer_event_tx: mpsc::UnboundedSender<PeerEvent>,
+}
+
+impl PeerEventSender {
+    pub fn new(task_id: PeerTaskId, peer_event_tx: mpsc::UnboundedSender<PeerEvent>) -> Self {
+        Self {
+            task_id,
+            peer_event_tx,
+        }
+    }
+
+    pub fn send(&self, body: PeerEventBody) {
+        let _ = self.peer_event_tx.send(PeerEvent {
+            task_id: self.task_id,
+            body,
+        });
+    }
+}
+
+/// What happened.
+pub enum PeerEventBody {
+    StateChanged {
+        state: BgpState,
+        /// The peer task's session number.
+        session_num: SessionNum,
+    },
+    HandshakeComplete {
+        asn: Asn,
+    },
+    /// Connection info sent when peer establishes
+    ConnectionInfo {
+        conn_info: ConnectionInfo,
+        negotiated_capabilities: PeerCapabilities,
+    },
+    Update {
+        routes: Vec<PendingRoute>,
+        /// One of the peer's route update permits. Dropping the event
+        /// returns it.
+        permit: Option<OwnedSemaphorePermit>,
+    },
+    Disconnected {
+        reason: PeerDownReason,
+        gr_afi_safis: Vec<AfiSafi>,
+    },
+    /// The session was stopped automatically, e.g. over the max prefix limit.
+    AutoStopped {
+        admin_state: AdminState,
+    },
+    /// Route Refresh request from peer
+    RouteRefresh {
+        afi: Afi,
+        safi: Safi,
+        received_at: Instant,
+    },
+    /// RFC 7313: Beginning of Route Refresh from peer
+    RouteRefreshBoRR {
+        afi: Afi,
+        safi: Safi,
+    },
+    /// RFC 7313: End of Route Refresh from peer
+    RouteRefreshEoRR {
+        afi: Afi,
+        safi: Safi,
+    },
+    /// Graceful Restart timer expired for a peer (RFC 4724)
+    GracefulRestartTimerExpired {
+        /// RFC 9494: LLGR-capable AFI/SAFIs and their stale times from peer capability
+        llgr_afi_safis: Vec<(AfiSafi, StaleTime)>,
+    },
+    /// RFC 9494: Long-Lived Graceful Restart stale timer expired for a peer's AFI/SAFI
+    LlgrTimerExpired {
+        afi_safi: AfiSafi,
+    },
+    /// RFC 7313: Enhanced route refresh stale TTL expired for a peer's AFI/SAFI
+    EnhancedRrStaleTimerExpired {
+        afi_safi: AfiSafi,
+    },
+    /// Graceful Restart completed for a peer (all EORs received)
+    GracefulRestartComplete {
+        afi_safi: AfiSafi,
+    },
+    /// The peer sent End-of-RIB (RFC 4724 Section 2).
+    EndOfRib {
+        afi_safi: AfiSafi,
+    },
+    /// A metric for the server to emit, even after the peer is removed.
+    Metric(MetricRecord),
+}
+
+/// A peer's task. A new task for the same peer has another `num`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTaskId {
+    pub peer_ip: IpAddr,
+    pub num: u64,
+}
 
 /// The first address in `addrs` usable as an IPv6 next hop.
 fn ipv6_nh(addrs: &[IpAddr]) -> Option<Ipv6Addr> {
@@ -62,6 +172,88 @@ fn ipv4_nh(addrs: &[IpAddr]) -> Option<Ipv4Addr> {
 }
 
 impl BgpServer {
+    /// Handle an event of a peer task. Dropped if the task isn't the peer's
+    /// current one: the peer was removed, and maybe added again.
+    pub(crate) async fn handle_peer_event(&mut self, event: PeerEvent) {
+        let PeerEvent { task_id, body } = event;
+        let peer_ip = task_id.peer_ip;
+        let is_current = self
+            .peers
+            .get(&peer_ip)
+            .is_some_and(|peer| peer.task_id == task_id);
+        if !is_current && !matches!(body, PeerEventBody::Metric(_)) {
+            debug!(%peer_ip, "dropping event of an old peer task");
+            return;
+        }
+        match body {
+            PeerEventBody::StateChanged { state, session_num } => {
+                self.handle_peer_state_changed(peer_ip, state, session_num)
+                    .await;
+            }
+            PeerEventBody::HandshakeComplete { asn } => {
+                self.handle_peer_handshake_complete(peer_ip, asn);
+            }
+            PeerEventBody::Update {
+                routes,
+                permit: _permit,
+            } => {
+                self.handle_peer_update(peer_ip, routes).await;
+            }
+            PeerEventBody::ConnectionInfo {
+                conn_info,
+                negotiated_capabilities,
+            } => {
+                self.handle_peer_connection_info(peer_ip, conn_info, negotiated_capabilities)
+                    .await;
+            }
+            PeerEventBody::Disconnected {
+                reason,
+                gr_afi_safis,
+            } => {
+                self.handle_peer_disconnected(peer_ip, reason, gr_afi_safis)
+                    .await;
+            }
+            PeerEventBody::AutoStopped { admin_state } => {
+                if let Some(peer) = self.peers.get_mut(&peer_ip) {
+                    peer.admin_state = admin_state;
+                }
+            }
+            PeerEventBody::RouteRefresh {
+                afi,
+                safi,
+                received_at,
+            } => {
+                self.handle_route_refresh(peer_ip, afi, safi, received_at)
+                    .await;
+            }
+            PeerEventBody::RouteRefreshBoRR { afi, safi } => {
+                self.handle_route_refresh_borr(peer_ip, afi, safi).await;
+            }
+            PeerEventBody::RouteRefreshEoRR { afi, safi } => {
+                self.handle_route_refresh_eorr(peer_ip, afi, safi).await;
+            }
+            PeerEventBody::GracefulRestartTimerExpired { llgr_afi_safis } => {
+                self.handle_gr_timer_expired(peer_ip, llgr_afi_safis).await;
+            }
+            PeerEventBody::GracefulRestartComplete { afi_safi } => {
+                info!(%peer_ip, %afi_safi, "Graceful Restart completed for AFI/SAFI");
+                self.clear_stale_afi_safi(peer_ip, afi_safi).await;
+            }
+            PeerEventBody::EndOfRib { afi_safi } => {
+                self.restart_mgr.add_eor(peer_ip, afi_safi);
+            }
+            PeerEventBody::LlgrTimerExpired { afi_safi } => {
+                info!(%peer_ip, %afi_safi, "LLGR stale timer expired");
+                self.clear_stale_afi_safi(peer_ip, afi_safi).await;
+            }
+            PeerEventBody::EnhancedRrStaleTimerExpired { afi_safi } => {
+                self.handle_enhanced_rr_stale_expired(peer_ip, afi_safi)
+                    .await;
+            }
+            PeerEventBody::Metric(record) => self.telemetry.emit(record),
+        }
+    }
+
     pub(super) async fn handle_peer_state_changed(
         &mut self,
         peer_ip: IpAddr,
@@ -308,12 +500,12 @@ impl BgpServer {
             return;
         };
 
-        // Extract capabilities and peer_tx before propagate_routes.
+        // Extract capabilities and peer_op_tx before propagate_routes.
         // Capabilities are always present for an established connection.
         let Some(capabilities) = conn.capabilities.clone() else {
             return;
         };
-        let peer_tx = peer.peer_tx.clone();
+        let peer_op_tx = peer.peer_op_tx.clone();
         let session_num = conn.session_num;
 
         // BMP PeerUp: emit once per session.
@@ -379,9 +571,9 @@ impl BgpServer {
             );
         }
 
-        // Signal that loc-rib has been sent for all negotiated AFI/SAFIs
+        // The Loc-RIB is sent: End-of-RIB for all negotiated AFI/SAFIs
         for afi_safi in &negotiated_afi_safis {
-            let _ = peer_tx.send(PeerOp::LocalRibSent {
+            let _ = peer_op_tx.send(PeerOp::SendEndOfRib {
                 session_num,
                 afi_safi: *afi_safi,
             });
@@ -403,16 +595,13 @@ impl BgpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::server::ops::ServerOp;
-    use crate::bgp::server::test_helpers::make_server;
+    use crate::bgp::server::test_helpers::{make_server, peer_task_id};
     use crate::bgp::table::{PathAttrs, RouteKey};
-    use crate::bgp::wire::mp::{Afi, Safi};
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{BgpConfig, PeerAddr};
     use crate::krib::{start as start_krib, InterfaceIndex, MemoryKernel, RouteInstall};
     use crate::net::IpNetwork;
     use std::str::FromStr;
-    use tokio::sync::mpsc;
 
     fn addrs(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|addr| addr.parse().unwrap()).collect()
@@ -526,47 +715,35 @@ mod tests {
             ..Default::default()
         });
         let mut server = BgpServer::from_config(config).unwrap();
-        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
-        let mut peer = PeerInfo::new(false, peer_tx);
+        let (peer_op_tx, mut peer_op_rx) = mpsc::unbounded_channel();
+        let mut peer = PeerInfo::new(peer_task_id(), false, peer_op_tx);
         peer.conn.asn = Asn::new(65000);
         peer.conn.capabilities = Some(PeerCapabilities::default());
         server.peers.insert(peer_ip, peer);
         server.refresh_peer_policies(peer_ip);
-        let afi_safi = AfiSafi::new(Afi::Ipv4, Safi::Unicast);
 
         // Idle: nothing sent
         add_local_route(&mut server, "10.1.0.0/24").await;
-        // Resends 10.1.0.0/24, then LocalRibSent
+        // Resends 10.1.0.0/24, then SendEndOfRib
         server
-            .handle_server_op(ServerOp::PeerStateChanged {
-                peer_ip,
-                state: BgpState::Established,
-                session_num: SessionNum(7),
+            .handle_peer_event(PeerEvent {
+                task_id: peer_task_id(),
+                body: PeerEventBody::StateChanged {
+                    state: BgpState::Established,
+                    session_num: SessionNum(7),
+                },
             })
             .await;
         add_local_route(&mut server, "10.2.0.0/24").await;
-        server
-            .handle_server_op(ServerOp::LocalRibSent { peer_ip, afi_safi })
-            .await;
 
         let mut ops = Vec::new();
-        while let Ok(op) = peer_rx.try_recv() {
+        while let Ok(op) = peer_op_rx.try_recv() {
             match op {
                 PeerOp::SendUpdate { session_num, .. } => ops.push(("update", session_num.0)),
-                PeerOp::LocalRibSent { session_num, .. } => {
-                    ops.push(("loc-rib sent", session_num.0))
-                }
+                PeerOp::SendEndOfRib { session_num, .. } => ops.push(("end-of-rib", session_num.0)),
                 _ => {}
             }
         }
-        assert_eq!(
-            ops,
-            [
-                ("update", 7),
-                ("loc-rib sent", 7),
-                ("update", 7),
-                ("loc-rib sent", 7)
-            ]
-        );
+        assert_eq!(ops, [("update", 7), ("end-of-rib", 7), ("update", 7)]);
     }
 }

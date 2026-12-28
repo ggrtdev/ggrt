@@ -59,7 +59,7 @@ pub(super) struct Krib {
     pub nhs: HashMap<NextHop, TrackedNextHop>,
     /// Next hops by deadline, earliest first. They may be resolved already.
     deadlines: VecDeque<(Instant, NextHop)>,
-    pub events_rx: mpsc::UnboundedReceiver<KribEvent>,
+    pub krib_event_rx: mpsc::UnboundedReceiver<KribEvent>,
 }
 
 impl Krib {
@@ -70,7 +70,7 @@ impl Krib {
             nhs: HashMap::new(),
             deadlines: VecDeque::new(),
             // Closed until next hops are tracked.
-            events_rx: mpsc::unbounded_channel().1,
+            krib_event_rx: mpsc::unbounded_channel().1,
         }
     }
 
@@ -240,7 +240,7 @@ impl BgpServer {
         if !self.krib.installs_routes() {
             return;
         }
-        self.krib.events_rx = self.krib.watch();
+        self.krib.krib_event_rx = self.krib.watch();
         self.rib.set_track_nhs(true);
     }
 
@@ -328,7 +328,7 @@ impl BgpServer {
                 KribEvent::NextHopUpdates(changed) => updates.extend(changed),
                 KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
-            next = self.krib.events_rx.try_recv().ok();
+            next = self.krib.krib_event_rx.try_recv().ok();
         }
         if !updates.is_empty() {
             self.handle_nh_changes(updates).await;
@@ -455,7 +455,7 @@ impl BgpServer {
         };
         if peer.conn.conn_info.is_some() {
             warn!(%peer_addr, "interface of the session is gone, resetting the session");
-            let _ = peer.peer_tx.send(PeerOp::HardReset);
+            let _ = peer.peer_op_tx.send(PeerOp::HardReset);
         }
     }
 

@@ -72,7 +72,7 @@ impl BgpServer {
             header_timeout: Duration::from_secs(config.idle_timeout),
             max_age: Duration::from_secs(config.max_connection_age),
         };
-        let task = tokio::spawn(run_listener(addr, limits, self.op_tx.clone()));
+        let task = tokio::spawn(run_listener(addr, limits, self.server_ops.tx.clone()));
         self.prometheus_listener = Some((config, task));
         info!(%addr, "prometheus endpoint configured");
     }
@@ -89,7 +89,7 @@ fn prometheus_config(config: &BgpConfig) -> Option<PrometheusConfig> {
 async fn run_listener(
     addr: SocketAddr,
     limits: ConnectionLimits,
-    op_tx: mpsc::UnboundedSender<ServerOp>,
+    server_op_tx: mpsc::UnboundedSender<ServerOp>,
 ) {
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -101,8 +101,8 @@ async fn run_listener(
     serve(
         listener,
         move || {
-            let op_tx = op_tx.clone();
-            async move { scrape(&op_tx).await }
+            let server_op_tx = server_op_tx.clone();
+            async move { scrape(&server_op_tx).await }
         },
         limits,
     )
@@ -111,9 +111,9 @@ async fn run_listener(
 
 /// One scrape: snapshot from the server loop, then per-peer statistics
 /// fan-out. None (-> 503) when the server is gone.
-async fn scrape(op_tx: &mpsc::UnboundedSender<ServerOp>) -> Option<Vec<MetricFamily>> {
+async fn scrape(server_op_tx: &mpsc::UnboundedSender<ServerOp>) -> Option<Vec<MetricFamily>> {
     let (tx, rx) = oneshot::channel();
-    op_tx
+    server_op_tx
         .send(ServerOp::GetMetricsSnapshot { response: tx })
         .ok()?;
     let snapshot = rx.await.ok()?;
@@ -343,7 +343,7 @@ mod tests {
                 adj_rib_out_total: 2,
                 adj_rib_in_families: vec![(v4, 5)],
                 adj_rib_out_families: vec![(v4, 2)],
-                peer_tx: None,
+                peer_op_tx: None,
             }],
             loc_rib_families: vec![(v4, 5)],
             rss_bytes: Some(4096),

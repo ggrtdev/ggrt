@@ -23,7 +23,7 @@ const NO_AUTO_RECONNECT: Duration = Duration::from_secs(86400 * 365);
 
 impl Peer {
     /// Handle Idle state - wait for ManualStart or AutomaticStart.
-    /// Returns true if shutdown requested.
+    /// Returns true if the task must stop.
     pub(super) async fn handle_idle_state(&mut self) -> bool {
         if self.config.passive_mode {
             self.handle_idle_state_passive().await
@@ -42,7 +42,7 @@ impl Peer {
 
         loop {
             tokio::select! {
-                op = self.peer_rx.recv() => {
+                op = self.peer_op_rx.recv() => {
                     match op {
                         Some(PeerOp::ManualStartPassive) => {
                             debug!(peer_ip = %self.addr, "ManualStartPassive received");
@@ -99,7 +99,7 @@ impl Peer {
 
         loop {
             tokio::select! {
-                op = self.peer_rx.recv() => {
+                op = self.peer_op_rx.recv() => {
                     match op {
                         Some(PeerOp::ManualStart) => {
                             debug!(peer_ip = %self.addr, "ManualStart received");

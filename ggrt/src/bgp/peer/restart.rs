@@ -17,7 +17,7 @@
 use super::{BgpState, Peer, PeerDownReason, QueuedMessage};
 use crate::bgp::log::{debug, info};
 use crate::bgp::metrics;
-use crate::bgp::server::ops::ServerOp;
+use crate::bgp::server::ops_peer::PeerEventBody;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg::Message;
 use crate::bgp::wire::msg_notification::CeaseSubcode;
@@ -131,16 +131,13 @@ impl Peer {
         }
 
         let peer_ip = self.addr;
-        let server_tx = self.server_tx.clone();
+        let peer_event_tx = self.peer_event_tx.clone();
 
         // Spawn restart timer. restart_time=0 with LLGR yields once to let
-        // PeerDisconnected mark routes stale before firing (RFC 9494 Section 4.2).
+        // Disconnected mark routes stale before firing (RFC 9494 Section 4.2).
         let timer = tokio::spawn(async move {
             tokio::time::sleep(tokio::time::Duration::from_secs(restart_time.get().into())).await;
-            let _ = server_tx.send(ServerOp::GracefulRestartTimerExpired {
-                peer_ip,
-                llgr_afi_safis,
-            });
+            peer_event_tx.send(PeerEventBody::GracefulRestartTimerExpired { llgr_afi_safis });
         });
 
         // Initialize or update GR state
@@ -176,10 +173,8 @@ impl Peer {
             }
             // Its routes first.
             self.flush_pending_routes();
-            let _ = self.server_tx.send(ServerOp::EndOfRib {
-                peer_ip: self.addr,
-                afi_safi,
-            });
+            self.peer_event_tx
+                .send(PeerEventBody::EndOfRib { afi_safi });
         }
 
         let negotiated = self.capabilities.afi_safis();
@@ -219,10 +214,8 @@ impl Peer {
             self.flush_pending_routes();
 
             // Notify server to remove stale routes for this AFI/SAFI
-            let _ = self.server_tx.send(ServerOp::GracefulRestartComplete {
-                peer_ip: self.addr,
-                afi_safi,
-            });
+            self.peer_event_tx
+                .send(PeerEventBody::GracefulRestartComplete { afi_safi });
         }
     }
 

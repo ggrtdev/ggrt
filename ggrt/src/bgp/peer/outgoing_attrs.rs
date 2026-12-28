@@ -1874,7 +1874,7 @@ mod tests {
         let empty_policies = AfiSafiPolicies::new();
         let ctx = PeerExportContext {
             peer_addr: test_ip(2),
-            peer_tx: &tokio::sync::mpsc::unbounded_channel().0,
+            peer_op_tx: &tokio::sync::mpsc::unbounded_channel().0,
             session_num: SessionNum::NONE,
             local_asn: Asn::new(65000).unwrap(),
             peer_asn: Asn::new(65000).unwrap(),

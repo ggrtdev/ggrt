@@ -88,7 +88,7 @@ pub struct ServerInfo {
 /// `Error::Stopped` once the server is gone.
 #[derive(Clone)]
 pub struct Server {
-    mgmt_tx: mpsc::Sender<MgmtOp>,
+    mgmt_op_tx: mpsc::Sender<MgmtOp>,
 }
 
 impl Server {
@@ -99,8 +99,8 @@ impl Server {
         BgpServer::from_config(config)?.start().await
     }
 
-    pub(crate) fn new(mgmt_tx: mpsc::Sender<MgmtOp>) -> Self {
-        Self { mgmt_tx }
+    pub(crate) fn new(mgmt_op_tx: mpsc::Sender<MgmtOp>) -> Self {
+        Self { mgmt_op_tx }
     }
 
     /// Send Cease to all peers and stop the server. Returns once peer tasks
@@ -112,7 +112,7 @@ impl Server {
 
     /// Wait until the server is gone, also if it panicked.
     pub async fn stopped(&self) {
-        self.mgmt_tx.closed().await;
+        self.mgmt_op_tx.closed().await;
     }
 
     /// Send an op and wait for the server's reply.
@@ -121,7 +121,7 @@ impl Server {
         op: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> MgmtOp,
     ) -> Result<T, Error> {
         let (tx, rx) = oneshot::channel();
-        self.mgmt_tx
+        self.mgmt_op_tx
             .send(op(tx))
             .await
             .map_err(|_| Error::Stopped)?;
@@ -129,7 +129,7 @@ impl Server {
     }
 
     async fn send(&self, op: MgmtOp) -> Result<(), Error> {
-        self.mgmt_tx.send(op).await.map_err(|_| Error::Stopped)
+        self.mgmt_op_tx.send(op).await.map_err(|_| Error::Stopped)
     }
 
     /// Add a peer and start its session.

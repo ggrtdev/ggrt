@@ -16,7 +16,9 @@
 
 use super::BgpServer;
 use crate::bgp::log::{error, info};
-use crate::bgp::rpki::manager::{RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport};
+use crate::bgp::rpki::manager::{
+    RpkiEvent, RpkiOp, RtrCacheConfig, RtrManager, RtrTransport, SshTransport,
+};
 use crate::conf::bgp::{BgpConfig, RpkiCacheConfig, TransportType};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -98,7 +100,7 @@ impl BgpServer {
             .parse()
             .map_err(|e| format!("invalid RPKI cache address '{}': {}", cfg.addr, e))?;
         let transport = rpki_cache_to_transport(cfg)?;
-        let rpki_tx = match &self.rpki_tx {
+        let rpki_op_tx = match &self.rpki_op_tx {
             Some(tx) => tx.clone(),
             None => self.spawn_rtr_manager(),
         };
@@ -110,7 +112,7 @@ impl BgpServer {
             refresh_interval: cfg.refresh_interval,
             expire_interval: cfg.expire_interval,
         };
-        if rpki_tx.send(RpkiOp::AddCache(cache_config)).is_err() {
+        if rpki_op_tx.send(RpkiOp::AddCache(cache_config)).is_err() {
             return Err("RPKI manager not running".to_string());
         }
         info!(%addr, "RPKI cache added");
@@ -120,10 +122,10 @@ impl BgpServer {
     /// Send `RemoveCache` to the RTR manager. Returns Err if the manager isn't
     /// running.
     pub(crate) fn stop_single_rpki_cache(&mut self, addr: SocketAddr) -> Result<(), String> {
-        let Some(rpki_tx) = &self.rpki_tx else {
+        let Some(rpki_op_tx) = &self.rpki_op_tx else {
             return Err("RPKI manager not running".to_string());
         };
-        if rpki_tx.send(RpkiOp::RemoveCache(addr)).is_err() {
+        if rpki_op_tx.send(RpkiOp::RemoveCache(addr)).is_err() {
             return Err("RPKI manager not running".to_string());
         }
         info!(%addr, "RPKI cache removed");
@@ -135,7 +137,7 @@ impl BgpServer {
             return;
         }
 
-        let rpki_tx = self.spawn_rtr_manager();
+        let rpki_op_tx = self.spawn_rtr_manager();
 
         for rpki_cfg in &self.config.rpki_caches.clone() {
             let Ok(addr) = rpki_cfg.addr.parse::<SocketAddr>() else {
@@ -159,21 +161,29 @@ impl BgpServer {
                 refresh_interval: rpki_cfg.refresh_interval,
                 expire_interval: rpki_cfg.expire_interval,
             };
-            let _ = rpki_tx.send(RpkiOp::AddCache(cache_config));
+            let _ = rpki_op_tx.send(RpkiOp::AddCache(cache_config));
             info!(%addr, "configured RPKI cache");
         }
     }
 
+    pub(super) async fn handle_rpki_event(&mut self, event: RpkiEvent) {
+        match event {
+            RpkiEvent::VrpUpdate { added, removed } => {
+                self.handle_vrp_update(added, removed).await;
+            }
+        }
+    }
+
     fn spawn_rtr_manager(&mut self) -> mpsc::UnboundedSender<RpkiOp> {
-        let (rpki_tx, rpki_rx) = mpsc::unbounded_channel();
-        let manager = RtrManager::new(rpki_rx, self.op_tx.clone());
+        let (rpki_op_tx, rpki_op_rx) = mpsc::unbounded_channel();
+        let manager = RtrManager::new(rpki_op_rx, self.rpki_events.tx.clone());
 
         tokio::spawn(async move {
             manager.run().await;
         });
 
-        self.rpki_tx = Some(rpki_tx.clone());
-        rpki_tx
+        self.rpki_op_tx = Some(rpki_op_tx.clone());
+        rpki_op_tx
     }
 }
 
