@@ -1879,11 +1879,14 @@ async fn test_eor_sent_for_each_session_family() {
 
 /// RFC 4724 Section 4.2: stale routes are removed from Loc-RIB and Adj-RIB-In
 /// when the peer reconnects with F=0, or when End-of-RIB arrives for routes
-/// the peer did not send again.
+/// the peer did not send again. Routes it sends again replace the stale ones,
+/// also when it returns with another router ID.
 #[tokio::test]
 async fn test_graceful_restart_sweeps_stale() {
     struct Case {
         name: &'static str,
+        old_router_id: Ipv4Addr,
+        new_router_id: Ipv4Addr,
         forwarding_preserved: bool,
         resend: &'static [&'static str],
         send_eor: bool,
@@ -1892,6 +1895,8 @@ async fn test_graceful_restart_sweeps_stale() {
     let cases = [
         Case {
             name: "F=0 clears stale on reconnect",
+            old_router_id: Ipv4Addr::new(2, 2, 2, 2),
+            new_router_id: Ipv4Addr::new(2, 2, 2, 2),
             forwarding_preserved: false,
             resend: &[],
             send_eor: false,
@@ -1899,6 +1904,17 @@ async fn test_graceful_restart_sweeps_stale() {
         },
         Case {
             name: "EoR sweeps routes not sent again",
+            old_router_id: Ipv4Addr::new(2, 2, 2, 2),
+            new_router_id: Ipv4Addr::new(2, 2, 2, 2),
+            forwarding_preserved: true,
+            resend: &["10.1.0.0/24"],
+            send_eor: true,
+            expected: &["10.1.0.0/24"],
+        },
+        Case {
+            name: "routes sent again under a new router ID",
+            old_router_id: Ipv4Addr::new(2, 2, 2, 2),
+            new_router_id: Ipv4Addr::new(3, 3, 3, 3),
             forwarding_preserved: true,
             resend: &["10.1.0.0/24"],
             send_eor: true,
@@ -1907,7 +1923,8 @@ async fn test_graceful_restart_sweeps_stale() {
     ];
 
     let gr_restart_time_secs = 30u32;
-    let announce = |prefix: &str| {
+    let (old_med, new_med) = (10, 20);
+    let announce = |prefix: &str, med: u32| {
         let IpNetwork::V4(net) = prefix.parse().unwrap() else {
             panic!("expected IPv4 prefix: {prefix}");
         };
@@ -1918,6 +1935,7 @@ async fn test_graceful_restart_sweeps_stale() {
                 &attr_origin_igp(),
                 &attr_as_path_2byte(vec![65002]),
                 &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+                &attr_med(med),
             ],
             &[net.prefix_length, octets[0], octets[1], octets[2]],
             None,
@@ -1950,10 +1968,10 @@ async fn test_graceful_restart_sweeps_stale() {
             .await
             .unwrap();
 
-        let prefixes = |rib_type: RibType| {
+        let paths = |rib_type: RibType| {
             let client = server.client.clone();
             async move {
-                let mut prefixes: Vec<String> = client
+                let mut paths: Vec<(String, Option<u32>)> = client
                     .list_routes(ListRoutesRequest {
                         rib_type: Some(rib_type as i32),
                         peer_addr: Some("127.0.0.1".to_string()),
@@ -1962,10 +1980,16 @@ async fn test_graceful_restart_sweeps_stale() {
                     .await
                     .unwrap()
                     .iter()
-                    .map(|route| route_prefix(route).to_string())
+                    .flat_map(|route| {
+                        let prefix = route_prefix(route).to_string();
+                        route
+                            .paths
+                            .iter()
+                            .map(move |path| (prefix.clone(), path.med))
+                    })
                     .collect();
-                prefixes.sort();
-                prefixes
+                paths.sort();
+                paths
             }
         };
 
@@ -1974,7 +1998,7 @@ async fn test_graceful_restart_sweeps_stale() {
         peer.read_open().await;
         peer.send_open_with_gr_fbit(
             65002,
-            Ipv4Addr::new(2, 2, 2, 2),
+            case.old_router_id,
             90,
             gr_restart_time_secs as u16,
             false,
@@ -1987,10 +2011,10 @@ async fn test_graceful_restart_sweeps_stale() {
         apply_import_accept_all(&server, "127.0.0.1").await;
 
         for prefix in ["10.1.0.0/24", "10.2.0.0/24"] {
-            peer.send_raw(&announce(prefix)).await;
+            peer.send_raw(&announce(prefix, old_med)).await;
         }
         poll_until(
-            || async { prefixes(RibType::Global).await.len() == 2 },
+            || async { paths(RibType::Global).await.len() == 2 },
             &format!("{}: routes should be in loc-rib", case.name),
         )
         .await;
@@ -2004,7 +2028,7 @@ async fn test_graceful_restart_sweeps_stale() {
         peer.read_open().await;
         peer.send_open_with_gr_fbit(
             65002,
-            Ipv4Addr::new(2, 2, 2, 2),
+            case.new_router_id,
             90,
             gr_restart_time_secs as u16,
             true,
@@ -2016,20 +2040,24 @@ async fn test_graceful_restart_sweeps_stale() {
         poll_peers(&server, vec![peer.to_peer(BgpState::Established)]).await;
 
         for prefix in case.resend {
-            peer.send_raw(&announce(prefix)).await;
+            peer.send_raw(&announce(prefix, new_med)).await;
         }
         if case.send_eor {
             peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
         }
 
+        let expected: Vec<_> = case
+            .expected
+            .iter()
+            .map(|prefix| (prefix.to_string(), Some(new_med)))
+            .collect();
         poll_until(
             || async {
-                prefixes(RibType::Global).await == case.expected
-                    && prefixes(RibType::AdjIn).await == case.expected
+                paths(RibType::Global).await == expected && paths(RibType::AdjIn).await == expected
             },
             &format!(
                 "{}: loc-rib and adj-rib-in should hold {:?}",
-                case.name, case.expected
+                case.name, expected
             ),
         )
         .await;
