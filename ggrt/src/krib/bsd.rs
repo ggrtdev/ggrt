@@ -20,11 +20,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{AF_UNSPEC, PF_ROUTE, RTM_DELADDR, RTM_IFINFO, RTM_NEWADDR, SOCK_RAW};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceInfo};
-use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, KernelEventSender, WATCH_RETRY};
+use super::kernel::{FibRoute, Kernel, KernelError, KernelEvent, WATCH_RETRY};
 use super::KernelRoute;
 use crate::net::IpNetwork;
 
@@ -68,9 +69,12 @@ impl Kernel for BsdKernel {
         read_ifaces().map_err(io_error)
     }
 
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
+    fn subscribe(
+        &mut self,
+        kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+    ) -> Result<(), KernelError> {
         let fd = open_route_socket()?;
-        tokio::spawn(watch_ifaces(fd, events_tx));
+        tokio::spawn(watch_ifaces(fd, kernel_event_tx));
         Ok(())
     }
 }
@@ -98,7 +102,10 @@ fn open_route_socket() -> Result<AsyncFd<OwnedFd>, KernelError> {
 /// Tells krib about each interface change, until krib is gone. After a
 /// socket error we open a new socket, and krib reads everything again since
 /// events may be lost.
-async fn watch_ifaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender) {
+async fn watch_ifaces(
+    mut fd: AsyncFd<OwnedFd>,
+    kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
         match recv(&fd, &mut buf).await {
@@ -114,7 +121,7 @@ async fn watch_ifaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender) {
                 warn!(%err, "failed to watch interfaces, opening a new socket");
                 loop {
                     sleep(WATCH_RETRY).await;
-                    if events_tx.is_closed() {
+                    if kernel_event_tx.is_closed() {
                         return;
                     }
                     match open_route_socket() {
@@ -124,7 +131,10 @@ async fn watch_ifaces(mut fd: AsyncFd<OwnedFd>, events_tx: KernelEventSender) {
                 }
             }
         }
-        if !events_tx.send(KernelEvent::InterfacesChanged) {
+        if kernel_event_tx
+            .send(KernelEvent::InterfacesChanged)
+            .is_err()
+        {
             return;
         }
     }

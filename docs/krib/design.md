@@ -25,19 +25,20 @@ flowchart TD
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
   krib -->|"KribEvent: next hop states, interfaces"| bgp
-  watcher["kernel watcher"] -->|"KribOp: KernelEvent"| krib
+  watcher["kernel watcher"] -->|"KernelEvent: routes, interfaces"| krib
   krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
   kernel -->|"event socket: changes by others"| watcher
 ```
 
 | Channel | From | To | Carries |
 |---|---|---|---|
-| `KribOp` | BGP, gRPC, config task, kernel watcher | krib task | Everything krib is asked or told. One queue, handled in order. |
+| `KribOp` | BGP, gRPC, config task | krib task | Requests: best routes to install, next hops to track, routes to list. |
+| `KernelEvent` | kernel watcher | krib task | Changes to interfaces, others' routes and our next hop groups. |
 | `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
 | `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
 
-- The first three are unbounded, so sending never waits. Only a question waits,
+- The first four are unbounded, so sending never waits. Only a question waits,
   for its reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
   routing socket. On both, krib reads interfaces with `getifaddrs`.
@@ -50,7 +51,8 @@ for it, and the task writes the route to the kernel:
 
 ```mermaid
 flowchart TD
-  queue["KribOp queue"] --> routes
+  ops["KribOp"] --> routes
+  kernel_events["KernelEvent"] --> routes
   subgraph rib["Rib: decides what to write"]
     routes["route table: ours and the kernel's"] --> resolver["resolver: next hop to gateways"]
     resolver --> nhs["next hop table"]
@@ -234,6 +236,11 @@ krib follows every route in the main table, connected subnets included.
 interfaces change, after lost events, and when an event doesn't tell which of
 several routes with the same prefix and metric changed.
 
+A read of a big table is slow, and krib does nothing else meanwhile. So it first
+goes through all waiting events and then reads the routes once. Say three links
+change at once while the kernel has 500,000 of our routes: krib reads them once,
+not three times.
+
 It has to read them when interfaces change because the kernel changes IPv4
 routes without a message when a link goes down or loses its last IPv4 address.
 Say eth1 loses its address, and `192.168.2.1` was reached through it:
@@ -353,11 +360,13 @@ instead.
 
 krib repeats these steps:
 
-1. Read every message that is waiting: route changes from BGP, and events
-   from the kernel. They share one queue and are handled in the order they
-   came. Update the table.
-2. Resolve the next hops that those changes affect.
-3. Write one batch to the kernel, the first of these that has any:
+1. Handle every kernel event that is waiting, and read again what they don't
+   tell.
+2. Handle every request that is waiting, such as route changes from BGP. They
+   come after the events, so an answer about the kernel's routes or interfaces
+   is up to date.
+3. Resolve the next hops that those changes affect.
+4. Write one batch to the kernel, the first of these that has any:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
    2. Routes, up to 1000.
@@ -916,7 +925,7 @@ pub trait Kernel: Send + 'static {
     async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError>;
     async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError>;
     async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
+    fn subscribe(&mut self, kernel_event_tx: mpsc::UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
 }
 
 pub enum KernelEvent {

@@ -27,13 +27,14 @@ use libc::{
     RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTN_BLACKHOLE, RTN_PROHIBIT, RTN_UNICAST,
     RTN_UNREACHABLE, RTPROT_KERNEL, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE, RT_TABLE_MAIN,
 };
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::warn;
 
 use super::iface::{read_ifaces, InterfaceIndex, InterfaceInfo};
 use super::kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent,
-    KernelEventSender, NextHopGroupId, NextHopId, NextHopObject, Via, WATCH_RETRY,
+    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
+    NextHopId, NextHopObject, Via, WATCH_RETRY,
 };
 use super::linux_netlink::{
     align, encode_batch, io_error, nlmsgerr_result, parse_nlmsgs, parse_rtattrs, push_attr,
@@ -293,9 +294,12 @@ impl Kernel for LinuxKernel {
         read_ifaces().map_err(io_error)
     }
 
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
+    fn subscribe(
+        &mut self,
+        kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+    ) -> Result<(), KernelError> {
         let socket = open_event_socket(self.port_id.load(Ordering::Relaxed))?;
-        tokio::spawn(watch(socket, self.port_id.clone(), events_tx));
+        tokio::spawn(watch(socket, self.port_id.clone(), kernel_event_tx));
         Ok(())
     }
 }
@@ -334,7 +338,11 @@ fn open_event_socket(own: u32) -> Result<NetlinkSocket, KernelError> {
 /// Tells krib about each change to interfaces and each route change others
 /// make, until krib is gone. On `ENOBUFS` or a socket error, events were
 /// lost, so krib reads everything again.
-async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: KernelEventSender) {
+async fn watch(
+    mut socket: NetlinkSocket,
+    own: Arc<AtomicU32>,
+    kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+) {
     let mut filtered = own.load(Ordering::Relaxed);
     let mut buf = vec![0u8; RECV_BUF_LEN];
     loop {
@@ -355,7 +363,7 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
                 warn!(%err, "failed to watch the kernel, opening a new socket");
                 loop {
                     sleep(WATCH_RETRY).await;
-                    if events_tx.is_closed() {
+                    if kernel_event_tx.is_closed() {
                         return;
                     }
                     match open_event_socket(own.load(Ordering::Relaxed)) {
@@ -368,7 +376,7 @@ async fn watch(mut socket: NetlinkSocket, own: Arc<AtomicU32>, events_tx: Kernel
             }
         };
         for event in batch {
-            if !events_tx.send(event) {
+            if kernel_event_tx.send(event).is_err() {
                 return;
             }
         }

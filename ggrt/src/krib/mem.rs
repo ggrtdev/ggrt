@@ -20,10 +20,12 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::mpsc;
+
 use super::iface::InterfaceInfo;
 use super::kernel::{
-    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, KernelEventSender,
-    NextHopGroupId, NextHopId, NextHopObject, Via,
+    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
+    NextHopObject, Via,
 };
 use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
@@ -36,7 +38,7 @@ struct MemoryState {
     others: HashMap<(IpNetwork, u32), FibRoute>,
     errors: HashMap<IpNetwork, KernelError>,
     ifaces: Vec<InterfaceInfo>,
-    subscribers: Vec<KernelEventSender>,
+    subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
     /// Our next hops and groups. None if not supported.
     nh_objects: Option<MemoryNextHops>,
     /// Ids of other programs' next hops and groups.
@@ -258,7 +260,7 @@ impl MemoryState {
 
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
-            .retain(|events_tx| events_tx.send(event.clone()));
+            .retain(|kernel_event_tx| kernel_event_tx.send(event.clone()).is_ok());
     }
 
     /// Fails if another next hop or group has the id.
@@ -457,8 +459,11 @@ impl Kernel for MemoryKernel {
         Ok(self.lock().ifaces.clone())
     }
 
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError> {
-        self.lock().subscribers.push(events_tx);
+    fn subscribe(
+        &mut self,
+        kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+    ) -> Result<(), KernelError> {
+        self.lock().subscribers.push(kernel_event_tx);
         Ok(())
     }
 }

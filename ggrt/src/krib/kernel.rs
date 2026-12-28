@@ -22,10 +22,10 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use tokio::sync::mpsc::WeakUnboundedSender;
+use tokio::sync::mpsc;
 
 use super::iface::{InterfaceIndex, InterfaceInfo};
-use super::{KernelNextHop, KernelNextHops, KernelRoute, KribOp, Weight};
+use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
 use crate::net::IpNetwork;
 
 /// Wait before opening a new watch socket after an error.
@@ -52,28 +52,6 @@ pub enum KernelEvent {
     /// Another process changed or deleted next hop groups of ours. Read them
     /// again.
     NextHopGroupsChanged,
-}
-
-/// Sends kernel events to krib, in the same queue as its clients' ops. Doesn't
-/// keep krib running once every client is gone.
-#[derive(Debug, Clone)]
-pub struct KernelEventSender(WeakUnboundedSender<KribOp>);
-
-impl KernelEventSender {
-    pub(super) fn new(ops_tx: WeakUnboundedSender<KribOp>) -> Self {
-        KernelEventSender(ops_tx)
-    }
-
-    /// Returns false if krib has stopped.
-    pub fn send(&self, event: KernelEvent) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|ops_tx| ops_tx.send(KribOp::KernelEvent(event)).is_ok())
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.0.upgrade().is_none_or(|ops_tx| ops_tx.is_closed())
-    }
 }
 
 /// A gateway on an interface, e.g. `via 192.0.2.1 dev eth0`. For a directly
@@ -347,7 +325,10 @@ pub trait Kernel: Send + 'static {
     /// Every interface and its addresses.
     fn ifaces(&mut self) -> impl Future<Output = Result<Vec<InterfaceInfo>, KernelError>> + Send;
 
-    /// Sends `events` each change in the kernel, until krib is gone: to
-    /// interfaces, and to routes others make.
-    fn subscribe(&mut self, events_tx: KernelEventSender) -> Result<(), KernelError>;
+    /// Sends each change in the kernel until krib is gone: to interfaces, and to
+    /// routes others make.
+    fn subscribe(
+        &mut self,
+        kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
+    ) -> Result<(), KernelError>;
 }
