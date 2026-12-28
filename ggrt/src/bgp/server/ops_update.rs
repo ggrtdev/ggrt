@@ -14,7 +14,8 @@
 
 //! Routes received from a peer: checks, import policy and prefix limits.
 
-use super::{AdminState, BgpServer, BmpOp};
+use super::krib::Krib;
+use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
@@ -83,8 +84,8 @@ fn check_first_as(path: &Path, peer_asn: Asn, peer_ip: IpAddr) -> bool {
     true
 }
 
-/// Checks and edits applied to a peer's announcements before import policy.
-struct IngressChecks {
+/// What we need to know about a peer to import its routes.
+struct PeerImportContext {
     peer_ip: IpAddr,
     peer_asn: Asn,
     local_asn: Asn,
@@ -94,26 +95,45 @@ struct IngressChecks {
     enforce_first_as: bool,
 }
 
-impl IngressChecks {
+impl PeerImportContext {
     fn is_ebgp(&self) -> bool {
         SessionType::new(self.local_asn, self.peer_asn) == SessionType::Ebgp
     }
 
-    /// Treat-as-withdraw routes that fail a check.
-    fn withdraw_invalid(&self, routes: &mut [PendingRoute]) {
+    fn is_invalid(&self, path: &Path) -> bool {
         let is_ebgp = self.is_ebgp();
-        withdraw_invalid_routes(routes, |path| {
-            (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
-                || is_nh_local(path, self.local_addr)
-                || has_as_path_loop(path, self.local_asn)
-                || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
-        });
+        (is_ebgp && self.enforce_first_as && !check_first_as(path, self.peer_asn, self.peer_ip))
+            || is_nh_local(path, self.local_addr)
+            || has_as_path_loop(path, self.local_asn)
+            || (!is_ebgp && has_route_reflector_loop(path, self.local_bgp_id, self.cluster_id))
     }
 
-    /// eBGP attribute scrubbing.
-    fn scrub(&self, routes: &mut [PendingRoute]) {
-        if self.is_ebgp() {
-            scrub_ebgp_pending_routes(routes);
+    /// If the peer is eBGP, drop the attributes that are only for iBGP, and set
+    /// LOCAL_PREF to 0 for GRACEFUL_SHUTDOWN (RFC 4456, RFC 8097, RFC 8326).
+    fn apply_rules(&self, path: &mut Arc<Path>) {
+        if !self.is_ebgp() {
+            return;
+        }
+        let attrs = &path.attrs;
+        let graceful_shutdown = attrs.communities.contains(&comm::GRACEFUL_SHUTDOWN);
+        let needs_change = attrs.originator_id.is_some()
+            || !attrs.cluster_list.is_empty()
+            || attrs
+                .extended_communities
+                .iter()
+                .any(|ec| is_rpki_state_comm(*ec))
+            || (graceful_shutdown && attrs.local_pref != Some(0));
+        if needs_change {
+            Arc::make_mut(path).update_attrs(|attrs| {
+                attrs.originator_id = None;
+                attrs.cluster_list.clear();
+                attrs
+                    .extended_communities
+                    .retain(|ec| !is_rpki_state_comm(*ec));
+                if graceful_shutdown {
+                    attrs.local_pref = Some(0);
+                }
+            });
         }
     }
 }
@@ -133,36 +153,6 @@ fn withdraw_invalid_routes(routes: &mut [PendingRoute], is_invalid: impl Fn(&Pat
         if invalid {
             *route =
                 PendingRoute::Withdraw((route_path.key.clone(), route_path.path.remote_path_id));
-        }
-    }
-}
-
-/// RFC 4456/8097/8326: Scrub non-transitive attrs and apply GRACEFUL_SHUTDOWN.
-fn scrub_ebgp_pending_routes(routes: &mut [PendingRoute]) {
-    for route in routes {
-        let PendingRoute::Announce(route_path) = route else {
-            continue;
-        };
-        let attrs = &route_path.path.attrs;
-        let graceful_shutdown = attrs.communities.contains(&comm::GRACEFUL_SHUTDOWN);
-        let scrub = attrs.originator_id.is_some()
-            || !attrs.cluster_list.is_empty()
-            || attrs
-                .extended_communities
-                .iter()
-                .any(|ec| is_rpki_state_comm(*ec))
-            || (graceful_shutdown && attrs.local_pref != Some(0));
-        if scrub {
-            Arc::make_mut(&mut route_path.path).update_attrs(|attrs| {
-                attrs.originator_id = None;
-                attrs.cluster_list.clear();
-                attrs
-                    .extended_communities
-                    .retain(|ec| !is_rpki_state_comm(*ec));
-                if graceful_shutdown {
-                    attrs.local_pref = Some(0);
-                }
-            });
         }
     }
 }
@@ -227,6 +217,26 @@ fn apply_import(
         path.update_attrs(|attrs| attrs.local_pref = Some(DEFAULT_LOCAL_PREF));
     }
     accepted
+}
+
+/// Import policy, LLGR and the next hop check for a path we already have.
+fn reimport_path(
+    peer: &PeerInfo,
+    vrp_table: &VrpTable,
+    krib: &Krib,
+    local_asn: Asn,
+    route_key: &RouteKey,
+    path: &mut Path,
+) -> ImportDecision {
+    if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
+        return ImportDecision::Reject;
+    }
+    // RFC 9494 Section 4.2
+    let in_llgr = path.stale && peer.llgr_timers.contains(&route_key.afi_safi());
+    if in_llgr && !filter_and_mark_llgr_stale(path) {
+        return ImportDecision::Reject;
+    }
+    krib.import_decision(peer.last_iface, route_key, path)
 }
 
 impl BgpServer {
@@ -294,7 +304,7 @@ impl BgpServer {
         peer_ip: IpAddr,
         mut routes: Vec<PendingRoute>,
     ) {
-        let Some(checks) = self.ingress_checks(peer_ip) else {
+        let Some(ctx) = self.import_context(peer_ip) else {
             return;
         };
         let Some(peer) = self.peers.get(&peer_ip) else {
@@ -316,9 +326,9 @@ impl BgpServer {
         let max_prefix = self.max_prefix_settings(peer_ip, &routes);
         // Treat-as-withdraw routes that fail a check, so they neither stay in
         // adj-rib-in nor count toward max-prefix
-        checks.withdraw_invalid(&mut routes);
+        withdraw_invalid_routes(&mut routes, |path| ctx.is_invalid(path));
 
-        let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &checks, &max_prefix);
+        let (delta, over_limit) = self.import_update(peer_ip, &mut routes, &ctx, &max_prefix);
         // Before max-prefix: closing the session only withdraws routes that are
         // still in the Loc-RIB
         self.apply_delta(delta).await;
@@ -385,14 +395,14 @@ impl BgpServer {
     }
 
     /// Store routes in adj-rib-in in arrival order (RFC 4271 Section 3.2:
-    /// "unprocessed"), scrub eBGP attributes, then apply import policy and
-    /// the next hop check. Routes that are rejected stay in adj-rib-in only.
+    /// "unprocessed"), then apply the eBGP rules, import policy and the next
+    /// hop check. Routes that are rejected stay in adj-rib-in only.
     /// Returns the delta and the families over their limit.
     fn import_update(
         &mut self,
         peer_ip: IpAddr,
         routes: &mut Vec<PendingRoute>,
-        checks: &IngressChecks,
+        ctx: &PeerImportContext,
         max_prefix: &HashMap<AfiSafi, MaxPrefixSetting>,
     ) -> (RouteDelta, HashSet<AfiSafi>) {
         let limits: HashMap<AfiSafi, usize> = max_prefix
@@ -411,7 +421,13 @@ impl BgpServer {
             peer_ip,
             routes,
             &limits,
-            |routes| checks.scrub(routes),
+            |routes| {
+                for route in routes {
+                    if let PendingRoute::Announce(route_path) = route {
+                        ctx.apply_rules(&mut route_path.path);
+                    }
+                }
+            },
             |route_key, path| {
                 if !apply_import(vrp_table, local_asn, &peer.import_policies, route_key, path) {
                     return ImportDecision::Reject;
@@ -455,65 +471,56 @@ impl BgpServer {
         }
     }
 
-    /// Re-run import policy and the next hop check on one peer's adj-rib-in,
-    /// on the routes at `keys` or on all of them. Stale paths of families in
-    /// the LLGR phase get the LLGR treatment again (RFC 9494 Section 4.2).
+    /// Run import again on the routes we have from `peer_ips`: only those at
+    /// `keys`, or all of them if None.
     pub(super) fn reapply_import_policy(
         &mut self,
-        peer_ip: IpAddr,
+        peer_ips: &[IpAddr],
         keys: Option<&[RouteKey]>,
     ) -> RouteDelta {
+        // A peer that never had a session has no context, and no routes.
+        let contexts: HashMap<IpAddr, PeerImportContext> = peer_ips
+            .iter()
+            .filter_map(|peer_ip| Some((*peer_ip, self.import_context(*peer_ip)?)))
+            .collect();
         let local_asn = self.config.asn;
+        let peers = &self.peers;
         let vrp_table = &self.vrp_table;
         let krib = &self.krib;
-        let iface = self.session_iface(peer_ip);
-        let Some(peer) = self.peers.get(&peer_ip) else {
-            return RouteDelta::new();
-        };
-        // No session yet, so no routes.
-        let Some(checks) = self.ingress_checks(peer_ip) else {
-            return RouteDelta::new();
-        };
-        let import_policies = &peer.import_policies;
-        let llgr_families: HashSet<AfiSafi> = peer.llgr_timers.keys().into_iter().collect();
         // adj-rib-in holds paths as received: repeat the UPDATE-time checks.
-        self.rib.reimport(
-            peer_ip,
-            keys,
-            |routes| {
-                checks.withdraw_invalid(routes);
-                checks.scrub(routes);
-            },
-            |route_key, path| {
-                if !apply_import(vrp_table, local_asn, import_policies, route_key, path) {
+        self.rib
+            .reimport(peer_ips, keys, |peer_ip, route_key, path| {
+                let (Some(ctx), Some(peer)) = (contexts.get(&peer_ip), peers.get(&peer_ip)) else {
+                    return ImportDecision::Reject;
+                };
+                if ctx.is_invalid(path) {
                     return ImportDecision::Reject;
                 }
-                let in_llgr = path.stale && llgr_families.contains(&route_key.afi_safi());
-                if in_llgr && !filter_and_mark_llgr_stale(path) {
-                    return ImportDecision::Reject;
-                }
-                krib.import_decision(iface, route_key, path)
-            },
-        )
+                ctx.apply_rules(path);
+                reimport_path(
+                    peer,
+                    vrp_table,
+                    krib,
+                    local_asn,
+                    route_key,
+                    Arc::make_mut(path),
+                )
+            })
     }
 
     /// Re-run import policy on every peer's adj-rib-in, on the routes at
     /// `keys` or on all of them.
     pub(super) fn reevaluate_routes(&mut self, keys: Option<&[RouteKey]>) -> RouteDelta {
         let peer_ips: Vec<IpAddr> = self.peers.keys().copied().collect();
-        let mut delta = RouteDelta::new();
-        for peer_ip in peer_ips {
-            delta.extend(self.reapply_import_policy(peer_ip, keys));
-        }
-        delta
+        self.reapply_import_policy(&peer_ips, keys)
     }
 
-    /// UPDATE-time checks for the peer's last established session, None if
+    /// Context for the peer's last established session, None if
     /// it never had one.
-    fn ingress_checks(&self, peer_ip: IpAddr) -> Option<IngressChecks> {
+    fn import_context(&self, peer_ip: IpAddr) -> Option<PeerImportContext> {
         let session = self.peers.get(&peer_ip)?.last_session?;
         let peer_cfg = self.config.find_peer(peer_ip).cloned().unwrap_or_default();
-        Some(IngressChecks {
+        Some(PeerImportContext {
             peer_ip,
             peer_asn: session.asn,
             local_asn: self.config.asn,
@@ -531,9 +538,9 @@ mod tests {
     use crate::bgp::server::test_helpers::{announce, peer_ip};
 
     #[test]
-    fn test_withdraw_invalid() {
+    fn test_withdraw_invalid_routes() {
         // The announced path has AS_PATH 100 200 and next hop 192.0.2.1.
-        let checks = |local_asn, peer_asn| IngressChecks {
+        let ctx = |local_asn, peer_asn| PeerImportContext {
             peer_ip: peer_ip(),
             peer_asn,
             local_asn,
@@ -547,68 +554,68 @@ mod tests {
             |attrs| attrs.originator_id = Some(Ipv4Addr::new(1, 1, 1, 1));
         let own_cluster: fn(&mut PathAttrs) =
             |attrs| attrs.cluster_list.push(Ipv4Addr::new(2, 2, 2, 2));
-        let own_addr = IngressChecks {
+        let own_addr = PeerImportContext {
             local_addr: Some("192.0.2.1".parse().unwrap()),
-            ..checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap())
+            ..ctx(Asn::new(65000).unwrap(), Asn::new(100).unwrap())
         };
-        let any_first_as = IngressChecks {
+        let any_first_as = PeerImportContext {
             enforce_first_as: false,
-            ..checks(Asn::new(65000).unwrap(), Asn::new(300).unwrap())
+            ..ctx(Asn::new(65000).unwrap(), Asn::new(300).unwrap())
         };
 
-        // (name, checks, change to the path, whether it is withdrawn)
+        // (name, ctx, change to the path, whether it is withdrawn)
         let cases = [
             (
                 "valid eBGP",
-                checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
                 no_change,
                 false,
             ),
             (
                 "wrong first AS",
-                checks(Asn::new(65000).unwrap(), Asn::new(300).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(300).unwrap()),
                 no_change,
                 true,
             ),
             ("first AS not enforced", any_first_as, no_change, false),
             (
                 "our AS in the path",
-                checks(Asn::new(200).unwrap(), Asn::new(100).unwrap()),
+                ctx(Asn::new(200).unwrap(), Asn::new(100).unwrap()),
                 no_change,
                 true,
             ),
             ("our address as next hop", own_addr, no_change, true),
             (
                 "valid iBGP",
-                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
                 no_change,
                 false,
             ),
             (
                 "our originator ID",
-                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
                 own_originator,
                 true,
             ),
             (
                 "our cluster ID",
-                checks(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(65000).unwrap()),
                 own_cluster,
                 true,
             ),
             (
                 "eBGP originator ID",
-                checks(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
+                ctx(Asn::new(65000).unwrap(), Asn::new(100).unwrap()),
                 own_originator,
                 false,
             ),
         ];
-        for (name, checks, change, withdrawn) in cases {
+        for (name, ctx, change, withdrawn) in cases {
             let mut routes = [announce("10.1.0.0/24")];
             if let PendingRoute::Announce(route_path) = &mut routes[0] {
                 Arc::make_mut(&mut route_path.path).update_attrs(change);
             }
-            checks.withdraw_invalid(&mut routes);
+            withdraw_invalid_routes(&mut routes, |path| ctx.is_invalid(path));
             let is_withdrawn = matches!(routes[0], PendingRoute::Withdraw(_));
             assert_eq!(is_withdrawn, withdrawn, "{name}");
         }

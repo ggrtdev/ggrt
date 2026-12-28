@@ -205,7 +205,11 @@ flowchart LR
   loc -->|only what changed| rest["krib and peers"]
 ```
 
-We also use it to:
+One change can affect the paths of several peers. If A and B both announce
+10.0.0.0/24 and a new VRP covers it, we import both paths first, then send the
+result to krib and to each peer once.
+
+We also use the Adj-RIB-In to:
 
 - show what a peer sent (`ggsh`), and send it to a new BMP collector.
 - remember which routes are stale during a
