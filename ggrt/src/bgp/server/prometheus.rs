@@ -72,7 +72,7 @@ impl BgpServer {
             header_timeout: Duration::from_secs(config.idle_timeout),
             max_age: Duration::from_secs(config.max_connection_age),
         };
-        let task = tokio::spawn(run_listener(addr, limits, self.server_op_tx.clone()));
+        let task = tokio::spawn(run_listener(addr, limits, self.server_ops.tx.clone()));
         self.prometheus_listener = Some((config, task));
         info!(%addr, "prometheus endpoint configured");
     }

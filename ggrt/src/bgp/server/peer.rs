@@ -245,7 +245,7 @@ impl BgpServer {
         let peer = Peer::new(
             peer_ip,
             peer_op_rx,
-            PeerEventSender::new(task_id, self.peer_event_tx.clone()),
+            PeerEventSender::new(task_id, self.peer_events.tx.clone()),
             local_config,
             self.restart_mgr.preserved_afi_safis(),
             config,
@@ -515,7 +515,7 @@ mod tests {
             server.spawn_and_start_peer(peer_ip(), config.clone());
 
             let task_id = server.peers[&peer_ip()].task_id;
-            let peer_event_tx = PeerEventSender::new(task_id, server.peer_event_tx.clone());
+            let peer_event_tx = PeerEventSender::new(task_id, server.peer_events.tx.clone());
             peer_event_tx.send(PeerEventBody::HandshakeComplete {
                 asn: Asn::new(65000).unwrap(),
             });
@@ -542,7 +542,7 @@ mod tests {
                 server.spawn_and_start_peer(peer_ip(), config);
             }
 
-            while let Ok(event) = server.peer_event_rx.try_recv() {
+            while let Ok(event) = server.peer_events.rx.try_recv() {
                 server.handle_peer_event(event).await;
             }
 

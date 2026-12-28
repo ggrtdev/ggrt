@@ -152,6 +152,32 @@ pub enum PolicyDirection {
     Export,
 }
 
+/// Both ends of a bounded channel.
+struct BoundedChannel<T> {
+    tx: mpsc::Sender<T>,
+    rx: mpsc::Receiver<T>,
+}
+
+impl<T> BoundedChannel<T> {
+    fn new(capacity: usize) -> Self {
+        let (tx, rx) = mpsc::channel(capacity);
+        Self { tx, rx }
+    }
+}
+
+/// Both ends of an unbounded channel.
+struct UnboundedChannel<T> {
+    tx: mpsc::UnboundedSender<T>,
+    rx: mpsc::UnboundedReceiver<T>,
+}
+
+impl<T> UnboundedChannel<T> {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self { tx, rx }
+    }
+}
+
 pub struct BgpServer {
     pub(crate) peers: HashMap<IpAddr, PeerInfo>,
     /// BGP's RIB: every Adj-RIB-In, the Loc-RIB and every Adj-RIB-Out.
@@ -161,14 +187,10 @@ pub struct BgpServer {
     local_bgp_id: u32,
     pub(crate) local_addr: IpAddr,
     pub(crate) local_port: u16,
-    mgmt_op_tx: mpsc::Sender<MgmtOp>,
-    mgmt_op_rx: mpsc::Receiver<MgmtOp>,
-    pub(crate) server_op_tx: mpsc::UnboundedSender<ServerOp>,
-    server_op_rx: mpsc::UnboundedReceiver<ServerOp>,
-    peer_event_tx: mpsc::UnboundedSender<PeerEvent>,
-    peer_event_rx: mpsc::UnboundedReceiver<PeerEvent>,
-    rpki_event_tx: mpsc::UnboundedSender<RpkiEvent>,
-    rpki_event_rx: mpsc::UnboundedReceiver<RpkiEvent>,
+    mgmt_ops: BoundedChannel<MgmtOp>,
+    server_ops: UnboundedChannel<ServerOp>,
+    peer_events: UnboundedChannel<PeerEvent>,
+    rpki_events: UnboundedChannel<RpkiEvent>,
     /// Number of the last peer task spawned.
     last_peer_task_num: u64,
     pub(crate) bmp_tasks: HashMap<SocketAddr, BmpTaskInfo>,
@@ -238,11 +260,6 @@ impl BgpServer {
         })?;
         let local_addr = sock_addr.ip();
 
-        let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(100);
-        let (server_op_tx, server_op_rx) = mpsc::unbounded_channel();
-        let (peer_event_tx, peer_event_rx) = mpsc::unbounded_channel();
-        let (rpki_event_tx, rpki_event_rx) = mpsc::unbounded_channel();
-
         let telemetry = Telemetry::new(config.router_id.to_string());
         telemetry.set_sink(build_telemetry_sink(&config));
 
@@ -257,14 +274,10 @@ impl BgpServer {
             local_bgp_id,
             local_addr,
             local_port: sock_addr.port(),
-            mgmt_op_tx,
-            mgmt_op_rx,
-            server_op_tx,
-            server_op_rx,
-            peer_event_tx,
-            peer_event_rx,
-            rpki_event_tx,
-            rpki_event_rx,
+            mgmt_ops: BoundedChannel::new(100),
+            server_ops: UnboundedChannel::new(),
+            peer_events: UnboundedChannel::new(),
+            rpki_events: UnboundedChannel::new(),
             last_peer_task_num: 0,
             bmp_tasks: HashMap::new(),
             rpki_op_tx: None,
@@ -280,7 +293,7 @@ impl BgpServer {
 
     /// A handle for managing this server once it runs.
     pub fn handle(&self) -> Server {
-        Server::new(self.mgmt_op_tx.clone())
+        Server::new(self.mgmt_ops.tx.clone())
     }
 
     /// Uses this krib. Without one, the server starts its own, which
@@ -337,7 +350,7 @@ impl BgpServer {
         // Swap out the server's own sender so only handles keep the
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
-        drop(mem::replace(&mut self.mgmt_op_tx, unused_tx));
+        drop(mem::replace(&mut self.mgmt_ops.tx, unused_tx));
         tokio::spawn(ServerThread::spawn(self.serve(listener)).wait());
         Ok(bgp)
     }
@@ -400,7 +413,7 @@ impl BgpServer {
                 }
 
                 // Handle management requests. All handles gone means shut down.
-                op = self.mgmt_op_rx.recv() => match op {
+                op = self.mgmt_ops.rx.recv() => match op {
                     Some(MgmtOp::Shutdown { response }) => {
                         self.shutdown().await;
                         let _ = response.send(Ok(()));
@@ -413,15 +426,15 @@ impl BgpServer {
                     }
                 },
 
-                Some(event) = self.peer_event_rx.recv() => {
+                Some(event) = self.peer_events.rx.recv() => {
                     self.handle_peer_event(event).await;
                 }
 
-                Some(event) = self.rpki_event_rx.recv() => {
+                Some(event) = self.rpki_events.rx.recv() => {
                     self.handle_rpki_event(event).await;
                 }
 
-                Some(op) = self.server_op_rx.recv() => {
+                Some(op) = self.server_ops.rx.recv() => {
                     self.handle_server_op(op).await;
                 }
 

@@ -176,7 +176,7 @@ impl BgpServer {
 
     fn spawn_rtr_manager(&mut self) -> mpsc::UnboundedSender<RpkiOp> {
         let (rpki_op_tx, rpki_op_rx) = mpsc::unbounded_channel();
-        let manager = RtrManager::new(rpki_op_rx, self.rpki_event_tx.clone());
+        let manager = RtrManager::new(rpki_op_rx, self.rpki_events.tx.clone());
 
         tokio::spawn(async move {
             manager.run().await;

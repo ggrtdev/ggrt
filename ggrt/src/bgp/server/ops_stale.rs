@@ -92,7 +92,7 @@ impl BgpServer {
                     afi_safi,
                     llst.get().into(),
                     PeerEventBody::LlgrTimerExpired { afi_safi },
-                    PeerEventSender::new(peer_info.task_id, self.peer_event_tx.clone()),
+                    PeerEventSender::new(peer_info.task_id, self.peer_events.tx.clone()),
                 );
             }
         }
@@ -235,7 +235,7 @@ impl BgpServer {
                     afi_safi,
                     ttl,
                     PeerEventBody::EnhancedRrStaleTimerExpired { afi_safi },
-                    PeerEventSender::new(peer_info.task_id, self.peer_event_tx.clone()),
+                    PeerEventSender::new(peer_info.task_id, self.peer_events.tx.clone()),
                 );
             }
         }

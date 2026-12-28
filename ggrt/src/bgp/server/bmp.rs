@@ -201,7 +201,7 @@ impl BgpServer {
             addr,
             destination,
             bmp_op_rx,
-            self.server_op_tx.clone(),
+            self.server_ops.tx.clone(),
             statistics_timeout,
         );
 
