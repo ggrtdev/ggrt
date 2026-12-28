@@ -135,14 +135,69 @@ Sampled on the server timer every 60 seconds.
 | `ProcessMemoryBytes` | Resident set size | Bytes | |
 | `MessagesReceivedTotal` | Cumulative messages received | Count | Peer, MessageType |
 | `MessagesSentTotal` | Cumulative messages sent | Count | Peer, MessageType |
-| `KribRoutesInstalled` | Routes we have in the kernel, with `service krib` | Count | |
-| `KribInstallFailuresTotal` | Cumulative failed route installs, with `service krib` | Count | Reason |
-
-`KribInstallFailuresTotal` `Reason` values: `Unreachable` (the kernel
-can't reach the gateway, e.g. its interface just went down), `Permission`,
-`Unsupported` (the OS can't install routes) and `Io` (any other kernel
-error), lowercase as Prometheus label values. A route whose next hop can't
-be resolved isn't tried, so it doesn't count.
 
 `MessageType` values: `Open`, `Keepalive`, `Update`, `Notification`,
 `RouteRefresh` (lowercase `open`, `keepalive`, ... as Prometheus label values).
+
+## krib metrics
+
+Emitted with `service krib`, also every 60 seconds. Counters and durations
+start at zero when the daemon starts.
+
+| Metric | Value | Unit | Dimensions |
+|---|---|---|---|
+| `KribRouteCount` | Our routes | Count | State, Family |
+| `KribNextHopCount` | Next hops in use | Count | State |
+| `KribWriteFailuresTotal` | Cumulative writes that the kernel refused | Count | Op, Reason |
+| `KribRouteWritesTotal` | Cumulative routes added, replaced or deleted | Count | Op |
+| `KribConvergenceMilliseconds` | From the first change until nothing is left to write to the kernel | Milliseconds | |
+| `KribOpWaitMilliseconds` | How long a request to krib waited until krib handled it | Milliseconds | |
+| `KribKernelWriteMilliseconds` | One batch of up to 1000 routes or next hop groups | Milliseconds | Op |
+| `KribKernelReadMilliseconds` | One read of everything of that type. krib does nothing else meanwhile | Milliseconds | Type |
+
+If changes keep coming before krib has written the earlier ones, they count
+as one convergence.
+
+`Family` is `Ipv4` or `Ipv6`. Prometheus label values are in snake_case:
+`AddRoute` becomes `add_route`.
+
+`State` of a route:
+
+| State | Meaning |
+|---|---|
+| `Installed` | The kernel has it. |
+| `Pending` | Not written yet, or about to change. |
+| `Unreachable` | None of its next hops can be reached. |
+| `Blackhole` | The route to its next hop is a blackhole. |
+| `Failed` | The kernel refused it. |
+| `Stale` | Left in the kernel from before a restart, and BGP hasn't sent all its routes yet. |
+| `Skipped` | Not installed, as one of our interfaces is on this subnet. |
+
+`State` of a next hop is `Reachable`, `Unreachable`, `Blackhole`, `Loop` (the
+routes to it need each other) or `Pending` (not looked up yet).
+
+`Op` values: `AddRoute` (also replaces one), `DeleteRoute`,
+`WriteNextHopGroup` and `DeleteNextHopGroup`. If the kernel refuses a next hop
+group, each route that uses it counts as a failed `AddRoute` too.
+
+`Reason` values: `Unreachable` (the kernel can't reach the gateway, e.g. its
+interface just went down), `Exists`, `NotFound`, `Permission`, `Unsupported`
+(the OS can't install routes) and `Io` (any other kernel error). A route whose
+next hop can't be resolved isn't tried, so it doesn't count.
+
+`Type` values: `Interfaces`, `Routes` and `NextHopGroups`.
+
+### Durations
+
+In Prometheus, the `Milliseconds` metrics of krib are histograms, with buckets
+from 0.1 ms to 30 s. This is the time within which 99% of the changes of the
+last 10 minutes were in the kernel:
+
+```
+histogram_quantile(0.99, rate(bgpgg_krib_convergence_milliseconds_bucket[10m]))
+```
+
+JSON and CloudWatch EMF have no buckets. They get two cumulative counters per
+duration, e.g. `KribConvergenceMillisecondsSum` and
+`KribConvergenceMillisecondsCount`. The increase of the first divided by the
+increase of the second is the average.

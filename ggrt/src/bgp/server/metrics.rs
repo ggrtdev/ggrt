@@ -21,8 +21,9 @@ use crate::bgp::metrics;
 use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
 use crate::bgp::table::{AdjRibOut, PerFamily};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
-use crate::krib::KribClient;
-use crate::telemetry::{Telemetry, Unit};
+use crate::krib::{KribClient, KribStats};
+use crate::telemetry::{Histogram, Telemetry, Unit, Value};
+use std::fmt::Display;
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -298,27 +299,112 @@ pub(crate) async fn emit_message_counter_metrics(
     }
 }
 
-/// Emit krib's counts, with `service krib`. Runs on a spawned task: krib
+/// Emit krib's metrics, with `service krib`. Runs on a spawned task: krib
 /// answers from its own task.
 pub(crate) async fn emit_krib_metrics(telemetry: Telemetry, krib: KribClient) {
-    let Some(stats) = krib.stats().await else {
+    let Some(KribStats {
+        routes,
+        nhs,
+        counters,
+    }) = krib.stats().await
+    else {
         return;
     };
-    telemetry.metric(
-        metrics::KRIB_ROUTES_INSTALLED,
-        stats.routes_installed,
-        Unit::Count,
-        &[],
-        &[],
-        &[],
-    );
-    for (reason, count) in stats.install_failures {
+    for ((family, state), count) in &routes {
         telemetry.metric(
-            metrics::KRIB_INSTALL_FAILURES_TOTAL,
-            count,
+            metrics::KRIB_ROUTE_COUNT,
+            *count,
             Unit::Count,
-            &[("Reason", &reason)],
-            &[&["Reason"]],
+            &[("State", state), ("Family", &family.name())],
+            &[&["State", "Family"]],
+            &[],
+        );
+    }
+    for (state, count) in &nhs {
+        telemetry.metric(
+            metrics::KRIB_NEXT_HOP_COUNT,
+            *count,
+            Unit::Count,
+            &[("State", state)],
+            &[&["State"]],
+            &[],
+        );
+    }
+    for ((op, reason), count) in &counters.write_failures {
+        telemetry.metric(
+            metrics::KRIB_WRITE_FAILURES_TOTAL,
+            *count,
+            Unit::Count,
+            &[("Op", &op.name()), ("Reason", reason)],
+            &[&["Op", "Reason"]],
+            &[],
+        );
+    }
+    for (op, count) in &counters.route_writes {
+        telemetry.metric(
+            metrics::KRIB_ROUTE_WRITES_TOTAL,
+            *count,
+            Unit::Count,
+            &[("Op", &op.name())],
+            &[&["Op"]],
+            &[],
+        );
+    }
+    emit_histogram(
+        &telemetry,
+        metrics::KRIB_CONVERGENCE_MILLISECONDS,
+        None,
+        &counters.convergence,
+    );
+    emit_histogram(
+        &telemetry,
+        metrics::KRIB_OP_WAIT_MILLISECONDS,
+        None,
+        &counters.op_wait,
+    );
+    for (op, histogram) in &counters.kernel_writes {
+        emit_histogram(
+            &telemetry,
+            metrics::KRIB_KERNEL_WRITE_MILLISECONDS,
+            Some(("Op", op.name())),
+            histogram,
+        );
+    }
+    for (read_type, histogram) in &counters.kernel_reads {
+        emit_histogram(
+            &telemetry,
+            metrics::KRIB_KERNEL_READ_MILLISECONDS,
+            Some(("Type", read_type.name())),
+            histogram,
+        );
+    }
+}
+
+/// Emit a histogram's sum and count. Push sinks have no buckets.
+fn emit_histogram(
+    telemetry: &Telemetry,
+    name: &str,
+    dimension: Option<(&str, &str)>,
+    histogram: &Histogram,
+) {
+    let dimensions: Vec<(&str, &dyn Display)> = dimension
+        .iter()
+        .map(|(key, value)| (*key, value as &dyn Display))
+        .collect();
+    let keys: Vec<&str> = dimension.iter().map(|(key, _)| *key).collect();
+    let sets: &[&[&str]] = if keys.is_empty() { &[] } else { &[&keys] };
+    let sum = Value::from(histogram.sum_ms());
+    let count = Value::from(histogram.count());
+    for (suffix, value, unit) in [
+        ("Sum", sum, Unit::Milliseconds),
+        ("Count", count, Unit::Count),
+    ] {
+        telemetry.metric(
+            &format!("{name}{suffix}"),
+            value,
+            unit,
+            &dimensions,
+            sets,
             &[],
         );
     }
@@ -340,14 +426,16 @@ fn process_rss_bytes() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_message_counter_metrics, PeerMetricsSnapshot};
+    use super::{emit_krib_metrics, emit_message_counter_metrics, PeerMetricsSnapshot};
     use crate::bgp::metrics;
     use crate::bgp::peer::{BgpState, PeerOp, PeerStatistics};
     use crate::bgp::server::test_helpers::peer_task_id;
     use crate::bgp::server::{BgpServer, PeerInfo};
     use crate::conf::bgp::{Asn, BgpConfig};
     use crate::conf::testutil::TempDir;
+    use crate::krib::{self, MemoryKernel, RouteInstall};
     use crate::telemetry::{CaptureSink, Telemetry, Value};
+    use std::collections::BTreeSet;
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
@@ -477,5 +565,42 @@ mod tests {
         // All five types emitted per direction.
         assert_eq!(capture.find(metrics::MESSAGES_RECEIVED_TOTAL, &[]).len(), 5);
         assert_eq!(capture.find(metrics::MESSAGES_SENT_TOTAL, &[]).len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_emit_krib_metrics() {
+        let install = RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+        };
+        // (installs, names emitted)
+        let cases = [
+            (RouteInstall::Off, vec![]),
+            (
+                install,
+                vec![
+                    "KribConvergenceMillisecondsCount",
+                    "KribConvergenceMillisecondsSum",
+                    "KribKernelReadMillisecondsCount",
+                    "KribKernelReadMillisecondsSum",
+                    "KribNextHopCount",
+                    "KribOpWaitMillisecondsCount",
+                    "KribOpWaitMillisecondsSum",
+                    "KribRouteCount",
+                ],
+            ),
+        ];
+        for (route_install, expected) in cases {
+            let krib = krib::start(MemoryKernel::new(), route_install)
+                .await
+                .unwrap();
+            let capture = Arc::new(CaptureSink::new());
+            let telemetry = Telemetry::new("1.1.1.1");
+            telemetry.set_sink(Some(capture.clone()));
+            emit_krib_metrics(telemetry, krib).await;
+            let records = capture.records();
+            let names: BTreeSet<&str> = records.iter().map(|record| &*record.name).collect();
+            assert_eq!(Vec::from_iter(names), expected, "{:?}", route_install);
+        }
     }
 }

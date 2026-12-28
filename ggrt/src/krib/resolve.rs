@@ -74,6 +74,16 @@ impl ResolvedNextHop {
         }
     }
 
+    /// What it resolves to as a metric dimension value.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ResolvedNextHop::Reachable { .. } => "Reachable",
+            ResolvedNextHop::Blackhole { .. } => "Blackhole",
+            ResolvedNextHop::Unreachable => "Unreachable",
+            ResolvedNextHop::Loop => "Loop",
+        }
+    }
+
     /// What we tell a protocol that tracks the next hop.
     pub fn state(&self) -> NextHopState {
         match self {

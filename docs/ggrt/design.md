@@ -49,6 +49,8 @@ report separately.
 - Prometheus uses snake_case names with a `bgpgg_` prefix
   (`PeerCount` -> `bgpgg_peer_count`). Its endpoint has no authentication,
   so keep it on loopback unless the network is trusted.
+- Durations that need percentiles are histograms in Prometheus. The other sinks
+  get their sum and count.
 - Event metrics are emitted when the event happens. Gauges are emitted
   every 60 seconds.
 
