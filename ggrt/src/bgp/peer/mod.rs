@@ -613,7 +613,7 @@ impl Peer {
     /// Handle received message during DelayOpen timer wait.
     ///
     /// Common logic for both Active and Connect states while waiting for DelayOpenTimer.
-    /// Handles OPEN, NOTIFICATION, parse errors, and connection failures.
+    /// Handles messages, parse errors, and connection failures.
     ///
     /// RFC 4271 Section 8: DelayOpen optional session attribute allows delaying
     /// OPEN message to reduce resource consumption from connection collisions.
@@ -632,9 +632,15 @@ impl Peer {
                         BgpMessage::Notification(notif) => {
                             self.handle_notification_received(&notif).await;
                         }
-                        _ => {
-                            error!(peer_ip = %self.addr, "unexpected message while waiting for DelayOpen");
-                            self.disconnect(true, PeerDownReason::RemoteNoNotification);
+                        // The FSM goes to Idle on these (RFC 4271 Section 8.2.2, Events
+                        // 26-27). ROUTE-REFRESH has no event, so we handle it like an
+                        // UPDATE.
+                        BgpMessage::Keepalive(_) => {
+                            self.try_process_event(&FsmEvent::BgpKeepaliveReceived)
+                                .await;
+                        }
+                        BgpMessage::Update(_) | BgpMessage::RouteRefresh(_) => {
+                            self.try_process_event(&FsmEvent::BgpUpdateReceived).await;
                         }
                     }
                 }
@@ -769,6 +775,9 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
+    use crate::bgp::wire::msg_route_refresh::RouteRefreshMessage;
+    use crate::bgp::wire::msg_update::UpdateMessage;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -868,6 +877,34 @@ mod tests {
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delay_open_unexpected_message() {
+        let messages = [
+            BgpMessage::Keepalive(KeepaliveMessage {}),
+            BgpMessage::Update(UpdateMessage::new_eor(
+                Afi::Ipv4,
+                Safi::Unicast,
+                PRE_OPEN_FORMAT,
+            )),
+            BgpMessage::RouteRefresh(RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast)),
+        ];
+        for state in [BgpState::Connect, BgpState::Active] {
+            for message in &messages {
+                let mut peer = create_test_peer_with_state(state).await;
+                peer.fsm.timers.start_delay_open_timer();
+
+                peer.handle_delay_open_message(Some(Ok(message.serialize())))
+                    .await;
+
+                let case = format!("{message:?} in {state:?}");
+                assert_eq!(peer.state(), BgpState::Idle, "{case}");
+                assert!(peer.conn.is_none(), "{case}");
+                assert!(!peer.fsm.timers.delay_open_timer_running(), "{case}");
+                assert_eq!(peer.fsm.connect_retry_counter, 1, "{case}");
+            }
         }
     }
 
