@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the roggnet/ggrt and roggnet/ggbgpd Docker images
+# Build the ggrtdev/ggrt and ggrtdev/ggbgpd Docker images
 #
 # Usage:
 # # builds for host platform (auto-detected)
@@ -95,8 +95,8 @@ if [[ "$PLATFORM" == *","* ]]; then
     docker buildx build \
       --platform "$PLATFORM" \
       --target "$image" \
-      -t roggnet/"$image":"$VERSION" \
-      -t roggnet/"$image":latest \
+      -t ggrtdev/"$image":"$VERSION" \
+      -t ggrtdev/"$image":latest \
       --build-arg VERSION="$VERSION" \
       "$BUILD_CONTEXT"
   done
@@ -111,8 +111,8 @@ else
     docker buildx build \
       --platform "$PLATFORM" \
       --target "$image" \
-      -t roggnet/"$image":"$VERSION" \
-      -t roggnet/"$image":latest \
+      -t ggrtdev/"$image":"$VERSION" \
+      -t ggrtdev/"$image":latest \
       --build-arg VERSION="$VERSION" \
       --load \
       "$BUILD_CONTEXT"
@@ -122,5 +122,5 @@ fi
 echo ""
 echo "Build complete!"
 if [[ "$PLATFORM" != *","* ]]; then
-  echo "Test with: docker run --rm roggnet/ggrt:$VERSION ggrtd --version"
+  echo "Test with: docker run --rm ggrtdev/ggrt:$VERSION ggrtd --version"
 fi

@@ -1,6 +1,6 @@
 services:
   speaker1:
-    image: roggnet/ggrt:latest
+    image: ggrtdev/ggrt:latest
     container_name: ggrt1
     configs:
       - source: speaker1_config
@@ -10,7 +10,7 @@ services:
         ipv4_address: 172.20.0.10
 
   speaker2:
-    image: roggnet/ggrt:latest
+    image: ggrtdev/ggrt:latest
     container_name: ggrt2
     configs:
       - source: speaker2_config

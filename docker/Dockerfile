@@ -27,11 +27,11 @@ WORKDIR /root
 
 EXPOSE 179
 
-# roggnet/ggbgpd: BGP and krib.
+# ggrtdev/ggbgpd: BGP and krib.
 FROM base AS ggbgpd
 RUN rm /usr/bin/ggrtd
 CMD ["ggbgpd"]
 
-# roggnet/ggrt: krib and every protocol in ggrt.conf.
+# ggrtdev/ggrt: krib and every protocol in ggrt.conf.
 FROM base AS ggrt
 CMD ["ggrtd"]

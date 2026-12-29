@@ -7,7 +7,7 @@ The `ggrt` crate runs BGP inside your own program. There is no daemon, config fi
 
 ```toml
 [dependencies]
-ggrt = { git = "https://github.com/roggnet/ggrt" }
+ggrt = { git = "https://github.com/ggrtdev/ggrt" }
 tokio = { version = "1", features = ["full"] }
 ```
 

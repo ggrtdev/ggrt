@@ -1,7 +1,7 @@
 # ggrt docs
 
-Published at https://ggrt.roggnet.com/docs/ from each release. The site
-itself is in [roggnet/website-ggrt](https://github.com/roggnet/website-ggrt).
+Published at https://ggrt.dev/docs/ from each release. The site
+itself is in [ggrtdev/website-ggrt](https://github.com/ggrtdev/website-ggrt).
 
 - [ggrt](ggrt/_index.md): [getting started](ggrt/getting-started.md),
   [installation](ggrt/installation.md),
