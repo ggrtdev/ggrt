@@ -597,10 +597,11 @@ impl UpdateMessage {
             return Some(AfiSafi::new(Afi::Ipv4, Safi::Unicast));
         }
 
-        // Other AFI/SAFI EoR: single MP_UNREACH_NLRI with empty withdrawn routes
+        // Other AFI/SAFI EoR: single MP_UNREACH_NLRI with empty withdrawn
+        // routes, not one whose routes were all discarded
         if self.path_attributes.len() == 1 {
             if let PathAttrValue::MpUnreachNlri(ref mp_unreach) = self.path_attributes[0].value {
-                if mp_unreach.withdrawn_routes.is_empty() && mp_unreach.ls_withdrawn.is_empty() {
+                if mp_unreach.is_eor {
                     return Some(AfiSafi::new(mp_unreach.afi, mp_unreach.safi));
                 }
             }
@@ -1240,6 +1241,7 @@ pub(crate) mod tests {
                 safi: Safi::Unicast,
                 withdrawn_routes: vec![nlri_v4(20, 0, 0, 0, 8, path_id)],
                 ls_withdrawn: vec![],
+                is_eor: false,
             };
 
             let path_attributes = vec![
@@ -1891,6 +1893,7 @@ pub(crate) mod tests {
                             safi: Safi::Unicast,
                             withdrawn_routes: vec![],
                             ls_withdrawn: vec![],
+                            is_eor: true,
                         }),
                     }],
                     nlri_list: vec![],
@@ -1928,6 +1931,7 @@ pub(crate) mod tests {
                                 body: None,
                                 route_distinguisher: None,
                             }],
+                            is_eor: false,
                         }),
                     }],
                     nlri_list: vec![],
@@ -1948,6 +1952,7 @@ pub(crate) mod tests {
                             safi: Safi::LinkState,
                             withdrawn_routes: vec![],
                             ls_withdrawn: vec![],
+                            is_eor: true,
                         }),
                     }],
                     nlri_list: vec![],
@@ -2005,6 +2010,26 @@ pub(crate) mod tests {
             0x00,
             0x00,
             0x00, // fe80::/64
+        ];
+        let msg = UpdateMessage::from_bytes(body, format, &[]).unwrap();
+        assert_eq!(msg.eor_afi_safi(), None);
+
+        // Withdrawing only a malformed BGP-LS NLRI is not an EoR
+        let body = vec![
+            0x00,
+            0x00, // Withdrawn routes length
+            0x00,
+            0x0a, // Total path attribute length
+            PathAttrFlag::OPTIONAL,
+            attr_type_code::MP_UNREACH_NLRI,
+            0x07,
+            0x40,
+            0x04,
+            0x47, // BGP-LS
+            0x00,
+            0x01,
+            0x00,
+            0x00, // Node NLRI with an empty body
         ];
         let msg = UpdateMessage::from_bytes(body, format, &[]).unwrap();
         assert_eq!(msg.eor_afi_safi(), None);
@@ -2180,6 +2205,7 @@ pub(crate) mod tests {
                     safi: Safi::Unicast,
                     withdrawn_routes: vec![withdrawn_mp],
                     ls_withdrawn: vec![],
+                    is_eor: false,
                 }),
             }],
             nlri_list: vec![],

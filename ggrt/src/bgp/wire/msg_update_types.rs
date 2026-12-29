@@ -221,6 +221,8 @@ pub struct MpUnreachNlri {
     pub safi: Safi,
     pub withdrawn_routes: Vec<Nlri>,
     pub ls_withdrawn: Vec<LsNlri>,
+    /// The attribute has no routes on the wire.
+    pub is_eor: bool,
 }
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]

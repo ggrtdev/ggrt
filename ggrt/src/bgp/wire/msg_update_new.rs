@@ -238,6 +238,7 @@ impl UpdateMessage {
                     safi: Safi::Unicast,
                     withdrawn_routes: ipv6_withdrawn,
                     ls_withdrawn: vec![],
+                    is_eor: false,
                 }),
             });
         }
@@ -296,6 +297,7 @@ impl UpdateMessage {
                 safi: afi_safi.safi,
                 withdrawn_routes: vec![],
                 ls_withdrawn,
+                is_eor: false,
             }),
         }];
 
@@ -434,6 +436,7 @@ impl UpdateMessage {
                         safi,
                         withdrawn_routes: Vec::new(),
                         ls_withdrawn: Vec::new(),
+                        is_eor: true,
                     }),
                 }],
                 nlri_list: Vec::new(),
