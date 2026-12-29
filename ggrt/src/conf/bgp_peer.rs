@@ -271,11 +271,11 @@ pub struct PeerConfig {
     /// Unicast, to send and receive IPv4 routes with IPv6 next hops.
     #[serde(default)]
     pub extended_next_hop: bool,
-    /// RFC 9012 Section 11: keep the Tunnel Encapsulation attribute and
-    /// Encapsulation extended community on received routes.
+    /// Keep the Tunnel Encapsulation attribute, and the Encapsulation and
+    /// Router's MAC extended communities, on received routes.
     #[serde(default)]
     pub tunnel_encap_accept: bool,
-    /// RFC 9012 Section 11: keep them on sent routes.
+    /// Keep them on sent routes.
     #[serde(default)]
     pub tunnel_encap_send: bool,
     /// Whether the peer may be several hops away. None: by session type.
