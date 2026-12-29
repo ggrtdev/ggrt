@@ -143,24 +143,24 @@ jobs:
           cp release/$VERSION/ggrt-$VERSION-armv7-linux.tar.gz /tmp/docker-build/
           cp release/$VERSION/ggrt-$VERSION-i686-linux.tar.gz /tmp/docker-build/
 
-      - name: Build and push roggnet/ggrt
+      - name: Build and push ggrtdev/ggrt
         uses: docker/build-push-action@v6
         with:
           context: /tmp/docker-build
           target: ggrt
           push: true
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
-          tags: ${{ env.IS_NIGHTLY == 'true' && format('roggnet/ggrt:{0}', env.VERSION) || format('roggnet/ggrt:{0},roggnet/ggrt:latest', env.VERSION) }}
+          tags: ${{ env.IS_NIGHTLY == 'true' && format('ggrtdev/ggrt:{0}', env.VERSION) || format('ggrtdev/ggrt:{0},ggrtdev/ggrt:latest', env.VERSION) }}
           build-args: VERSION=${{ env.VERSION }}
 
-      - name: Build and push roggnet/ggbgpd
+      - name: Build and push ggrtdev/ggbgpd
         uses: docker/build-push-action@v6
         with:
           context: /tmp/docker-build
           target: ggbgpd
           push: true
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386
-          tags: ${{ env.IS_NIGHTLY == 'true' && format('roggnet/ggbgpd:{0}', env.VERSION) || format('roggnet/ggbgpd:{0},roggnet/ggbgpd:latest', env.VERSION) }}
+          tags: ${{ env.IS_NIGHTLY == 'true' && format('ggrtdev/ggbgpd:{0}', env.VERSION) || format('ggrtdev/ggbgpd:{0},ggrtdev/ggbgpd:latest', env.VERSION) }}
           build-args: VERSION=${{ env.VERSION }}
 
       - name: Delete previous nightly release
@@ -195,11 +195,11 @@ jobs:
         with:
           app-id: ${{ vars.WEBSITE_APP_ID }}
           private-key: ${{ secrets.WEBSITE_APP_KEY }}
-          owner: roggnet
+          owner: ggrtdev
           repositories: website-ggrt
 
       - name: Rebuild website
         if: env.IS_NIGHTLY == 'false'
         env:
           GH_TOKEN: ${{ steps.website-token.outputs.token }}
-        run: gh api repos/roggnet/website-ggrt/dispatches -f event_type=ggrt-release
+        run: gh api repos/ggrtdev/website-ggrt/dispatches -f event_type=ggrt-release

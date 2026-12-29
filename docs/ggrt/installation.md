@@ -24,11 +24,11 @@ Pick the file for your platform:
 Download the latest release and install it:
 
 ```bash
-curl -L https://github.com/roggnet/ggrt/releases/latest/download/ggrt-x86_64-linux.tar.gz | tar xz --strip-components=1
+curl -L https://github.com/ggrtdev/ggrt/releases/latest/download/ggrt-x86_64-linux.tar.gz | tar xz --strip-components=1
 sudo install ggrtd ggbgpd ggsh /usr/local/bin/
 ```
 
-The Linux binaries are static, so they run on any distribution. Older versions are on the [releases page](https://github.com/roggnet/ggrt/releases).
+The Linux binaries are static, so they run on any distribution. Older versions are on the [releases page](https://github.com/ggrtdev/ggrt/releases).
 
 ## Write a config
 
@@ -86,8 +86,8 @@ Next, [add a peer](../bgp/configuration.md#peer-block).
 
 | Image | Runs |
 |---|---|
-| `roggnet/ggrt` | `ggrtd`. Use this one if you're not sure. |
-| `roggnet/ggbgpd` | `ggbgpd`, only BGP |
+| `ggrtdev/ggrt` | `ggrtd`. Use this one if you're not sure. |
+| `ggrtdev/ggbgpd` | `ggbgpd`, only BGP |
 
 Both have ggsh. `latest` is the latest release, `nightly` is built from master, and each release has its own tag. To run a router with the host's network:
 
@@ -95,7 +95,7 @@ Both have ggsh. `latest` is the latest release, `nightly` is built from master, 
 docker run -d --name ggrt --restart unless-stopped \
   --network host --cap-add NET_ADMIN \
   -v /etc/ggrt:/etc/ggrt \
-  roggnet/ggrt
+  ggrtdev/ggrt
 docker exec ggrt ggsh show bgp summary
 ```
 
@@ -120,7 +120,7 @@ Traffic keeps flowing during the restart:
 You need Rust, a C toolchain and `git`. See [Development Setup](../contributing/setup.md).
 
 ```bash
-git clone https://github.com/roggnet/ggrt
+git clone https://github.com/ggrtdev/ggrt
 cd ggrt
 make
 ```

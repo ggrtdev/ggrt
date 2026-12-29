@@ -67,7 +67,7 @@ no CLI flags. `ggsh` is the operator shell, e.g. `ggsh show bgp summary`.
   block in `ggrt.conf`, as tasks. `ggbgpd` is BGP and krib, for users
   who run just BGP. See [docs/krib/design.md](docs/krib/design.md).
 - One release tarball carries both binaries. Two Docker images:
-  `roggnet/ggrt` runs `ggrtd`, `roggnet/ggbgpd` runs `ggbgpd`.
+  `ggrtdev/ggrt` runs `ggrtd`, `ggrtdev/ggbgpd` runs `ggbgpd`.
 
 ## Docs
 

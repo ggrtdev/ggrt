@@ -65,7 +65,7 @@ change: read what you submit, make sure you understand it, and run the tests.
   it on their own.
 - If an agent keeps making the same mistake, add a rule to `AGENTS.md`.
 - The website has every docs page as Markdown too: add `.md` to its address,
-  e.g. `/docs/bgp/policy.md`. [llms.txt](https://ggrt.roggnet.com/llms.txt)
+  e.g. `/docs/bgp/policy.md`. [llms.txt](https://ggrt.dev/llms.txt)
   lists the pages.
 
 ## macOS
