@@ -65,7 +65,9 @@ fn validate_mp_nh_len(
         (Afi::Ipv6, Safi::Unicast | Safi::Multicast | Safi::MplsLabel) => {
             nh_len == 16 || nh_len == 32
         }
-        (Afi::LinkState, Safi::LinkStateVpn) => nh_len == RD_LEN + 4 || nh_len == RD_LEN + 16,
+        (Afi::LinkState, Safi::LinkStateVpn) => {
+            nh_len == RD_LEN + 4 || nh_len == RD_LEN + 16 || nh_len == RD_LEN + 32
+        }
         (Afi::LinkState, Safi::LinkState) => nh_len == 4 || nh_len == 16 || nh_len == 32,
         _ => false,
     };
@@ -88,7 +90,7 @@ fn parse_mp_nh(nh: &[u8], afi: Afi) -> Result<NextHopAddr, ParserError> {
         // VPN (SAFI 72) prepends 8-byte all-zero RD: skip it to reach the address.
         Afi::LinkState => {
             let addr = match nh.len() {
-                n if n == RD_LEN + 4 || n == RD_LEN + 16 => {
+                n if n == RD_LEN + 4 || n == RD_LEN + 16 || n == RD_LEN + 32 => {
                     nh.split_at_checked(RD_LEN).map_or(nh, |(_rd, addr)| addr)
                 }
                 _ => nh,
@@ -290,6 +292,7 @@ mod tests {
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_update_codec::tests::MP_REACH_IPV4_SAMPLE;
     use crate::bgp::wire::msg_update_types::PathId;
+    use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::{nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT};
     use crate::net::Ipv6Net;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -588,27 +591,52 @@ mod tests {
             None,
         )];
 
-        let mp_reach = MpReachNlri {
-            afi: Afi::LinkState,
-            safi: Safi::LinkState,
-            next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
-            nlri: vec![],
-            ls_nlri: ls_entries,
-        };
+        let ipv4 = NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
+        let ipv6 = NextHopAddr::Ipv6("2001:db8::1".parse().unwrap());
+        let ipv6_ll = NextHopAddr::Ipv6WithLinkLocal(
+            "2001:db8::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        );
+        // RFC 9552 Section 5.5: (SAFI, next hop, next hop length on the wire)
+        let cases = [
+            (Safi::LinkState, ipv4, 4),
+            (Safi::LinkState, ipv6, 16),
+            (Safi::LinkState, ipv6_ll, 32),
+            (Safi::LinkStateVpn, ipv4, RD_LEN + 4),
+            (Safi::LinkStateVpn, ipv6, RD_LEN + 16),
+            (Safi::LinkStateVpn, ipv6_ll, RD_LEN + 32),
+        ];
 
-        let reach_bytes = write_attr_mp_reach_nlri(&mp_reach);
-        let parsed = read_attr_mp_reach_nlri(&reach_bytes, DEFAULT_FORMAT).unwrap();
+        for (safi, nh, nh_len) in cases {
+            let mut ls_nlri = ls_entries.clone();
+            if safi == Safi::LinkStateVpn {
+                ls_nlri[0].route_distinguisher =
+                    Some(RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 100]));
+            }
+            let mp_reach = MpReachNlri {
+                afi: Afi::LinkState,
+                safi,
+                next_hop: nh,
+                nlri: vec![],
+                ls_nlri,
+            };
 
-        assert_eq!(parsed.afi, Afi::LinkState);
-        assert_eq!(parsed.safi, Safi::LinkState);
-        assert!(parsed.nlri.is_empty());
-        assert_eq!(parsed.ls_nlri.len(), 1);
-        assert_eq!(parsed.ls_nlri[0].nlri_type, LsNlriType::Node as u16);
-        let body = parsed.ls_nlri[0]
-            .body
-            .as_ref()
-            .expect("expected parsed body");
-        assert_eq!(body.protocol_id(), Some(LsProtocolId::Direct));
+            let reach_bytes = write_attr_mp_reach_nlri(&mp_reach);
+            assert_eq!(usize::from(reach_bytes[3]), nh_len, "{safi:?} {nh:?}");
+            let parsed = read_attr_mp_reach_nlri(&reach_bytes, DEFAULT_FORMAT).unwrap();
+
+            assert_eq!(parsed.afi, Afi::LinkState);
+            assert_eq!(parsed.safi, safi);
+            assert_eq!(parsed.next_hop, nh, "{safi:?}");
+            assert!(parsed.nlri.is_empty());
+            assert_eq!(parsed.ls_nlri.len(), 1);
+            assert_eq!(parsed.ls_nlri[0].nlri_type, LsNlriType::Node as u16);
+            let body = parsed.ls_nlri[0]
+                .body
+                .as_ref()
+                .expect("expected parsed body");
+            assert_eq!(body.protocol_id(), Some(LsProtocolId::Direct));
+        }
     }
 
     #[test]
