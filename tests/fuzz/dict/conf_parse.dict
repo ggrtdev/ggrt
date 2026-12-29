@@ -74,6 +74,7 @@
 "name"
 "namespace"
 "neighbor-set"
+"next-hop"
 "neighbor"
 "next-hop-self"
 "nexthop"

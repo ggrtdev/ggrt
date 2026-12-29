@@ -1400,6 +1400,7 @@ service bgp {
       match afi-safi ipv4-unicast
       set local-pref 200
       set med remove
+      set next-hop fd42::1
       set community add 65001:100 65001:200
       set ext-community remove rt:65001:1
       set large-community replace 65001:1:1

@@ -13,6 +13,9 @@ write tests is in [Testing](testing.md).
 - Prefer explicit over implicit config. A setting has one default and means the
   same on every session. `tunnel-encap-send` is `false` for all peers, not `true`
   on iBGP and `false` on eBGP.
+- Make config generic, so that operators have flexibility. A clause or setting works
+  everywhere it makes sense, not only in the case we added it for. `set med` works in
+  import and export policies, for iBGP and eBGP peers.
 
 ## Layout
 

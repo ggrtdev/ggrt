@@ -25,6 +25,8 @@ link-local and multicast addresses:
   the IPv6 address.
 - If we have no address in a route's family, eBGP keeps the route's next
   hop, and a `next-hop-self` peer isn't sent the route.
+- An export policy can send another next hop, with
+  [`set next-hop`](policy.md#next-hop-and-med).
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
 
@@ -81,6 +83,26 @@ address to send him. With `next-hop-self`, he isn't sent our IPv6 routes. Otherw
 gets them with their original next hop. On FreeBSD this is always so, since we don't
 read the kernel's routes there yet.
 
+If you can't add a route to Bob, set the next hop in his export policy:
+
+```
+policy bob-v6 {
+  default {
+    set next-hop fd42:30::1
+    accept
+  }
+}
+
+peer bob {
+  addr 172.20.0.30
+  remote-as 65000
+  next-hop-self true
+  family ipv6 unicast {
+    export policy bob-v6
+  }
+}
+```
+
 Before you change a tunnel or move a peer to another one, shut down the BGP session.
 Start it again afterwards. If you delete wg1 while Bob's session is up, we reset the
 session and drop his routes.
@@ -111,4 +133,6 @@ This depends on the route to Carol in the kernel's main table:
 
 In the last case, Carol's own route may be in another routing table, which we don't
 read. She could be on wg0 or behind eth0, and we don't guess: she isn't sent our IPv6
-routes.
+routes. This is so on most hosts with one uplink, where Carol is behind the default
+route. Set the next hop in her export policy, as for Bob above, with
+`set next-hop fd42::1`.

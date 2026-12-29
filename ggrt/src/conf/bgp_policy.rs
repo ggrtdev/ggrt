@@ -26,6 +26,7 @@ use crate::conf::lang_bgp::{
 };
 use serde::{Deserialize, Serialize};
 use std::iter;
+use std::net::IpAddr;
 
 /// Container for all defined sets used in policy matching (YAML representation)
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -353,6 +354,9 @@ pub struct ActionsConfig {
     pub local_pref: Option<u32>,
     #[serde(default)]
     pub med: Option<MedActionConfig>,
+    /// Only for export policies.
+    #[serde(default)]
+    pub next_hop: Option<IpAddr>,
     #[serde(default)]
     pub community: Vec<CommunityActionConfig>,
     #[serde(default)]
@@ -523,6 +527,10 @@ fn apply_set_clause(actions: ActionsConfig, clause: &SetClause) -> ActionsConfig
         },
         SetClause::Med(MedSet::Remove) => ActionsConfig {
             med: Some(MedActionConfig::Remove { remove: true }),
+            ..actions
+        },
+        SetClause::NextHop(addr) => ActionsConfig {
+            next_hop: Some(*addr),
             ..actions
         },
         SetClause::Community(op) => {
@@ -784,6 +792,9 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
             MedActionConfig::Remove { .. } => MedSet::Remove,
         }));
     }
+    if let Some(addr) = acts.next_hop {
+        sets.push(SetClause::NextHop(addr));
+    }
     for c in &acts.community {
         sets.push(SetClause::Community(CommunityOp {
             op: comm_op_from_str(&c.operation)?,
@@ -851,6 +862,7 @@ fn config_to_filter_action(actions: &ActionsConfig) -> Option<FilterAction> {
     let reject = actions.reject.unwrap_or(false);
     let has_transform = actions.local_pref.is_some()
         || actions.med.is_some()
+        || actions.next_hop.is_some()
         || !actions.community.is_empty()
         || !actions.ext_community.is_empty()
         || !actions.large_community.is_empty()
@@ -1454,6 +1466,7 @@ service bgp {
                     reject: None,
                     local_pref: Some(200),
                     med: Some(MedActionConfig::Set(100)),
+                    next_hop: Some("fd42::1".parse().unwrap()),
                     community: vec![
                         CommunityActionConfig {
                             operation: "remove".to_string(),
@@ -1517,6 +1530,7 @@ service bgp {
         assert_eq!(acts.accept, Some(true));
         assert_eq!(acts.local_pref, Some(200));
         assert!(matches!(acts.med, Some(MedActionConfig::Set(100))));
+        assert_eq!(acts.next_hop, Some("fd42::1".parse().unwrap()));
         let ops: Vec<_> = acts
             .community
             .iter()
