@@ -24,19 +24,6 @@ use crate::net::IpNetwork;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// RFC 7606 Section 7: Should a malformed attribute trigger treat-as-withdraw?
-///
-/// Returns true for attributes whose errors invalidate the entire UPDATE
-/// (e.g. ORIGIN, AS_PATH, NEXT_HOP). Returns false for attributes where
-/// the error can be handled by silently discarding just the attribute
-/// (e.g. AGGREGATOR, ATOMIC_AGGREGATE).
-///
-/// MP_REACH_NLRI is not covered here — it requires session reset (Section 7.11)
-/// and is handled directly in the parser.
-///
-/// Some attributes differ by session type: LOCAL_PREF, ORIGINATOR_ID,
-/// CLUSTER_LIST are attribute-discard on eBGP but treat-as-withdraw on iBGP
-/// (Sections 7.5, 7.9, 7.10).
 /// RFC 7606 per-attribute error handling result.
 #[derive(Debug, PartialEq)]
 pub enum PathAttrError {
@@ -46,7 +33,11 @@ pub enum PathAttrError {
     TreatAsWithdraw,
 }
 
-/// RFC 7606: determine the error action for a malformed attribute.
+/// Action for a malformed attribute (RFC 7606 Section 7). Some attributes differ
+/// between eBGP and iBGP.
+///
+/// Not for MP_REACH_NLRI and MP_UNREACH_NLRI: they reset the session
+/// (RFC 7606 Section 3(j)).
 pub fn malformed_attr_action(attr_type_code: u8, is_ebgp: bool) -> PathAttrError {
     match attr_type_code {
         // Section 7.1
@@ -76,8 +67,6 @@ pub fn malformed_attr_action(attr_type_code: u8, is_ebgp: bool) -> PathAttrError
         // Section 7.10: eBGP -> discard, iBGP -> treat-as-withdraw
         attr_type_code::CLUSTER_LIST if is_ebgp => PathAttrError::Discard,
         attr_type_code::CLUSTER_LIST => PathAttrError::TreatAsWithdraw,
-        // Section 7.12 / 3(j): simple layout, NLRI position is deterministic
-        attr_type_code::MP_UNREACH_NLRI => PathAttrError::TreatAsWithdraw,
         // RFC 9012 Section 13
         attr_type_code::TUNNEL_ENCAPSULATION => PathAttrError::TreatAsWithdraw,
         // RFC 6793: attribute-discard
