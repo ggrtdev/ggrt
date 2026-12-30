@@ -21,7 +21,8 @@ use crate::conf::lang;
 use crate::conf::lang::lines;
 use crate::conf::lang_bgp::{
     AddPathSendMode as LangAddPathSendMode, FamilyBlock, FamilyDirective, GracefulRestartBlock,
-    GracefulRestartStmt, LlgrBlock, LlgrStmt, MaxPrefixActionKind, PeerBlock, PeerStmt, Setting,
+    GracefulRestartStmt, LlgrBlock, LlgrStmt, MaxPrefixActionKind, PeerBlock, PeerSetting,
+    PeerStmt,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -586,85 +587,87 @@ pub fn peer_block_from_config(peer: &PeerConfig) -> PeerBlock {
 }
 
 /// The settings of a `peer` block. The name is the block header.
-fn peer_settings_from_config(peer: &PeerConfig) -> Vec<Setting> {
-    let mut out: Vec<Setting> = peer
+fn peer_settings_from_config(peer: &PeerConfig) -> Vec<PeerSetting> {
+    let mut out: Vec<PeerSetting> = peer
         .addr
         .iter()
-        .map(|addr| Setting::Address(addr.to_string()))
+        .map(|addr| PeerSetting::Address(addr.to_string()))
         .collect();
     if let Some(asn) = peer.asn {
-        out.push(Setting::RemoteAs(asn));
+        out.push(PeerSetting::RemoteAs(asn));
     }
     if peer.port != default_port() {
-        out.push(Setting::Port(peer.port));
+        out.push(PeerSetting::Port(peer.port));
     }
     if let Some(md5) = &peer.md5_key_file {
-        out.push(Setting::Md5KeyFile(md5.clone()));
+        out.push(PeerSetting::Md5KeyFile(md5.clone()));
     }
     if let Some(ttl) = peer.ttl_min {
-        out.push(Setting::TtlMin(ttl));
+        out.push(PeerSetting::TtlMin(ttl));
     }
     if let Some(ip) = peer.local_addr {
-        out.push(Setting::LocalAddr(ip));
+        out.push(PeerSetting::LocalAddr(ip));
     }
     if peer.next_hop_self {
-        out.push(Setting::NextHopSelf(true));
+        out.push(PeerSetting::NextHopSelf(true));
     }
     if peer.passive_mode {
-        out.push(Setting::Passive(true));
+        out.push(PeerSetting::Passive(true));
     }
     if peer.rr_client {
-        out.push(Setting::RrClient(true));
+        out.push(PeerSetting::RrClient(true));
     }
     if peer.rs_client {
-        out.push(Setting::RsClient(true));
+        out.push(PeerSetting::RsClient(true));
     }
     if peer.graceful_shutdown {
-        out.push(Setting::GracefulShutdown(true));
+        out.push(PeerSetting::GracefulShutdown(true));
     }
     if let Some(v) = peer.delay_open_time_secs {
-        out.push(Setting::DelayOpenTimeSecs(v));
+        out.push(PeerSetting::DelayOpenTimeSecs(v));
     }
     if let Some(v) = peer.idle_hold_time_secs {
         if Some(v) != default_idle_hold_time() {
-            out.push(Setting::IdleHoldTimeSecs(v));
+            out.push(PeerSetting::IdleHoldTimeSecs(v));
         }
     }
     if peer.damp_peer_oscillations != default_damp_peer_oscillations() {
-        out.push(Setting::DampPeerOscillations(peer.damp_peer_oscillations));
+        out.push(PeerSetting::DampPeerOscillations(
+            peer.damp_peer_oscillations,
+        ));
     }
     if peer.allow_automatic_stop != default_allow_automatic_stop() {
-        out.push(Setting::AllowAutomaticStop(peer.allow_automatic_stop));
+        out.push(PeerSetting::AllowAutomaticStop(peer.allow_automatic_stop));
     }
     if peer.send_notification_without_open {
-        out.push(Setting::SendNotificationWithoutOpen(true));
+        out.push(PeerSetting::SendNotificationWithoutOpen(true));
     }
     if let Some(v) = peer.min_route_advertisement_interval_secs {
-        out.push(Setting::MinRouteAdvertisementIntervalSecs(v));
+        out.push(PeerSetting::MinRouteAdvertisementIntervalSecs(v));
     }
     if peer.enforce_first_as != default_enforce_first_as() {
-        out.push(Setting::EnforceFirstAs(peer.enforce_first_as));
+        out.push(PeerSetting::EnforceFirstAs(peer.enforce_first_as));
     }
     if peer.send_rpki_community {
-        out.push(Setting::SendRpkiCommunity(true));
+        out.push(PeerSetting::SendRpkiCommunity(true));
     }
     if peer.extended_next_hop {
-        out.push(Setting::ExtendedNextHop(true));
+        out.push(PeerSetting::ExtendedNextHop(true));
     }
     if peer.tunnel_encap_accept {
-        out.push(Setting::TunnelEncapAccept(true));
+        out.push(PeerSetting::TunnelEncapAccept(true));
     }
     if peer.tunnel_encap_send {
-        out.push(Setting::TunnelEncapSend(true));
+        out.push(PeerSetting::TunnelEncapSend(true));
     }
     if let Some(multihop) = peer.multihop {
-        out.push(Setting::Multihop(multihop));
+        out.push(PeerSetting::Multihop(multihop));
     }
     if peer.admin_down {
-        out.push(Setting::AdminDown(true));
+        out.push(PeerSetting::AdminDown(true));
     }
     if peer.add_path_receive {
-        out.push(Setting::AddPathReceive(true));
+        out.push(PeerSetting::AddPathReceive(true));
     }
     out
 }
@@ -758,41 +761,40 @@ pub(super) fn peer_config_from_block(peer: &PeerBlock) -> Result<PeerConfig, Str
     };
     for setting in peer.settings() {
         match setting {
-            Setting::Address(val) => {
+            PeerSetting::Address(val) => {
                 let addr = val
                     .parse()
                     .map_err(|e| format!("peer '{}': {}", peer.name, e))?;
                 config.addr = Some(addr);
             }
-            Setting::RemoteAs(val) => config.asn = Some(*val),
-            Setting::Port(val) => config.port = *val,
-            Setting::Md5KeyFile(val) => config.md5_key_file = Some(val.clone()),
-            Setting::TtlMin(val) => config.ttl_min = Some(*val),
-            Setting::LocalAddr(val) => config.local_addr = Some(*val),
-            Setting::NextHopSelf(val) => config.next_hop_self = *val,
-            Setting::Passive(val) => config.passive_mode = *val,
-            Setting::RrClient(val) => config.rr_client = *val,
-            Setting::RsClient(val) => config.rs_client = *val,
-            Setting::GracefulShutdown(val) => config.graceful_shutdown = *val,
-            Setting::DelayOpenTimeSecs(val) => config.delay_open_time_secs = Some(*val),
-            Setting::IdleHoldTimeSecs(val) => config.idle_hold_time_secs = Some(*val),
-            Setting::DampPeerOscillations(val) => config.damp_peer_oscillations = *val,
-            Setting::AllowAutomaticStop(val) => config.allow_automatic_stop = *val,
-            Setting::SendNotificationWithoutOpen(val) => {
+            PeerSetting::RemoteAs(val) => config.asn = Some(*val),
+            PeerSetting::Port(val) => config.port = *val,
+            PeerSetting::Md5KeyFile(val) => config.md5_key_file = Some(val.clone()),
+            PeerSetting::TtlMin(val) => config.ttl_min = Some(*val),
+            PeerSetting::LocalAddr(val) => config.local_addr = Some(*val),
+            PeerSetting::NextHopSelf(val) => config.next_hop_self = *val,
+            PeerSetting::Passive(val) => config.passive_mode = *val,
+            PeerSetting::RrClient(val) => config.rr_client = *val,
+            PeerSetting::RsClient(val) => config.rs_client = *val,
+            PeerSetting::GracefulShutdown(val) => config.graceful_shutdown = *val,
+            PeerSetting::DelayOpenTimeSecs(val) => config.delay_open_time_secs = Some(*val),
+            PeerSetting::IdleHoldTimeSecs(val) => config.idle_hold_time_secs = Some(*val),
+            PeerSetting::DampPeerOscillations(val) => config.damp_peer_oscillations = *val,
+            PeerSetting::AllowAutomaticStop(val) => config.allow_automatic_stop = *val,
+            PeerSetting::SendNotificationWithoutOpen(val) => {
                 config.send_notification_without_open = *val
             }
-            Setting::MinRouteAdvertisementIntervalSecs(val) => {
+            PeerSetting::MinRouteAdvertisementIntervalSecs(val) => {
                 config.min_route_advertisement_interval_secs = Some(*val)
             }
-            Setting::EnforceFirstAs(val) => config.enforce_first_as = *val,
-            Setting::SendRpkiCommunity(val) => config.send_rpki_community = *val,
-            Setting::ExtendedNextHop(val) => config.extended_next_hop = *val,
-            Setting::TunnelEncapAccept(val) => config.tunnel_encap_accept = *val,
-            Setting::TunnelEncapSend(val) => config.tunnel_encap_send = *val,
-            Setting::Multihop(val) => config.multihop = Some(*val),
-            Setting::AdminDown(val) => config.admin_down = *val,
-            Setting::AddPathReceive(val) => config.add_path_receive = *val,
-            _ => {}
+            PeerSetting::EnforceFirstAs(val) => config.enforce_first_as = *val,
+            PeerSetting::SendRpkiCommunity(val) => config.send_rpki_community = *val,
+            PeerSetting::ExtendedNextHop(val) => config.extended_next_hop = *val,
+            PeerSetting::TunnelEncapAccept(val) => config.tunnel_encap_accept = *val,
+            PeerSetting::TunnelEncapSend(val) => config.tunnel_encap_send = *val,
+            PeerSetting::Multihop(val) => config.multihop = Some(*val),
+            PeerSetting::AdminDown(val) => config.admin_down = *val,
+            PeerSetting::AddPathReceive(val) => config.add_path_receive = *val,
         }
     }
     if let Some((limit, action)) = peer.max_prefix() {

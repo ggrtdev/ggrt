@@ -318,7 +318,7 @@ pub(super) fn parse_originate_setting(
 mod tests {
     use super::*;
     use crate::conf::lang::parse;
-    use crate::conf::lang_bgp::Setting;
+    use crate::conf::lang_bgp::BgpSetting;
 
     #[test]
     fn test_parse_originate() {
@@ -332,13 +332,13 @@ service bgp {
         let root = parse(input).unwrap();
         let body = root.bgp().unwrap();
         assert!(body.settings().any(|setting| setting
-            == &Setting::Originate(Box::new(OriginateRoute {
+            == &BgpSetting::Originate(Box::new(OriginateRoute {
                 prefix: "172.23.211.0/27".to_string(),
                 nexthop: "192.168.217.19".to_string(),
                 ..Default::default()
             }))));
         assert!(body.settings().any(|setting| setting
-            == &Setting::Originate(Box::new(OriginateRoute {
+            == &BgpSetting::Originate(Box::new(OriginateRoute {
                 prefix: "fd0d:fbde:bca5::/48".to_string(),
                 nexthop: "fe80::ade1".to_string(),
                 ..Default::default()

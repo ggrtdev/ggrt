@@ -19,13 +19,14 @@ use crate::shell::Shell;
 use ggrt::conf::bgp::{Afi, Safi};
 use ggrt::conf::lang::{lines, push_block, push_stmt, remove_stmts, set_stmt, Item, Root, Service};
 use ggrt::conf::lang_bgp::{
-    BgpKey, BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerKey,
-    BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
-    FilterAction, JsonBlock, MasklengthRange, OriginateRoute, PeerBlock, PeerKey, PeerStmt,
-    PolicyBlock, PolicyRule, PreferCurrentPathBlock, PreferCurrentPathKey, PreferCurrentPathStmt,
-    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
-    RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
-    ServerGracefulRestartStmt, Setting, StatementBlock, TelemetryBlock, TelemetryStmt,
+    BgpKey, BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BgpSetting, BgpStmt, BmpServerBlock,
+    BmpServerKey, BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective,
+    FamilyDirectiveKey, FilterAction, JsonBlock, MasklengthRange, OriginateRoute, PeerBlock,
+    PeerKey, PeerSetting, PeerStmt, PolicyBlock, PolicyRule, PreferCurrentPathBlock,
+    PreferCurrentPathKey, PreferCurrentPathStmt, PrefixListBlock, PrefixListEntry, PrometheusBlock,
+    PrometheusStmt, RpkiCacheBlock, RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock,
+    ServerGracefulRestartKey, ServerGracefulRestartStmt, StatementBlock, TelemetryBlock,
+    TelemetryStmt,
 };
 use ggrt::conf::lang_krib::{KribKey, KribServiceBody, KribStmt};
 use std::str::FromStr;
@@ -101,7 +102,7 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
 
 pub fn apply_set_top(shell: &mut Shell, key: BgpKey, value: &str) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
-    let setting = Setting::parse(key.as_str(), Some(value))?;
+    let setting = BgpSetting::parse(key.as_str(), Some(value))?;
     set_stmt(
         &mut body.items,
         BgpStmt::Setting(setting),
@@ -121,7 +122,7 @@ pub fn apply_set_top_originate(
         nexthop: nexthop.to_string(),
         ..Default::default()
     };
-    let stmt = BgpStmt::Setting(Setting::Originate(Box::new(route)));
+    let stmt = BgpStmt::Setting(BgpSetting::Originate(Box::new(route)));
     set_stmt(&mut body.items, stmt, |stmt| is_originate(stmt, prefix));
     Ok(())
 }
@@ -133,7 +134,7 @@ pub fn apply_set_peer(
     value: &str,
 ) -> Result<(), String> {
     let body = bgp_body_mut(shell)?;
-    let setting = Setting::parse(key.as_str(), Some(value))?;
+    let setting = PeerSetting::parse(key.as_str(), Some(value))?;
     peer_mut(body, peer_name)?.set(key, setting);
     Ok(())
 }
@@ -739,7 +740,7 @@ fn push_service(config: &mut Root, service: Service) {
 }
 
 fn is_originate(stmt: &BgpStmt, prefix: &str) -> bool {
-    matches!(stmt, BgpStmt::Setting(Setting::Originate(route)) if route.prefix == prefix)
+    matches!(stmt, BgpStmt::Setting(BgpSetting::Originate(route)) if route.prefix == prefix)
 }
 
 fn find_peer_mut<'a>(
@@ -926,13 +927,13 @@ mod tests {
         let body = bgp_body_mut(&mut shell).unwrap();
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(Asn::new(65001).unwrap())));
+            .any(|setting| setting == &BgpSetting::Asn(Asn::new(65001).unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::RouterId("1.2.3.4".parse().unwrap())));
+            .any(|setting| setting == &BgpSetting::RouterId("1.2.3.4".parse().unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(120).unwrap())));
+            .any(|setting| setting == &BgpSetting::HoldTime(HoldTime::new(120).unwrap())));
     }
 
     #[test]
@@ -945,12 +946,12 @@ mod tests {
         let body = bgp_body_mut(&mut shell).unwrap();
         let asns: Vec<_> = body
             .settings()
-            .filter(|s| matches!(s, Setting::Asn(_)))
+            .filter(|s| matches!(s, BgpSetting::Asn(_)))
             .collect();
         assert_eq!(asns.len(), 1);
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(Asn::new(65002).unwrap())));
+            .any(|setting| setting == &BgpSetting::Asn(Asn::new(65002).unwrap())));
     }
 
     #[test]
@@ -966,7 +967,7 @@ mod tests {
         let originates: Vec<_> = body
             .settings()
             .filter_map(|s| match s {
-                Setting::Originate(r) => Some((r.prefix.clone(), r.nexthop.clone())),
+                BgpSetting::Originate(r) => Some((r.prefix.clone(), r.nexthop.clone())),
                 _ => None,
             })
             .collect();
@@ -992,10 +993,10 @@ mod tests {
         assert_eq!(peer.name, "spine1");
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65001).unwrap())));
+            .any(|setting| setting == &PeerSetting::RemoteAs(Asn::new(65001).unwrap())));
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::Address("fe80::2%eth0".into())));
+            .any(|setting| setting == &PeerSetting::Address("fe80::2%eth0".into())));
     }
 
     #[test]
@@ -1009,12 +1010,12 @@ mod tests {
         let peer = body.peers().next().unwrap();
         let asns: Vec<_> = peer
             .settings()
-            .filter(|s| matches!(s, Setting::RemoteAs(_)))
+            .filter(|s| matches!(s, PeerSetting::RemoteAs(_)))
             .collect();
         assert_eq!(asns.len(), 1);
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65002).unwrap())));
+            .any(|setting| setting == &PeerSetting::RemoteAs(Asn::new(65002).unwrap())));
     }
 
     #[test]
@@ -1254,7 +1255,7 @@ mod tests {
 
         apply_unset_top(&mut shell, BgpKey::Asn).unwrap();
         let body = bgp_body_mut(&mut shell).unwrap();
-        assert!(!body.settings().any(|s| matches!(s, Setting::Asn(_))));
+        assert!(!body.settings().any(|s| matches!(s, BgpSetting::Asn(_))));
 
         let err = apply_unset_top(&mut shell, BgpKey::Asn).unwrap_err();
         assert!(err.contains("not set"));
@@ -1284,8 +1285,10 @@ mod tests {
         let peer = body.peers().next().unwrap();
         assert!(peer
             .settings()
-            .any(|setting| setting == &Setting::RemoteAs(Asn::new(65001).unwrap())));
-        assert!(!peer.settings().any(|s| matches!(s, Setting::Address(_))));
+            .any(|setting| setting == &PeerSetting::RemoteAs(Asn::new(65001).unwrap())));
+        assert!(!peer
+            .settings()
+            .any(|s| matches!(s, PeerSetting::Address(_))));
     }
 
     #[test]

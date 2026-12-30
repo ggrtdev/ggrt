@@ -63,7 +63,7 @@ use crate::conf::lang_bgp_rpki::parse_rpki_cache_block;
 use crate::conf::lang_bgp_telemetry::parse_telemetry_block;
 use crate::conf::lang_bgp_tunnel::parse_tunnel_set_block;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 
 /// Body of `service bgp { ... }`.
@@ -75,7 +75,7 @@ pub struct BgpServiceBody {
 /// A statement of `service bgp { ... }`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BgpStmt {
-    Setting(Setting),
+    Setting(BgpSetting),
     Peer(PeerBlock),
     Policy(PolicyBlock),
     PrefixList(PrefixListBlock),
@@ -96,7 +96,7 @@ pub enum BgpStmt {
 }
 
 impl BgpServiceBody {
-    pub fn settings(&self) -> impl Iterator<Item = &Setting> {
+    pub fn settings(&self) -> impl Iterator<Item = &BgpSetting> {
         stmts(&self.items).filter_map(|stmt| match stmt {
             BgpStmt::Setting(value) => Some(value),
             _ => None,
@@ -299,10 +299,9 @@ impl BgpServiceBody {
     }
 }
 
-/// Typed config setting. Values are parsed at parse time.
-/// Boolean settings (next-hop-self, passive, etc.) take "true" or "false".
+/// A setting directly under `service bgp`. Values are parsed at parse time.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Setting {
+pub enum BgpSetting {
     Asn(Asn),
     RouterId(Ipv4Addr),
     ListenAddr(String),
@@ -313,32 +312,7 @@ pub enum Setting {
     SysName(String),
     SysDescr(String),
     EnhancedRrStaleTtl(u64),
-    Address(String),
-    RemoteAs(Asn),
-    Port(u16),
-    Md5KeyFile(String),
-    TtlMin(u8),
-    LocalAddr(IpAddr),
-    NextHopSelf(bool),
-    Passive(bool),
-    RrClient(bool),
-    RsClient(bool),
-    GracefulShutdown(bool),
     Originate(Box<OriginateRoute>),
-    DelayOpenTimeSecs(u64),
-    IdleHoldTimeSecs(u64),
-    DampPeerOscillations(bool),
-    AllowAutomaticStop(bool),
-    SendNotificationWithoutOpen(bool),
-    MinRouteAdvertisementIntervalSecs(u64),
-    EnforceFirstAs(bool),
-    SendRpkiCommunity(bool),
-    ExtendedNextHop(bool),
-    TunnelEncapAccept(bool),
-    TunnelEncapSend(bool),
-    Multihop(bool),
-    AdminDown(bool),
-    AddPathReceive(bool),
 }
 
 /// A comma-separated list.
@@ -490,49 +464,20 @@ impl BgpLsBlock {
     }
 }
 
-impl fmt::Display for Setting {
+impl fmt::Display for BgpSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Setting::Asn(v) => write!(f, "asn {}", v),
-            Setting::RouterId(v) => write!(f, "router-id {}", v),
-            Setting::ListenAddr(v) => write!(f, "listen-addr {}", quote_word(v)),
-            Setting::LogLevel(v) => write!(f, "log-level {}", quote_word(v)),
-            Setting::HoldTime(v) => write!(f, "hold-time {}", v),
-            Setting::ConnectRetry(v) => write!(f, "connect-retry {}", v),
-            Setting::ClusterId(v) => write!(f, "cluster-id {}", v),
-            Setting::SysName(v) => write!(f, "sys-name {}", quote_word(v)),
-            Setting::SysDescr(v) => write!(f, "sys-descr {}", quote_word(v)),
-            Setting::EnhancedRrStaleTtl(v) => write!(f, "enhanced-rr-stale-ttl {}", v),
-            Setting::Address(v) => write!(f, "addr {}", quote_word(v)),
-            Setting::RemoteAs(v) => write!(f, "remote-as {}", v),
-            Setting::Port(v) => write!(f, "port {}", v),
-            Setting::Md5KeyFile(v) => write!(f, "md5-key-file {}", quote_word(v)),
-            Setting::TtlMin(v) => write!(f, "ttl-min {}", v),
-            Setting::LocalAddr(v) => write!(f, "local-addr {}", v),
-            Setting::NextHopSelf(v) => write!(f, "next-hop-self {}", v),
-            Setting::Passive(v) => write!(f, "passive {}", v),
-            Setting::RrClient(v) => write!(f, "rr-client {}", v),
-            Setting::RsClient(v) => write!(f, "rs-client {}", v),
-            Setting::GracefulShutdown(v) => write!(f, "graceful-shutdown {}", v),
-            Setting::Originate(r) => write!(f, "{}", r),
-            Setting::DelayOpenTimeSecs(v) => write!(f, "delay-open-time-secs {}", v),
-            Setting::IdleHoldTimeSecs(v) => write!(f, "idle-hold-time-secs {}", v),
-            Setting::DampPeerOscillations(v) => write!(f, "damp-peer-oscillations {}", v),
-            Setting::AllowAutomaticStop(v) => write!(f, "allow-automatic-stop {}", v),
-            Setting::SendNotificationWithoutOpen(v) => {
-                write!(f, "send-notification-without-open {}", v)
-            }
-            Setting::MinRouteAdvertisementIntervalSecs(v) => {
-                write!(f, "min-route-advertisement-interval-secs {}", v)
-            }
-            Setting::EnforceFirstAs(v) => write!(f, "enforce-first-as {}", v),
-            Setting::SendRpkiCommunity(v) => write!(f, "send-rpki-community {}", v),
-            Setting::TunnelEncapAccept(v) => write!(f, "tunnel-encap-accept {}", v),
-            Setting::TunnelEncapSend(v) => write!(f, "tunnel-encap-send {}", v),
-            Setting::Multihop(v) => write!(f, "multihop {}", v),
-            Setting::ExtendedNextHop(v) => write!(f, "extended-next-hop {}", v),
-            Setting::AdminDown(v) => write!(f, "admin-down {}", v),
-            Setting::AddPathReceive(v) => write!(f, "add-path-receive {}", v),
+            BgpSetting::Asn(v) => write!(f, "asn {}", v),
+            BgpSetting::RouterId(v) => write!(f, "router-id {}", v),
+            BgpSetting::ListenAddr(v) => write!(f, "listen-addr {}", quote_word(v)),
+            BgpSetting::LogLevel(v) => write!(f, "log-level {}", quote_word(v)),
+            BgpSetting::HoldTime(v) => write!(f, "hold-time {}", v),
+            BgpSetting::ConnectRetry(v) => write!(f, "connect-retry {}", v),
+            BgpSetting::ClusterId(v) => write!(f, "cluster-id {}", v),
+            BgpSetting::SysName(v) => write!(f, "sys-name {}", quote_word(v)),
+            BgpSetting::SysDescr(v) => write!(f, "sys-descr {}", quote_word(v)),
+            BgpSetting::EnhancedRrStaleTtl(v) => write!(f, "enhanced-rr-stale-ttl {}", v),
+            BgpSetting::Originate(r) => write!(f, "{}", r),
         }
     }
 }
@@ -614,62 +559,44 @@ impl fmt::Display for BgpStmt {
     }
 }
 
-impl Setting {
-    /// Parse a typed Setting from a keyword and optional value word. Line-free;
+impl BgpSetting {
+    /// Parse a setting from a keyword and optional value word. Line-free;
     /// config-file callers attach line context, ggsh uses the message directly.
-    pub fn parse(key: &str, value: Option<&str>) -> Result<Setting, String> {
+    pub fn parse(key: &str, value: Option<&str>) -> Result<BgpSetting, String> {
         Ok(match key {
-            "asn" => Setting::Asn(parse_value(key, value)?),
-            "router-id" => Setting::RouterId(parse_value(key, value)?),
-            "listen-addr" => Setting::ListenAddr(parse_value(key, value)?),
-            "log-level" => Setting::LogLevel(parse_value(key, value)?),
-            "hold-time" => Setting::HoldTime(parse_value(key, value)?),
-            "connect-retry" => Setting::ConnectRetry(parse_value(key, value)?),
-            "cluster-id" => Setting::ClusterId(parse_value(key, value)?),
-            "sys-name" => Setting::SysName(parse_value(key, value)?),
-            "sys-descr" => Setting::SysDescr(parse_value(key, value)?),
-            "enhanced-rr-stale-ttl" => Setting::EnhancedRrStaleTtl(parse_value(key, value)?),
-            "addr" => Setting::Address(parse_value(key, value)?),
-            "remote-as" => Setting::RemoteAs(parse_value(key, value)?),
-            "port" => Setting::Port(parse_value(key, value)?),
-            "md5-key-file" => Setting::Md5KeyFile(parse_value(key, value)?),
-            "ttl-min" => Setting::TtlMin(parse_value(key, value)?),
-            "local-addr" => Setting::LocalAddr(parse_value(key, value)?),
-            "next-hop-self" => Setting::NextHopSelf(parse_value(key, value)?),
-            "passive" => Setting::Passive(parse_value(key, value)?),
-            "rr-client" => Setting::RrClient(parse_value(key, value)?),
-            "rs-client" => Setting::RsClient(parse_value(key, value)?),
-            "graceful-shutdown" => Setting::GracefulShutdown(parse_value(key, value)?),
+            "asn" => BgpSetting::Asn(parse_value(key, value)?),
+            "router-id" => BgpSetting::RouterId(parse_value(key, value)?),
+            "listen-addr" => BgpSetting::ListenAddr(parse_value(key, value)?),
+            "log-level" => BgpSetting::LogLevel(parse_value(key, value)?),
+            "hold-time" => BgpSetting::HoldTime(parse_value(key, value)?),
+            "connect-retry" => BgpSetting::ConnectRetry(parse_value(key, value)?),
+            "cluster-id" => BgpSetting::ClusterId(parse_value(key, value)?),
+            "sys-name" => BgpSetting::SysName(parse_value(key, value)?),
+            "sys-descr" => BgpSetting::SysDescr(parse_value(key, value)?),
+            "enhanced-rr-stale-ttl" => BgpSetting::EnhancedRrStaleTtl(parse_value(key, value)?),
             "originate" => {
                 return Err(
                     "originate must be written as 'originate <prefix> nexthop <addr>'".to_string(),
                 )
             }
-            "delay-open-time-secs" => Setting::DelayOpenTimeSecs(parse_value(key, value)?),
-            "idle-hold-time-secs" => Setting::IdleHoldTimeSecs(parse_value(key, value)?),
-            "damp-peer-oscillations" => Setting::DampPeerOscillations(parse_value(key, value)?),
-            "allow-automatic-stop" => Setting::AllowAutomaticStop(parse_value(key, value)?),
-            "send-notification-without-open" => {
-                Setting::SendNotificationWithoutOpen(parse_value(key, value)?)
+            other if PeerSetting::has_key(other) => {
+                return Err(format!(
+                    "'{}' is a peer setting, only allowed in a peer block",
+                    other
+                ))
             }
-            "min-route-advertisement-interval-secs" => {
-                Setting::MinRouteAdvertisementIntervalSecs(parse_value(key, value)?)
-            }
-            "enforce-first-as" => Setting::EnforceFirstAs(parse_value(key, value)?),
-            "send-rpki-community" => Setting::SendRpkiCommunity(parse_value(key, value)?),
-            "tunnel-encap-accept" => Setting::TunnelEncapAccept(parse_value(key, value)?),
-            "tunnel-encap-send" => Setting::TunnelEncapSend(parse_value(key, value)?),
-            "multihop" => Setting::Multihop(parse_value(key, value)?),
-            "extended-next-hop" => Setting::ExtendedNextHop(parse_value(key, value)?),
-            "admin-down" => Setting::AdminDown(parse_value(key, value)?),
-            "add-path-receive" => Setting::AddPathReceive(parse_value(key, value)?),
             other => return Err(format!("unknown setting '{}'", other)),
         })
+    }
+
+    /// Whether `key` names a setting of `service bgp`.
+    pub(super) fn has_key(key: &str) -> bool {
+        key == "originate" || BgpKey::all().iter().any(|bgp_key| bgp_key.as_str() == key)
     }
 }
 
 /// Parse a value of type `T` for the given keyword. `T`'s `FromStr` impl validates;
-/// the Setting variant's inner type decides `T` via inference.
+/// the setting variant's inner type decides `T` via inference.
 pub(super) fn parse_value<T>(key: &str, value: Option<&str>) -> Result<T, String>
 where
     T: FromStr,
@@ -788,14 +715,14 @@ pub(crate) fn parse_bgp_body(
             "originate" => {
                 let route = parse_originate_setting(tokens, pos, line)?;
                 finish_statement(tokens, pos)?;
-                BgpStmt::Setting(Setting::Originate(Box::new(route)))
+                BgpStmt::Setting(BgpSetting::Originate(Box::new(route)))
             }
             "originate-ls" => {
                 let kind = expect_arg(key, "a type", line, tokens, pos)?;
                 open_block(tokens, pos)?;
                 BgpStmt::OriginateLs(parse_originate_ls_block(&kind, line, tokens, pos)?)
             }
-            _ => BgpStmt::Setting(parse_setting(key, line, tokens, pos)?),
+            _ => BgpStmt::Setting(parse_setting(key, line, tokens, pos, BgpSetting::parse)?),
         };
         Ok(stmt)
     })?;
@@ -803,15 +730,17 @@ pub(crate) fn parse_bgp_body(
 }
 
 /// The rest of a `<key> [<value>]` setting line.
-pub(super) fn parse_setting(
+pub(super) fn parse_setting<T>(
     key: &str,
     line: usize,
     tokens: &[Token],
     pos: &mut usize,
-) -> Result<Setting, ParseError> {
+    parse: impl FnOnce(&str, Option<&str>) -> Result<T, String>,
+) -> Result<T, ParseError> {
     let value = take_word(tokens, pos);
+    let setting = parse(key, value.as_deref()).map_err(|msg| parse_err(line, msg))?;
     finish_statement(tokens, pos)?;
-    Setting::parse(key, value.as_deref()).map_err(|msg| parse_err(line, msg))
+    Ok(setting)
 }
 
 /// The word after `key`, which names a block.
@@ -1040,19 +969,22 @@ pub enum BgpKey {
 
 impl BgpKey {
     /// Whether `setting` sets this key.
-    pub fn matches(self, setting: &Setting) -> bool {
+    pub fn matches(self, setting: &BgpSetting) -> bool {
         matches!(
             (self, setting),
-            (BgpKey::Asn, Setting::Asn(_))
-                | (BgpKey::RouterId, Setting::RouterId(_))
-                | (BgpKey::ListenAddr, Setting::ListenAddr(_))
-                | (BgpKey::LogLevel, Setting::LogLevel(_))
-                | (BgpKey::HoldTime, Setting::HoldTime(_))
-                | (BgpKey::ConnectRetry, Setting::ConnectRetry(_))
-                | (BgpKey::ClusterId, Setting::ClusterId(_))
-                | (BgpKey::SysName, Setting::SysName(_))
-                | (BgpKey::SysDescr, Setting::SysDescr(_))
-                | (BgpKey::EnhancedRrStaleTtl, Setting::EnhancedRrStaleTtl(_))
+            (BgpKey::Asn, BgpSetting::Asn(_))
+                | (BgpKey::RouterId, BgpSetting::RouterId(_))
+                | (BgpKey::ListenAddr, BgpSetting::ListenAddr(_))
+                | (BgpKey::LogLevel, BgpSetting::LogLevel(_))
+                | (BgpKey::HoldTime, BgpSetting::HoldTime(_))
+                | (BgpKey::ConnectRetry, BgpSetting::ConnectRetry(_))
+                | (BgpKey::ClusterId, BgpSetting::ClusterId(_))
+                | (BgpKey::SysName, BgpSetting::SysName(_))
+                | (BgpKey::SysDescr, BgpSetting::SysDescr(_))
+                | (
+                    BgpKey::EnhancedRrStaleTtl,
+                    BgpSetting::EnhancedRrStaleTtl(_)
+                )
         )
     }
 
@@ -1237,22 +1169,22 @@ service bgp {
         let body = root.bgp().unwrap();
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(Asn::new(65001).unwrap())));
+            .any(|setting| setting == &BgpSetting::Asn(Asn::new(65001).unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::RouterId("1.1.1.1".parse().unwrap())));
+            .any(|setting| setting == &BgpSetting::RouterId("1.1.1.1".parse().unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::ListenAddr("127.0.0.1:179".to_string())));
+            .any(|setting| setting == &BgpSetting::ListenAddr("127.0.0.1:179".to_string())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::LogLevel("debug".to_string())));
+            .any(|setting| setting == &BgpSetting::LogLevel("debug".to_string())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::HoldTime(HoldTime::new(90).unwrap())));
+            .any(|setting| setting == &BgpSetting::HoldTime(HoldTime::new(90).unwrap())));
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::ConnectRetry(10)));
+            .any(|setting| setting == &BgpSetting::ConnectRetry(10)));
     }
 
     #[test]
@@ -1299,10 +1231,10 @@ service bgp {
 
         assert!(body
             .settings()
-            .any(|setting| setting == &Setting::Asn(Asn::new(4242423930).unwrap())));
+            .any(|setting| setting == &BgpSetting::Asn(Asn::new(4242423930).unwrap())));
         assert_eq!(body.peers().count(), 1);
         assert!(body.settings().any(|setting| setting
-            == &Setting::Originate(Box::new(OriginateRoute {
+            == &BgpSetting::Originate(Box::new(OriginateRoute {
                 prefix: "172.23.211.0/27".to_string(),
                 nexthop: "192.168.217.19".to_string(),
                 ..Default::default()
@@ -1314,69 +1246,40 @@ service bgp {
             .next()
             .unwrap()
             .settings()
-            .any(|setting| setting == &Setting::NextHopSelf(true)));
+            .any(|setting| setting == &PeerSetting::NextHopSelf(true)));
     }
 
     #[test]
     fn test_setting_parse_ok() {
         let cases = vec![
-            ("asn", Some("65001"), Setting::Asn(Asn::new(65001).unwrap())),
+            (
+                "asn",
+                Some("65001"),
+                BgpSetting::Asn(Asn::new(65001).unwrap()),
+            ),
             (
                 "router-id",
                 Some("1.2.3.4"),
-                Setting::RouterId("1.2.3.4".parse().unwrap()),
+                BgpSetting::RouterId("1.2.3.4".parse().unwrap()),
             ),
             (
                 "cluster-id",
                 Some("10.0.0.1"),
-                Setting::ClusterId("10.0.0.1".parse().unwrap()),
-            ),
-            ("port", Some("179"), Setting::Port(179)),
-            ("ttl-min", Some("254"), Setting::TtlMin(254)),
-            ("multihop", Some("false"), Setting::Multihop(false)),
-            ("multihop", Some("true"), Setting::Multihop(true)),
-            (
-                "local-addr",
-                Some("2001:db8::1"),
-                Setting::LocalAddr("2001:db8::1".parse().unwrap()),
+                BgpSetting::ClusterId("10.0.0.1".parse().unwrap()),
             ),
             (
                 "hold-time",
                 Some("90"),
-                Setting::HoldTime(HoldTime::new(90).unwrap()),
-            ),
-            ("next-hop-self", Some("true"), Setting::NextHopSelf(true)),
-            ("passive", Some("false"), Setting::Passive(false)),
-            ("rr-client", Some("true"), Setting::RrClient(true)),
-            ("rs-client", Some("true"), Setting::RsClient(true)),
-            (
-                "extended-next-hop",
-                Some("true"),
-                Setting::ExtendedNextHop(true),
-            ),
-            (
-                "graceful-shutdown",
-                Some("true"),
-                Setting::GracefulShutdown(true),
-            ),
-            (
-                "addr",
-                Some("fe80::1%eth0"),
-                Setting::Address("fe80::1%eth0".to_string()),
-            ),
-            (
-                "md5-key-file",
-                Some("/etc/bgp/x.key"),
-                Setting::Md5KeyFile("/etc/bgp/x.key".to_string()),
+                BgpSetting::HoldTime(HoldTime::new(90).unwrap()),
             ),
             (
                 "listen-addr",
                 Some("[::]:179"),
-                Setting::ListenAddr("[::]:179".to_string()),
+                BgpSetting::ListenAddr("[::]:179".to_string()),
             ),
         ];
         for (key, value, expected) in cases {
-            let got = Setting::parse(key, value).unwrap();
+            let got = BgpSetting::parse(key, value).unwrap();
             assert_eq!(got, expected, "for ({:?}, {:?})", key, value);
         }
     }
@@ -1384,9 +1287,9 @@ service bgp {
     #[test]
     fn test_setting_parse_originate_rejected() {
         // originate is multi-token (`originate <prefix> nexthop <addr>`) and
-        // is parsed by parse_bgp_body, not Setting::parse. Single-value form
+        // is parsed by parse_bgp_body, not BgpSetting::parse. Single-value form
         // surfaces a clear hint.
-        let err = Setting::parse("originate", Some("10.0.0.0/24")).unwrap_err();
+        let err = BgpSetting::parse("originate", Some("10.0.0.0/24")).unwrap_err();
         assert!(
             err.contains("originate <prefix> nexthop <addr>"),
             "expected hint message, got: {}",
@@ -1401,23 +1304,17 @@ service bgp {
             ("asn", Some("true"), "invalid asn 'true'"),
             ("asn", Some("foo"), "invalid asn 'foo'"),
             ("asn", Some("0"), "invalid asn '0': AS 0 is reserved"),
-            ("remote-as", Some("0"), "invalid remote-as '0'"),
             (
                 "hold-time",
                 Some("2"),
                 "invalid hold-time '2': must be 0 or at least 3",
             ),
             ("router-id", Some("300.0.0.0"), "invalid router-id"),
-            ("port", Some("99999"), "invalid port"),
-            ("next-hop-self", Some("yes"), "invalid next-hop-self 'yes'"),
-            ("next-hop-self", None, "next-hop-self requires a value"),
-            ("multihop", Some("yes"), "invalid multihop 'yes'"),
-            ("multihop", None, "multihop requires a value"),
             ("weird-key", Some("x"), "unknown setting 'weird-key'"),
             ("weird-key", None, "unknown setting 'weird-key'"),
         ];
         for (key, value, expected) in cases {
-            let err = Setting::parse(key, value).unwrap_err();
+            let err = BgpSetting::parse(key, value).unwrap_err();
             assert!(
                 err.contains(expected),
                 "for ({:?}, {:?}): expected {:?} in {:?}",
@@ -1760,8 +1657,6 @@ service bgp {
 
     #[test]
     fn test_parse_invalid_settings_carry_line() {
-        // Errors from Setting::parse are wrapped with the keyword's line by the
-        // recursive-descent parser.
         let cases = vec![
             ("service bgp { asn }", "asn requires a value"),
             ("service bgp { asn true }", "invalid asn 'true'"),
@@ -1770,9 +1665,34 @@ service bgp {
                 "service bgp { peer x { weird-key x } }",
                 "unknown setting 'weird-key'",
             ),
+            (
+                "service bgp { md5-key-file /etc/bgp.key }",
+                "'md5-key-file' is a peer setting, only allowed in a peer block",
+            ),
+            (
+                "service bgp { admin-down true }",
+                "'admin-down' is a peer setting, only allowed in a peer block",
+            ),
+            (
+                "service bgp { max-prefix 100 action discard }",
+                "'max-prefix' is a peer setting, only allowed in a peer block",
+            ),
+            (
+                "service bgp { peer x { router-id 1.1.1.1 } }",
+                "'router-id' is a server setting, only allowed directly under service bgp",
+            ),
+            (
+                "service bgp { peer x { hold-time 9 } }",
+                "'hold-time' is a server setting, only allowed directly under service bgp",
+            ),
+            (
+                "service bgp { peer x { originate 10.0.0.0/24 nexthop 10.0.0.1 } }",
+                "'originate' is a server setting, only allowed directly under service bgp",
+            ),
         ];
         for (input, expected) in cases {
-            let err = parse(input).unwrap_err();
+            let err = parse(&format!("\n\n{input}")).unwrap_err();
+            assert_eq!(err.line, 3, "for {:?}", input);
             assert!(
                 err.message.contains(expected),
                 "for {:?}: expected {:?} in {:?}",
@@ -1931,7 +1851,7 @@ service bgp {
     fn test_top_key_parity() {
         for &key in BgpKey::all() {
             let value = sample_for(key.value_kind());
-            let parsed = Setting::parse(key.as_str(), Some(value));
+            let parsed = BgpSetting::parse(key.as_str(), Some(value));
             assert!(
                 parsed.is_ok(),
                 "BgpKey::{:?} ({}) failed to parse value {:?}: {:?}",
