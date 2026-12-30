@@ -14,7 +14,7 @@
 
 //! The next hops in use, and what each one resolves to.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -213,6 +213,19 @@ impl NextHopTable {
             resolved: entry.resolved.clone(),
         })
         .collect()
+    }
+
+    /// How many next hops are in each state. One that isn't resolved yet is
+    /// `Pending`.
+    pub fn counts(&self) -> BTreeMap<&'static str, usize> {
+        let states = ["Reachable", "Unreachable", "Blackhole", "Loop", "Pending"];
+        let mut counts = BTreeMap::from(states.map(|state| (state, 0)));
+        for entry in self.nhs.values() {
+            let resolved = entry.resolved.as_ref();
+            let state = resolved.map_or("Pending", ResolvedNextHop::name);
+            *counts.entry(state).or_default() += 1;
+        }
+        counts
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &NextHop> {

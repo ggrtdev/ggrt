@@ -49,7 +49,7 @@ def test_install(topo: Topo, daemon: str, metric: int, krib_lines: list[str]) ->
 
     def metrics_exported() -> bool:
         out = r2.run("curl", "-s", "http://127.0.0.1:9273/metrics").stdout
-        return "bgpgg_krib_routes_installed 1" in out.splitlines()
+        return 'bgpgg_krib_route_count{state="installed",family="ipv4"} 1' in out.splitlines()
 
     # Leftovers from a crash, and routes and next hops that aren't ours.
     r2.ip(f"route add 10.98.0.0/24 via {r1.addr} proto {OUR_PROTO} metric 7")

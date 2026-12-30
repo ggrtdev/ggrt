@@ -19,12 +19,15 @@
 
 use super::metrics::{collect_peer_statistics, MetricsSnapshot, PeerMetricsSnapshot};
 use super::{BgpServer, ServerOp};
-use crate::bgp::metrics::{self, prometheus_name};
+use crate::bgp::metrics::{self, prometheus_name, snake_case};
 use crate::bgp::peer::PeerStatistics;
 use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{BgpConfig, PrometheusConfig};
 use crate::krib::KribStats;
-use crate::telemetry::prometheus::{serve, ConnectionLimits, MetricFamily, MetricType, Sample};
+use crate::telemetry::prometheus::{
+    serve, ConnectionLimits, MetricFamily, MetricType, Sample, SampleValue,
+};
+use crate::telemetry::Histogram;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -144,7 +147,7 @@ fn build_families(
         prometheus_name(metrics::PEER_COUNT),
         vec![Sample {
             labels: vec![],
-            value: snapshot.peer_total as f64,
+            value: SampleValue::Number(snapshot.peer_total as f64),
         }],
     )];
 
@@ -155,7 +158,7 @@ fn build_families(
             .iter()
             .map(|peer| Sample {
                 labels: vec![peer_label(&peer.peer_ip)],
-                value: peer.state.code() as f64,
+                value: SampleValue::Number(peer.state.code() as f64),
             })
             .collect(),
     ));
@@ -168,7 +171,7 @@ fn build_families(
             .filter_map(|peer| {
                 peer.uptime_secs.map(|uptime| Sample {
                     labels: vec![peer_label(&peer.peer_ip)],
-                    value: uptime as f64,
+                    value: SampleValue::Number(uptime as f64),
                 })
             })
             .collect(),
@@ -181,7 +184,7 @@ fn build_families(
             .iter()
             .map(|(afi_safi, count)| Sample {
                 labels: vec![("afi_safi".to_string(), afi_safi.to_string())],
-                value: *count as f64,
+                value: SampleValue::Number(*count as f64),
             })
             .collect(),
     ));
@@ -192,7 +195,7 @@ fn build_families(
             .iter()
             .map(|peer| Sample {
                 labels: vec![peer_label(&peer.peer_ip)],
-                value: select(peer) as f64,
+                value: SampleValue::Number(select(peer) as f64),
             })
             .collect::<Vec<_>>()
     };
@@ -206,7 +209,7 @@ fn build_families(
                         peer_label(&peer.peer_ip),
                         ("afi_safi".to_string(), afi_safi.to_string()),
                     ],
-                    value: *count as f64,
+                    value: SampleValue::Number(*count as f64),
                 })
             })
             .collect::<Vec<_>>()
@@ -223,7 +226,7 @@ fn build_families(
     let router_total = |select: fn(&PeerMetricsSnapshot) -> usize| {
         vec![Sample {
             labels: vec![],
-            value: snapshot.peers.iter().map(select).sum::<usize>() as f64,
+            value: SampleValue::Number(snapshot.peers.iter().map(select).sum::<usize>() as f64),
         }]
     };
     families.push(gauge(
@@ -249,7 +252,7 @@ fn build_families(
             .rss_bytes
             .map(|rss| Sample {
                 labels: vec![],
-                value: rss as f64,
+                value: SampleValue::Number(rss as f64),
             })
             .into_iter()
             .collect(),
@@ -264,7 +267,7 @@ fn build_families(
                         peer_label(peer_ip),
                         ("message_type".to_string(), msg_type.to_string()),
                     ],
-                    value: count as f64,
+                    value: SampleValue::Number(count as f64),
                 })
             })
             .collect::<Vec<_>>()
@@ -297,28 +300,98 @@ fn build_families(
     });
 
     if let Some(krib) = krib {
-        families.push(gauge(
-            prometheus_name(metrics::KRIB_ROUTES_INSTALLED),
-            vec![Sample {
-                labels: vec![],
-                value: krib.routes_installed as f64,
-            }],
-        ));
-        families.push(MetricFamily {
-            name: prometheus_name(metrics::KRIB_INSTALL_FAILURES_TOTAL),
-            metric_type: MetricType::Counter,
-            samples: krib
-                .install_failures
-                .iter()
-                .map(|(reason, count)| Sample {
-                    labels: vec![("reason".to_string(), reason.to_lowercase())],
-                    value: *count as f64,
-                })
-                .collect(),
-        });
+        families.extend(krib_families(krib));
     }
 
     families
+}
+
+fn krib_families(krib: &KribStats) -> Vec<MetricFamily> {
+    let label = |key: &str, value: &str| (key.to_string(), snake_case(value));
+    let number = |labels, value: f64| Sample {
+        labels,
+        value: SampleValue::Number(value),
+    };
+    let histogram = |labels, histogram: &Histogram| Sample {
+        labels,
+        value: SampleValue::Histogram(histogram.clone()),
+    };
+    let family = |name, metric_type, samples| MetricFamily {
+        name: prometheus_name(name),
+        metric_type,
+        samples,
+    };
+    let KribStats {
+        routes,
+        nhs,
+        counters,
+    } = krib;
+
+    let routes = routes.iter().map(|((family, state), count)| {
+        let labels = vec![label("state", state), label("family", family.name())];
+        number(labels, *count as f64)
+    });
+    let nhs = nhs
+        .iter()
+        .map(|(state, count)| number(vec![label("state", state)], *count as f64));
+    let write_failures = counters.write_failures.iter().map(|((op, reason), count)| {
+        let labels = vec![label("op", op.name()), label("reason", reason)];
+        number(labels, *count as f64)
+    });
+    let route_writes = counters
+        .route_writes
+        .iter()
+        .map(|(op, count)| number(vec![label("op", op.name())], *count as f64));
+    let kernel_writes = counters
+        .kernel_writes
+        .iter()
+        .map(|(op, times)| histogram(vec![label("op", op.name())], times));
+    let kernel_reads = counters
+        .kernel_reads
+        .iter()
+        .map(|(read_type, times)| histogram(vec![label("type", read_type.name())], times));
+    vec![
+        family(
+            metrics::KRIB_ROUTE_COUNT,
+            MetricType::Gauge,
+            routes.collect(),
+        ),
+        family(
+            metrics::KRIB_NEXT_HOP_COUNT,
+            MetricType::Gauge,
+            nhs.collect(),
+        ),
+        family(
+            metrics::KRIB_WRITE_FAILURES_TOTAL,
+            MetricType::Counter,
+            write_failures.collect(),
+        ),
+        family(
+            metrics::KRIB_ROUTE_WRITES_TOTAL,
+            MetricType::Counter,
+            route_writes.collect(),
+        ),
+        family(
+            metrics::KRIB_CONVERGENCE_MILLISECONDS,
+            MetricType::Histogram,
+            vec![histogram(vec![], &counters.convergence)],
+        ),
+        family(
+            metrics::KRIB_OP_WAIT_MILLISECONDS,
+            MetricType::Histogram,
+            vec![histogram(vec![], &counters.op_wait)],
+        ),
+        family(
+            metrics::KRIB_KERNEL_WRITE_MILLISECONDS,
+            MetricType::Histogram,
+            kernel_writes.collect(),
+        ),
+        family(
+            metrics::KRIB_KERNEL_READ_MILLISECONDS,
+            MetricType::Histogram,
+            kernel_reads.collect(),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -326,7 +399,9 @@ mod tests {
     use super::*;
     use crate::bgp::peer::BgpState;
     use crate::bgp::wire::mp::{Afi, Safi};
-    use crate::krib::KribClient;
+    use std::collections::BTreeMap;
+
+    use crate::krib::{KribClient, KribCounters, ReadType, RouteFamily, WriteOp};
     use crate::telemetry::prometheus::render;
 
     #[test]
@@ -349,10 +424,6 @@ mod tests {
             rss_bytes: Some(4096),
             krib: KribClient::disconnected(),
         };
-        let krib = KribStats {
-            routes_installed: 3,
-            install_failures: vec![("Exists", 1), ("Unreachable", 2)],
-        };
         let stats = [(
             peer_ip,
             PeerStatistics {
@@ -366,7 +437,7 @@ mod tests {
         )];
 
         assert_eq!(
-            render(&build_families(&snapshot, &stats, Some(&krib))),
+            render(&build_families(&snapshot, &stats, None)),
             "\
 # TYPE bgpgg_peer_count gauge
 bgpgg_peer_count 1
@@ -402,12 +473,63 @@ bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"keepalive\"} 4
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"update\"} 0
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"notification\"} 0
 bgpgg_messages_sent_total{peer=\"10.0.0.1\",message_type=\"route_refresh\"} 0
-# TYPE bgpgg_krib_routes_installed gauge
-bgpgg_krib_routes_installed 3
-# TYPE bgpgg_krib_install_failures_total counter
-bgpgg_krib_install_failures_total{reason=\"exists\"} 1
-bgpgg_krib_install_failures_total{reason=\"unreachable\"} 2
 "
+        );
+    }
+
+    #[test]
+    fn test_krib_families() {
+        let millis = |millis: u64| {
+            let mut histogram = Histogram::default();
+            histogram.observe(Duration::from_millis(millis));
+            histogram
+        };
+        let krib = KribStats {
+            routes: BTreeMap::from([
+                ((RouteFamily::Ipv4, "Installed"), 3),
+                ((RouteFamily::Ipv6, "Failed"), 0),
+            ]),
+            nhs: BTreeMap::from([("Reachable", 2)]),
+            counters: KribCounters {
+                write_failures: BTreeMap::from([((WriteOp::DeleteRoute, "NotFound"), 1)]),
+                route_writes: BTreeMap::from([(WriteOp::AddRoute, 4)]),
+                convergence: millis(5),
+                op_wait: millis(6),
+                kernel_writes: BTreeMap::from([(WriteOp::WriteNextHopGroup, millis(7))]),
+                kernel_reads: BTreeMap::from([(ReadType::Routes, millis(8))]),
+            },
+        };
+        let rendered = render(&krib_families(&krib));
+        // Buckets are tested with the renderer.
+        let lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| !line.contains("_bucket"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "# TYPE bgpgg_krib_route_count gauge",
+                "bgpgg_krib_route_count{state=\"installed\",family=\"ipv4\"} 3",
+                "bgpgg_krib_route_count{state=\"failed\",family=\"ipv6\"} 0",
+                "# TYPE bgpgg_krib_next_hop_count gauge",
+                "bgpgg_krib_next_hop_count{state=\"reachable\"} 2",
+                "# TYPE bgpgg_krib_write_failures_total counter",
+                "bgpgg_krib_write_failures_total{op=\"delete_route\",reason=\"not_found\"} 1",
+                "# TYPE bgpgg_krib_route_writes_total counter",
+                "bgpgg_krib_route_writes_total{op=\"add_route\"} 4",
+                "# TYPE bgpgg_krib_convergence_milliseconds histogram",
+                "bgpgg_krib_convergence_milliseconds_sum 5",
+                "bgpgg_krib_convergence_milliseconds_count 1",
+                "# TYPE bgpgg_krib_op_wait_milliseconds histogram",
+                "bgpgg_krib_op_wait_milliseconds_sum 6",
+                "bgpgg_krib_op_wait_milliseconds_count 1",
+                "# TYPE bgpgg_krib_kernel_write_milliseconds histogram",
+                "bgpgg_krib_kernel_write_milliseconds_sum{op=\"write_next_hop_group\"} 7",
+                "bgpgg_krib_kernel_write_milliseconds_count{op=\"write_next_hop_group\"} 1",
+                "# TYPE bgpgg_krib_kernel_read_milliseconds histogram",
+                "bgpgg_krib_kernel_read_milliseconds_sum{type=\"routes\"} 8",
+                "bgpgg_krib_kernel_read_milliseconds_count{type=\"routes\"} 1",
+            ]
         );
     }
 

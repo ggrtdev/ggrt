@@ -72,20 +72,31 @@ pub const MESSAGES_RECEIVED_TOTAL: &str = "MessagesReceivedTotal";
 pub const MESSAGES_SENT_TOTAL: &str = "MessagesSentTotal";
 
 // krib, with `service krib`
-pub const KRIB_ROUTES_INSTALLED: &str = "KribRoutesInstalled";
-pub const KRIB_INSTALL_FAILURES_TOTAL: &str = "KribInstallFailuresTotal";
+pub const KRIB_ROUTE_COUNT: &str = "KribRouteCount";
+pub const KRIB_NEXT_HOP_COUNT: &str = "KribNextHopCount";
+pub const KRIB_WRITE_FAILURES_TOTAL: &str = "KribWriteFailuresTotal";
+pub const KRIB_ROUTE_WRITES_TOTAL: &str = "KribRouteWritesTotal";
+// Histograms. Push sinks get each as two cumulative counters, with a Sum and
+// a Count suffix.
+pub const KRIB_CONVERGENCE_MILLISECONDS: &str = "KribConvergenceMilliseconds";
+pub const KRIB_OP_WAIT_MILLISECONDS: &str = "KribOpWaitMilliseconds";
+pub const KRIB_KERNEL_WRITE_MILLISECONDS: &str = "KribKernelWriteMilliseconds";
+pub const KRIB_KERNEL_READ_MILLISECONDS: &str = "KribKernelReadMilliseconds";
 
 /// Prometheus exposition name: snake_case with the daemon prefix,
 /// e.g. "PeerCount" -> "bgpgg_peer_count".
 pub fn prometheus_name(metric: &str) -> String {
-    let mut name = String::from("bgpgg");
-    for ch in metric.chars() {
-        if ch.is_ascii_uppercase() {
+    format!("bgpgg_{}", snake_case(metric))
+}
+
+/// A PascalCase name in snake_case, e.g. "AddRoute" -> "add_route".
+pub fn snake_case(pascal_case: &str) -> String {
+    let mut name = String::new();
+    for ch in pascal_case.chars() {
+        if ch.is_ascii_uppercase() && !name.is_empty() {
             name.push('_');
-            name.push(ch.to_ascii_lowercase());
-        } else {
-            name.push(ch);
         }
+        name.push(ch.to_ascii_lowercase());
     }
     name
 }

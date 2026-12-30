@@ -35,12 +35,15 @@ use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
+use crate::telemetry::Histogram;
+
 pub const CONTENT_TYPE_TEXT: &str = "text/plain; version=0.0.4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricType {
     Counter,
     Gauge,
+    Histogram,
 }
 
 impl MetricType {
@@ -48,14 +51,21 @@ impl MetricType {
         match self {
             MetricType::Counter => "counter",
             MetricType::Gauge => "gauge",
+            MetricType::Histogram => "histogram",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum SampleValue {
+    Number(f64),
+    Histogram(Histogram),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub labels: Vec<(String, String)>,
-    pub value: f64,
+    pub value: SampleValue,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +76,8 @@ pub struct MetricFamily {
 }
 
 /// Render text exposition format 0.0.4: a `# TYPE` line per family, then one
-/// line per sample. Families with no samples are skipped.
+/// line per sample, or several for a histogram. Families with no samples are
+/// skipped.
 pub fn render(families: &[MetricFamily]) -> String {
     let mut out = String::new();
     for family in families {
@@ -80,21 +91,52 @@ pub fn render(families: &[MetricFamily]) -> String {
             family.metric_type.as_str()
         );
         for sample in &family.samples {
-            out.push_str(&family.name);
-            if !sample.labels.is_empty() {
-                out.push('{');
-                for (index, (key, value)) in sample.labels.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(out, "{}=\"{}\"", key, escape_label_value(value));
+            match &sample.value {
+                SampleValue::Number(value) => {
+                    write_line(&mut out, &family.name, &sample.labels, *value);
                 }
-                out.push('}');
+                SampleValue::Histogram(histogram) => {
+                    write_histogram(&mut out, &family.name, &sample.labels, histogram);
+                }
             }
-            let _ = writeln!(out, " {}", sample.value);
         }
     }
     out
+}
+
+fn write_histogram(
+    out: &mut String,
+    name: &str,
+    labels: &[(String, String)],
+    histogram: &Histogram,
+) {
+    let count = histogram.count() as f64;
+    let buckets = histogram
+        .cumulative_buckets()
+        .map(|(bound, count)| (bound.to_string(), count as f64))
+        .chain([("+Inf".to_string(), count)]);
+    for (bound, count) in buckets {
+        let mut labels = labels.to_vec();
+        labels.push(("le".to_string(), bound));
+        write_line(out, &format!("{name}_bucket"), &labels, count);
+    }
+    write_line(out, &format!("{name}_sum"), labels, histogram.sum_ms());
+    write_line(out, &format!("{name}_count"), labels, count);
+}
+
+fn write_line(out: &mut String, name: &str, labels: &[(String, String)], value: f64) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (index, (key, value)) in labels.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}=\"{}\"", key, escape_label_value(value));
+        }
+        out.push('}');
+    }
+    let _ = writeln!(out, " {}", value);
 }
 
 fn escape_label_value(value: &str) -> String {
@@ -242,7 +284,7 @@ mod tests {
                         .into_iter()
                         .map(|(key, val)| (key.to_string(), val.to_string()))
                         .collect(),
-                    value,
+                    value: SampleValue::Number(value),
                 })
                 .collect(),
         }
@@ -275,6 +317,45 @@ mod tests {
              bgpgg_messages_received_total{peer=\"10.0.0.1\",type=\"update\"} 42\n\
              # TYPE bgpgg_process_memory_bytes gauge\n\
              bgpgg_process_memory_bytes 1.5\n"
+        );
+    }
+
+    #[test]
+    fn test_render_histogram() {
+        let mut histogram = Histogram::default();
+        for millis in [1, 20, 60_000] {
+            histogram.observe(Duration::from_millis(millis));
+        }
+        let family = MetricFamily {
+            name: "probe".to_string(),
+            metric_type: MetricType::Histogram,
+            samples: vec![Sample {
+                labels: vec![("op".to_string(), "add".to_string())],
+                value: SampleValue::Histogram(histogram),
+            }],
+        };
+        assert_eq!(
+            render(&[family]),
+            "\
+# TYPE probe histogram
+probe_bucket{op=\"add\",le=\"0.1\"} 0
+probe_bucket{op=\"add\",le=\"0.5\"} 0
+probe_bucket{op=\"add\",le=\"1\"} 1
+probe_bucket{op=\"add\",le=\"5\"} 1
+probe_bucket{op=\"add\",le=\"10\"} 1
+probe_bucket{op=\"add\",le=\"50\"} 2
+probe_bucket{op=\"add\",le=\"100\"} 2
+probe_bucket{op=\"add\",le=\"250\"} 2
+probe_bucket{op=\"add\",le=\"500\"} 2
+probe_bucket{op=\"add\",le=\"1000\"} 2
+probe_bucket{op=\"add\",le=\"2500\"} 2
+probe_bucket{op=\"add\",le=\"5000\"} 2
+probe_bucket{op=\"add\",le=\"10000\"} 2
+probe_bucket{op=\"add\",le=\"30000\"} 2
+probe_bucket{op=\"add\",le=\"+Inf\"} 3
+probe_sum{op=\"add\"} 60021
+probe_count{op=\"add\"} 3
+"
         );
     }
 

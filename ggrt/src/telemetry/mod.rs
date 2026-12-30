@@ -37,11 +37,13 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 mod capture;
 mod emf;
+mod histogram;
 mod json;
 pub mod prometheus;
 
 pub use capture::CaptureSink;
 pub use emf::EmfSink;
+pub use histogram::Histogram;
 pub use json::JsonSink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

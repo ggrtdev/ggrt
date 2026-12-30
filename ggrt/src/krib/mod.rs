@@ -32,6 +32,7 @@ mod mem;
 mod nh;
 mod resolve;
 mod rib;
+mod stats;
 mod task;
 mod tbl_group;
 mod tbl_nh;
@@ -39,6 +40,7 @@ mod tbl_route;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -54,6 +56,7 @@ pub use linux::LinuxKernel;
 pub use mem::MemoryKernel;
 pub use resolve::{Gateways, ResolvedNextHop};
 pub use rib::KribChange;
+pub use stats::{KribCounters, KribStats, ReadType, RouteFamily, WriteOp};
 pub use task::start;
 
 use crate::net::IpNetwork;
@@ -309,19 +312,17 @@ pub enum KribOp {
     /// Whether our routes stay in the kernel when krib stops.
     GetRetainFib(oneshot::Sender<bool>),
     SetRetainFib(bool),
-    /// Counts for metrics. None without installs.
+    /// None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
     Shutdown(oneshot::Sender<()>),
 }
 
-/// Counts for metrics.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KribStats {
-    /// Routes the kernel has from us.
-    pub routes_installed: usize,
-    /// Failed installs since start, per error reason, sorted by reason.
-    pub install_failures: Vec<(&'static str, u64)>,
+/// An op on its way to krib.
+#[derive(Debug)]
+struct QueuedOp {
+    op: KribOp,
+    sent_at: Instant,
 }
 
 /// Where a route stands with the kernel.
@@ -343,6 +344,33 @@ pub enum RouteState {
     Kernel,
     /// Not installed: one of our interfaces is on this subnet.
     Skipped,
+}
+
+impl RouteState {
+    /// The states of our routes.
+    const OURS: [&'static str; 7] = [
+        "Installed",
+        "Pending",
+        "Unreachable",
+        "Blackhole",
+        "Failed",
+        "Stale",
+        "Skipped",
+    ];
+
+    /// The state as a metric dimension value.
+    fn name(&self) -> &'static str {
+        match self {
+            RouteState::Installed => "Installed",
+            RouteState::Pending => "Pending",
+            RouteState::Unreachable => "Unreachable",
+            RouteState::Blackhole => "Blackhole",
+            RouteState::Failed(_) => "Failed",
+            RouteState::Stale => "Stale",
+            RouteState::Kernel => "Kernel",
+            RouteState::Skipped => "Skipped",
+        }
+    }
 }
 
 /// A route krib has, and its state.
@@ -382,10 +410,13 @@ pub struct RouteFamilies {
     pub ipv6: bool,
 }
 
+#[derive(Debug)]
+struct KribStopped;
+
 /// Handle to krib. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct KribClient {
-    tx: mpsc::UnboundedSender<KribOp>,
+    tx: mpsc::UnboundedSender<QueuedOp>,
     /// Kernel metric of our routes. None if krib installs none.
     metric: Option<u32>,
 }
@@ -397,27 +428,34 @@ impl KribClient {
         KribClient { tx, metric: None }
     }
 
+    /// Fails if krib has stopped.
+    fn send(&self, op: KribOp) -> Result<(), KribStopped> {
+        let sent_at = Instant::now();
+        let queued = QueuedOp { op, sent_at };
+        self.tx.send(queued).map_err(|_| KribStopped)
+    }
+
     /// Applies changes to protocols' best routes. Does nothing if krib has stopped.
     pub fn update(&self, changes: Vec<KribChange>) {
-        let _ = self.tx.send(KribOp::BestRouteChange(changes));
+        let _ = self.send(KribOp::BestRouteChange(changes));
     }
 
     /// Removes all routes of a protocol. Does nothing if krib has stopped.
     pub fn remove_protocol(&self, protocol: RouteProtocol) {
-        let _ = self.tx.send(KribOp::RemoveProtocol(protocol));
+        let _ = self.send(KribOp::RemoveProtocol(protocol));
     }
 
     /// Tells krib that the protocols have sent all their routes after a start.
     /// It then deletes the routes left from before that none of them sent.
     pub fn converged(&self) {
-        let _ = self.tx.send(KribOp::Converged);
+        let _ = self.send(KribOp::Converged);
     }
 
     /// Families of our routes left in the kernel from the last run. krib keeps
     /// the routes until `converged`. None if krib has stopped.
     pub async fn stale_families(&self) -> Option<RouteFamilies> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::StaleFamilies(reply_tx)).ok()?;
+        self.send(KribOp::StaleFamilies(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
@@ -425,14 +463,14 @@ impl KribClient {
     /// stopped.
     pub async fn retains_fib(&self) -> Option<bool> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::GetRetainFib(reply_tx)).ok()?;
+        self.send(KribOp::GetRetainFib(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
     /// Sets whether our routes stay in the kernel when krib stops. Does nothing
     /// without installs or if krib has stopped.
     pub fn set_retain_fib(&self, retain_fib: bool) {
-        let _ = self.tx.send(KribOp::SetRetainFib(retain_fib));
+        let _ = self.send(KribOp::SetRetainFib(retain_fib));
     }
 
     pub fn is_connected(&self) -> bool {
@@ -444,7 +482,7 @@ impl KribClient {
     pub async fn iface(&self, name: &str) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let op = KribOp::InterfaceByName(name.to_string(), reply_tx);
-        self.tx.send(op).ok()?;
+        self.send(op).ok()?;
         reply_rx.await.ok()?
     }
 
@@ -459,8 +497,7 @@ impl KribClient {
     /// the peer uses none that has it, or several have it and there is no route.
     pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(KribOp::GetSessionInterface(addrs, reply_tx))
+        self.send(KribOp::GetSessionInterface(addrs, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
     }
@@ -476,8 +513,7 @@ impl KribClient {
     /// has no route to the peer. A default route or a blackhole doesn't count.
     pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(KribOp::GetNextHopInterface(addrs, reply_tx))
+        self.send(KribOp::GetNextHopInterface(addrs, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
     }
@@ -487,7 +523,7 @@ impl KribClient {
     /// none or krib has stopped.
     pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
+        self.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
     }
 
@@ -504,24 +540,24 @@ impl KribClient {
     /// Tracks next hops. Their states come as an event, also of those that
     /// are already tracked.
     pub fn track_nhs(&self, nhs: Vec<NextHop>) {
-        let _ = self.tx.send(KribOp::TrackNextHops(nhs));
+        let _ = self.send(KribOp::TrackNextHops(nhs));
     }
 
     pub fn untrack_nhs(&self, nhs: Vec<NextHop>) {
-        let _ = self.tx.send(KribOp::UntrackNextHops(nhs));
+        let _ = self.send(KribOp::UntrackNextHops(nhs));
     }
 
     /// Receives what changes in krib from now on.
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent> {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let _ = self.tx.send(KribOp::Watch(events_tx));
+        let _ = self.send(KribOp::Watch(events_tx));
         events_rx
     }
 
     /// Every interface. None if krib has stopped.
     pub async fn ifaces(&self) -> Option<Vec<InterfaceInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListInterfaces(reply_tx)).ok()?;
+        self.send(KribOp::ListInterfaces(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
@@ -529,7 +565,7 @@ impl KribClient {
     /// krib has stopped.
     pub async fn prefixes(&self) -> Option<Vec<IpNetwork>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListPrefixes(reply_tx)).ok()?;
+        self.send(KribOp::ListPrefixes(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
@@ -537,28 +573,28 @@ impl KribClient {
     /// stale one, then the kernel's by metric. None if krib has stopped.
     pub async fn routes(&self, prefixes: Vec<IpNetwork>) -> Option<Vec<RouteInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListRoutes(prefixes, reply_tx)).ok()?;
+        self.send(KribOp::ListRoutes(prefixes, reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
     /// Every next hop in use, in no order. None if krib has stopped.
     pub async fn nhs(&self) -> Option<Vec<NextHopInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListNextHops(reply_tx)).ok()?;
+        self.send(KribOp::ListNextHops(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
-    /// Counts for metrics. None without installs or if krib has stopped.
+    /// krib's metrics. None without installs or if krib has stopped.
     pub async fn stats(&self) -> Option<KribStats> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::Stats(reply_tx)).ok()?;
+        self.send(KribOp::Stats(reply_tx)).ok()?;
         reply_rx.await.ok()?
     }
 
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(KribOp::Shutdown(reply_tx)).is_ok() {
+        if self.send(KribOp::Shutdown(reply_tx)).is_ok() {
             let _ = reply_rx.await;
         }
     }

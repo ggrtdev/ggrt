@@ -30,7 +30,8 @@ use super::tbl_nh::NextHopTable;
 use super::tbl_route::{Destination, InstallState, NextHopGroup, Route, RouteTable};
 use super::{
     InterfaceIndex, KernelNextHop, KernelNextHops, KernelRoute, NextHop, NextHopInfo,
-    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteInfo, RouteProtocol, RouteState, Weight,
+    NextHopUpdate, ProtocolRoute, RouteFamilies, RouteFamily, RouteInfo, RouteProtocol, RouteState,
+    Weight,
 };
 use crate::net::IpNetwork;
 
@@ -848,11 +849,6 @@ impl Rib {
         if let Some((protocol, group)) = dest.selected() {
             let nhs = self.route_nhs(prefix).unwrap_or_default();
             let gateways: Vec<FibNextHop> = nhs.iter().map(FibNextHop::from).collect();
-            let state = if self.changed_prefixes.contains(prefix) {
-                RouteState::Pending
-            } else {
-                self.route_state(dest, group, !gateways.is_empty())
-            };
             infos.push(RouteInfo {
                 prefix: *prefix,
                 protocol: Some(protocol),
@@ -860,7 +856,7 @@ impl Rib {
                 kind: FibRouteKind::Unicast,
                 nhs: group.nhs.keys().copied().collect(),
                 gateways,
-                state,
+                state: self.route_state(prefix, dest, group),
             });
         }
         let in_kernel = |metric, kind, gateways: &[FibNextHop], state| RouteInfo {
@@ -889,9 +885,43 @@ impl Rib {
         infos
     }
 
-    /// The state of our route through `group`, with nothing left to write for
-    /// its prefix.
-    fn route_state(&self, dest: &Destination, group: &NextHopGroup, reachable: bool) -> RouteState {
+    /// How many routes of ours are in each state, per family.
+    pub fn route_counts(&self) -> BTreeMap<(RouteFamily, &'static str), usize> {
+        let families = [RouteFamily::Ipv4, RouteFamily::Ipv6];
+        let mut counts: BTreeMap<_, _> = families
+            .into_iter()
+            .flat_map(|family| RouteState::OURS.map(|state| ((family, state), 0)))
+            .collect();
+        for (prefix, dest) in self.routes.iter() {
+            let family = match prefix {
+                IpNetwork::V4(_) => RouteFamily::Ipv4,
+                IpNetwork::V6(_) => RouteFamily::Ipv6,
+            };
+            let selected = dest.selected();
+            let selected = selected.map(|(_, group)| self.route_state(&prefix, dest, group));
+            let stale = dest.has_stale_route().then_some(RouteState::Stale);
+            for state in selected.into_iter().chain(stale) {
+                *counts.entry((family, state.name())).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// How many next hops in use are in each state.
+    pub fn nh_counts(&self) -> BTreeMap<&'static str, usize> {
+        self.next_hops.counts()
+    }
+
+    /// The state of our route for `prefix`, through `group`.
+    fn route_state(
+        &self,
+        prefix: &IpNetwork,
+        dest: &Destination,
+        group: &NextHopGroup,
+    ) -> RouteState {
+        if self.changed_prefixes.contains(prefix) {
+            return RouteState::Pending;
+        }
         match &dest.install_state {
             InstallState::Installed(_) => return RouteState::Installed,
             InstallState::Failed(err) => return RouteState::Failed(err.clone()),
@@ -901,11 +931,13 @@ impl Rib {
             return RouteState::Skipped;
         }
         let mut blackhole = false;
+        let mut reachable = false;
         for nh in group.nhs.keys() {
             match self.next_hops.resolved(nh) {
                 None => return RouteState::Pending,
                 Some(ResolvedNextHop::Blackhole { .. }) => blackhole = true,
-                Some(_) => {}
+                Some(ResolvedNextHop::Reachable { .. }) => reachable = true,
+                Some(ResolvedNextHop::Unreachable | ResolvedNextHop::Loop) => {}
             }
         }
         if reachable {
