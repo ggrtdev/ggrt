@@ -690,8 +690,8 @@ async fn test_loc_rib_stores_multiple_paths() {
         .await;
     }
 
-    // S2 should have 2 paths for the same prefix (one from each peer)
-    poll_rib(&[(
+    // S2 should have 2 paths for the same prefix (one from each peer), in either order
+    poll_rib_addpath(&[(
         &server2,
         vec![Route {
             paths: vec![
