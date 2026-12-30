@@ -178,7 +178,7 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 
 `max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
 
-`family l2vpn evpn` carries EVPN routes of types 1 to 5 (RFC 7432, RFC 9136), for example to reflect them between the VTEPs of a VXLAN fabric. We pass them on but don't install them, and discard routes of other types. `add-path-send` doesn't apply to EVPN.
+`family l2vpn evpn` carries EVPN routes of types 1 to 5 (RFC 7432, RFC 9136), for example to reflect them between the VTEPs of a VXLAN fabric. We pass them on but don't install them, and discard routes of other types. [ggsh](../ggrt/ggsh.md#operational-commands) shows them, and [policies](policy.md#evpn-routes) can match their type, Route Distinguisher and VNI. `add-path-send` doesn't apply to EVPN.
 
 By default we remove the Encapsulation and Router's MAC extended communities from every route. A VTEP that gets an EVPN route without the Encapsulation community assumes MPLS, not VXLAN, unless its own config says otherwise. In a VXLAN fabric, turn on both `tunnel-encap-accept` and `tunnel-encap-send` for each EVPN peer. [Tunnel Encapsulation](tunnel-encapsulation.md#filtering) has a route reflector example.
 

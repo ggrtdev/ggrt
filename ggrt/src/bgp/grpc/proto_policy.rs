@@ -137,6 +137,9 @@ pub(super) fn proto_to_statement_config(
             ls_instance_id: c.ls_instance_id,
             ls_node_as: c.ls_node_as,
             ls_node_router_id: c.ls_node_router_id,
+            route_distinguisher: c.route_distinguisher,
+            evpn_route_type: c.evpn_route_type,
+            evpn_vni: c.evpn_vni,
             match_tunnel_encap: None,
             match_tunnel_type: None,
             match_tunnel_color: None,
@@ -354,6 +357,9 @@ pub(super) fn policy_info_to_proto(info: PolicyInfoResponse) -> PolicyInfo {
                 ls_instance_id: s.conditions.ls_instance_id,
                 ls_node_as: s.conditions.ls_node_as,
                 ls_node_router_id: s.conditions.ls_node_router_id,
+                route_distinguisher: s.conditions.route_distinguisher,
+                evpn_route_type: s.conditions.evpn_route_type,
+                evpn_vni: s.conditions.evpn_vni,
             });
 
             StatementInfo {

@@ -65,7 +65,7 @@ show rpki validate <prefix> origin <asn>
 show version
 ```
 
-AFIs accepted in show commands: `ipv4`, `ipv6`, `ls`. SAFIs: `unicast`, `multicast`.
+AFIs accepted in show commands: `ipv4`, `ipv6`, `l2vpn`, `ls`. SAFIs: `unicast`, `multicast`, `evpn`, `link-state`, `link-state-vpn`.
 
 Routes with tunnels ([Tunnel Encapsulation](../bgp/tunnel-encapsulation.md)) show one line per tunnel:
 
@@ -84,6 +84,27 @@ Total routes: 1
 ```
 
 `encap:ip-in-ip(7)` is the Encapsulation extended community: a tunnel of that type to the next hop. `mac:<mac>` is the Router's MAC extended community. Tunnels show their type by name and number, or `type <N>` (`encap:<N>`) for types ggrt doesn't decode. Tunnel parameters show as received, in order. Ones ggrt doesn't read, malformed ones and ones the tunnel type doesn't use show as `sub-tlv <code>`, and so do all parameters of tunnel types ggrt doesn't decode. See [Tunnel Encapsulation](../bgp/tunnel-encapsulation.md) for which parameters count.
+
+EVPN routes show their type by name and number, then the fields that tell them apart. The `evpn` line has the other fields, which can differ between paths:
+
+```
+ggsh> show bgp routes l2vpn evpn
+  mac-ip(2)  rd 65000:100  tag 0  mac 02:00:00:00:00:01  ip 192.168.1.1
+    via 10.0.0.11  lp 100
+        evpn: vni 100  l3-vni 5000
+        communities: rt:65000:100 encap:vxlan(8)
+  inclusive-multicast(3)  rd 65000:100  tag 0  originator 10.0.0.11
+    via 10.0.0.11  lp 100
+        communities: rt:65000:100 encap:vxlan(8)
+  ip-prefix(5)  rd 65000:200  tag 0  prefix 10.1.0.0/16
+    via 10.0.0.11  lp 100
+        evpn: vni 5000
+        communities: rt:65000:200 encap:vxlan(8)
+
+Total routes: 3
+```
+
+`vni` is the whole 24-bit label field of the route. With MPLS, the label is its first 20 bits. An ESI (`esi`) and a `gateway` show only if they are set. Policy matches the type and the VNI with [the same names and values](../bgp/policy.md#evpn-routes).
 
 See [krib](../krib/configuration.md#show-routes-and-next-hops) for what the `show krib` commands show.
 

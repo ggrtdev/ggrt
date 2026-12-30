@@ -365,6 +365,7 @@ message Route {
     oneof key {
         string prefix = 2;     // IP unicast: CIDR format
         LsNlri ls_nlri = 3;   // BGP-LS: NLRI key
+        EvpnNlri evpn_nlri = 4;  // EVPN: NLRI key
     }
 }
 
@@ -396,6 +397,56 @@ message Path {
     optional string link_local_next_hop = 19;
     // RFC 9012: Tunnel Encapsulation attribute
     repeated TunnelEncapTlv tunnel_encap = 20;
+    // Set on EVPN routes
+    optional EvpnAttributes evpn_attributes = 21;
+}
+
+// Key of an EVPN route (RFC 7432 Section 7, RFC 9136 Section 3.1)
+message EvpnNlri {
+    message EthernetAd {
+        bytes esi = 1;  // Ethernet Segment Identifier, 10 octets
+        uint32 ethernet_tag = 2;
+    }
+
+    message MacIp {
+        uint32 ethernet_tag = 1;
+        bytes mac_address = 2;  // 6 octets
+        optional string ip_address = 3;
+    }
+
+    message InclusiveMulticast {
+        uint32 ethernet_tag = 1;
+        string originator = 2;  // IP address of the originating router
+    }
+
+    message EthernetSegment {
+        bytes esi = 1;  // 10 octets
+        string originator = 2;
+    }
+
+    message IpPrefix {
+        uint32 ethernet_tag = 1;
+        string prefix = 2;  // CIDR format
+    }
+
+    string route_distinguisher = 1;  // e.g. "65000:100", or "0x" and 16 hex digits
+    oneof route {
+        EthernetAd ethernet_ad = 2;                  // Type 1
+        MacIp mac_ip = 3;                            // Type 2
+        InclusiveMulticast inclusive_multicast = 4;  // Type 3
+        EthernetSegment ethernet_segment = 5;        // Type 4
+        IpPrefix ip_prefix = 6;                      // Type 5
+    }
+}
+
+// Fields of an EVPN route outside its key. Each path has its own.
+message EvpnAttributes {
+    // Types 1, 2 and 5: the 24 bits of the MPLS Label field. A VNI with VXLAN
+    // (RFC 8365 Section 5.1.3). With MPLS, the label is the first 20 bits.
+    optional uint32 label = 1;
+    optional uint32 label2 = 2;   // Type 2: MPLS Label2, of the IP-VRF
+    optional bytes esi = 3;       // Types 2 and 5, 10 octets
+    optional string gateway = 4;  // Type 5: gateway IP address
 }
 
 // Tunnel Encapsulation TLV (RFC 9012 Section 2)
@@ -798,6 +849,9 @@ message ConditionsConfig {
     optional uint64 ls_instance_id = 13;
     optional uint32 ls_node_as = 14;
     optional string ls_node_router_id = 15;
+    optional string route_distinguisher = 16;  // EVPN or BGP-LS-VPN, e.g. "65000:100"
+    optional string evpn_route_type = 17;      // e.g. "mac-ip"
+    optional uint32 evpn_vni = 18;
 }
 
 message MatchSetRef {

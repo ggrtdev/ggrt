@@ -15,11 +15,13 @@
 use crate::util::{parse_afi, parse_safi};
 use ggrt::bgp::grpc::proto::tunnel_encap_sub_tlv::SubTlv;
 use ggrt::bgp::grpc::proto::{
-    extended_community, route, AddPathSendMode, AdminState, AsPathSegment, AsPathSegmentType,
-    BgpState, ExtendedCommunity, LargeCommunity, ListRoutesRequest, LsNlri, LsNlriType,
-    LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv, TunnelEncapTlv,
+    evpn_nlri, extended_community, route, AddPathSendMode, AdminState, AsPathSegment,
+    AsPathSegmentType, BgpState, EvpnAttributes, EvpnNlri, ExtendedCommunity, LargeCommunity,
+    ListRoutesRequest, LsNlri, LsNlriType, LsProtocolId, Path, RibType, Route, TunnelEncapSubTlv,
+    TunnelEncapTlv,
 };
 use ggrt::bgp::grpc::BgpClient;
+use ggrt::bgp::wire::evpn_nlri::EvpnRouteType;
 use ggrt::bgp::wire::tunnel::TunnelType;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -373,6 +375,7 @@ fn print_routes(routes: &[Route]) {
         let prefix_str = match &route.key {
             Some(route::Key::Prefix(p)) => p.clone(),
             Some(route::Key::LsNlri(nlri)) => format_ls_nlri(nlri),
+            Some(route::Key::EvpnNlri(nlri)) => format_evpn_nlri(nlri),
             None => "unknown".to_string(),
         };
 
@@ -407,6 +410,10 @@ fn print_routes(routes: &[Route]) {
 
             println!("    {}{}", via_parts.join("  "), best);
 
+            let evpn_attrs = path.evpn_attributes.as_ref().map(format_evpn_attrs);
+            if let Some(attrs) = evpn_attrs.filter(|attrs| !attrs.is_empty()) {
+                println!("        evpn: {}", attrs);
+            }
             let comms = format_comms(path);
             if !comms.is_empty() {
                 println!("        communities: {}", comms);
@@ -527,6 +534,83 @@ fn format_ls_nlri(nlri: &LsNlri) -> String {
     format!("LS/{}/{} {}", nlri_type, protocol, node_info)
 }
 
+/// An EVPN route: its type, then the fields of its key.
+fn format_evpn_nlri(nlri: &EvpnNlri) -> String {
+    let rd = &nlri.route_distinguisher;
+    let (route_type, fields) = match &nlri.route {
+        Some(evpn_nlri::Route::EthernetAd(route)) => (
+            EvpnRouteType::EthernetAd,
+            format!(
+                "esi {}  tag {}",
+                format_octets(&route.esi),
+                route.ethernet_tag
+            ),
+        ),
+        Some(evpn_nlri::Route::MacIp(route)) => {
+            let mac = format_octets(&route.mac_address);
+            let mut fields = format!("tag {}  mac {}", route.ethernet_tag, mac);
+            if let Some(addr) = &route.ip_address {
+                fields.push_str(&format!("  ip {}", addr));
+            }
+            (EvpnRouteType::MacIp, fields)
+        }
+        Some(evpn_nlri::Route::InclusiveMulticast(route)) => (
+            EvpnRouteType::InclusiveMulticast,
+            format!(
+                "tag {}  originator {}",
+                route.ethernet_tag, route.originator
+            ),
+        ),
+        Some(evpn_nlri::Route::EthernetSegment(route)) => (
+            EvpnRouteType::EthernetSegment,
+            format!(
+                "esi {}  originator {}",
+                format_octets(&route.esi),
+                route.originator
+            ),
+        ),
+        Some(evpn_nlri::Route::IpPrefix(route)) => (
+            EvpnRouteType::IpPrefix,
+            format!("tag {}  prefix {}", route.ethernet_tag, route.prefix),
+        ),
+        None => return format!("evpn  rd {}", rd),
+    };
+    format!(
+        "{}({})  rd {}  {}",
+        route_type,
+        route_type.code(),
+        rd,
+        fields
+    )
+}
+
+/// The fields of an EVPN route outside its key. Leaves out an ESI and a gateway
+/// of all zeros.
+fn format_evpn_attrs(attrs: &EvpnAttributes) -> String {
+    let mut parts = Vec::new();
+    if let Some(label) = attrs.label {
+        parts.push(format!("vni {}", label));
+    }
+    if let Some(label2) = attrs.label2 {
+        parts.push(format!("l3-vni {}", label2));
+    }
+    if let Some(esi) = attrs
+        .esi
+        .as_ref()
+        .filter(|esi| esi.iter().any(|octet| *octet != 0))
+    {
+        parts.push(format!("esi {}", format_octets(esi)));
+    }
+    if let Some(gateway) = attrs
+        .gateway
+        .as_deref()
+        .filter(|addr| !matches!(*addr, "0.0.0.0" | "::"))
+    {
+        parts.push(format!("gateway {}", gateway));
+    }
+    parts.join("  ")
+}
+
 fn format_comms(path: &Path) -> String {
     let mut parts = Vec::new();
 
@@ -631,7 +715,7 @@ fn format_sub_tlv(sub_tlv: &TunnelEncapSubTlv) -> String {
                 parts.push(format!("vn-id {}", vn_id));
             }
             if let Some(mac) = &encap.mac_address {
-                parts.push(format!("mac {}", format_mac(mac)));
+                parts.push(format!("mac {}", format_octets(mac)));
             }
             if parts.is_empty() {
                 String::from("encapsulation")
@@ -690,8 +774,9 @@ fn tunnel_type_name(code: u32) -> Option<TunnelType> {
     u16::try_from(code).ok().and_then(TunnelType::from_code)
 }
 
-fn format_mac(mac: &[u8]) -> String {
-    let octets: Vec<String> = mac.iter().map(|byte| format!("{:02x}", byte)).collect();
+/// A MAC address or an ESI.
+fn format_octets(octets: &[u8]) -> String {
+    let octets: Vec<String> = octets.iter().map(|byte| format!("{:02x}", byte)).collect();
     octets.join(":")
 }
 
@@ -854,6 +939,109 @@ mod tests {
         assert_eq!(format_ext_comm(&encap(7)), "encap:ip-in-ip(7)");
         assert_eq!(format_ext_comm(&encap(8)), "encap:vxlan(8)");
         assert_eq!(format_ext_comm(&encap(19)), "encap:19");
+    }
+
+    #[test]
+    fn test_format_evpn() {
+        let esi: Vec<u8> = (0..10).collect();
+        let mac = vec![2, 0, 0, 0, 0, 1];
+        let no_attrs = EvpnAttributes::default();
+        let cases = [
+            (
+                evpn_nlri::Route::EthernetAd(evpn_nlri::EthernetAd {
+                    esi: esi.clone(),
+                    ethernet_tag: 10,
+                }),
+                EvpnAttributes {
+                    label: Some(100),
+                    ..Default::default()
+                },
+                "ethernet-ad(1)  rd 65000:1  esi 00:01:02:03:04:05:06:07:08:09  tag 10",
+                "vni 100",
+            ),
+            (
+                evpn_nlri::Route::MacIp(evpn_nlri::MacIp {
+                    ethernet_tag: 0,
+                    mac_address: mac.clone(),
+                    ip_address: Some("192.168.1.1".to_string()),
+                }),
+                EvpnAttributes {
+                    label: Some(100),
+                    label2: Some(5000),
+                    esi: Some(esi.clone()),
+                    gateway: None,
+                },
+                "mac-ip(2)  rd 65000:1  tag 0  mac 02:00:00:00:00:01  ip 192.168.1.1",
+                "vni 100  l3-vni 5000  esi 00:01:02:03:04:05:06:07:08:09",
+            ),
+            (
+                evpn_nlri::Route::MacIp(evpn_nlri::MacIp {
+                    ethernet_tag: 0,
+                    mac_address: mac,
+                    ip_address: None,
+                }),
+                EvpnAttributes {
+                    label: Some(100),
+                    esi: Some(vec![0; 10]),
+                    ..Default::default()
+                },
+                "mac-ip(2)  rd 65000:1  tag 0  mac 02:00:00:00:00:01",
+                "vni 100",
+            ),
+            (
+                evpn_nlri::Route::InclusiveMulticast(evpn_nlri::InclusiveMulticast {
+                    ethernet_tag: 0,
+                    originator: "10.0.0.2".to_string(),
+                }),
+                no_attrs.clone(),
+                "inclusive-multicast(3)  rd 65000:1  tag 0  originator 10.0.0.2",
+                "",
+            ),
+            (
+                evpn_nlri::Route::EthernetSegment(evpn_nlri::EthernetSegment {
+                    esi,
+                    originator: "10.0.0.2".to_string(),
+                }),
+                no_attrs,
+                "ethernet-segment(4)  rd 65000:1  esi 00:01:02:03:04:05:06:07:08:09  \
+                 originator 10.0.0.2",
+                "",
+            ),
+            (
+                evpn_nlri::Route::IpPrefix(evpn_nlri::IpPrefix {
+                    ethernet_tag: 0,
+                    prefix: "10.1.0.0/16".to_string(),
+                }),
+                EvpnAttributes {
+                    label: Some(5000),
+                    gateway: Some("10.0.0.9".to_string()),
+                    ..Default::default()
+                },
+                "ip-prefix(5)  rd 65000:1  tag 0  prefix 10.1.0.0/16",
+                "vni 5000  gateway 10.0.0.9",
+            ),
+            (
+                evpn_nlri::Route::IpPrefix(evpn_nlri::IpPrefix {
+                    ethernet_tag: 0,
+                    prefix: "2001:db8::/32".to_string(),
+                }),
+                EvpnAttributes {
+                    label: Some(5000),
+                    gateway: Some("::".to_string()),
+                    ..Default::default()
+                },
+                "ip-prefix(5)  rd 65000:1  tag 0  prefix 2001:db8::/32",
+                "vni 5000",
+            ),
+        ];
+        for (route, attrs, want_nlri, want_attrs) in cases {
+            let nlri = EvpnNlri {
+                route_distinguisher: "65000:1".to_string(),
+                route: Some(route),
+            };
+            assert_eq!(format_evpn_nlri(&nlri), want_nlri);
+            assert_eq!(format_evpn_attrs(&attrs), want_attrs, "{want_nlri}");
+        }
     }
 
     #[test]

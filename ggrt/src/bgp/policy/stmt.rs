@@ -24,9 +24,11 @@ use crate::bgp::table::{Path, PathAttrs, RouteKey, RouteSource};
 use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_ext::is_encapsulation;
 use crate::bgp::wire::comm_large::parse_large_comm;
+use crate::bgp::wire::evpn_nlri::{EvpnRouteType, LabelField};
 use crate::bgp::wire::ls_nlri::LsProtocolId;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::attr_type_code;
+use crate::bgp::wire::rd::RouteDistinguisher;
 use crate::bgp::wire::tunnel::{TunnelEncap, TunnelType};
 use crate::bgp::wire::utils::is_valid_unicast_ipv4;
 use crate::conf::bgp::{
@@ -82,6 +84,7 @@ pub enum AfiSafiMatch {
     Ipv4Unicast,
     Ipv6Unicast,
     BgpLs,
+    L2vpnEvpn,
 }
 
 /// BGP-LS NLRI type match for policy conditions
@@ -221,6 +224,7 @@ impl Statement {
                             AfiSafiMatch::Ipv4Unicast => "ipv4-unicast",
                             AfiSafiMatch::Ipv6Unicast => "ipv6-unicast",
                             AfiSafiMatch::BgpLs => "bgp-ls",
+                            AfiSafiMatch::L2vpnEvpn => "l2vpn-evpn",
                         }
                         .to_string(),
                     );
@@ -257,6 +261,15 @@ impl Statement {
                 }
                 Condition::LsNodeRouterId(ip) => {
                     conditions.ls_node_router_id = Some(ip.to_string());
+                }
+                Condition::RouteDistinguisher(rd) => {
+                    conditions.route_distinguisher = Some(rd.to_string());
+                }
+                Condition::EvpnRouteType(route_type) => {
+                    conditions.evpn_route_type = Some(route_type.to_string());
+                }
+                Condition::EvpnVni(vni) => {
+                    conditions.evpn_vni = Some(vni.0);
                 }
                 Condition::TunnelEncap => {
                     conditions.match_tunnel_encap = Some(true);
@@ -596,6 +609,10 @@ pub enum Condition {
     LsInstanceId(u64),
     LsNodeAs(u32),
     LsNodeRouterId(IpAddr),
+    RouteDistinguisher(RouteDistinguisher),
+    EvpnRouteType(EvpnRouteType),
+    /// Has this value in one of its label fields, whatever its encapsulation.
+    EvpnVni(LabelField),
     /// Has a tunnel: the attribute or an Encapsulation extended community.
     TunnelEncap,
     /// Has a tunnel of this type, in the attribute or an Encapsulation
@@ -712,6 +729,9 @@ impl Condition {
                         route_afi_safi == AfiSafi::new(Afi::LinkState, Safi::LinkState)
                             || route_afi_safi == AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn)
                     }
+                    AfiSafiMatch::L2vpnEvpn => {
+                        route_afi_safi == AfiSafi::new(Afi::L2vpn, Safi::Evpn)
+                    }
                 }
             }
             Condition::LsNlriType(nlri_type_match) => match route_key {
@@ -764,6 +784,16 @@ impl Condition {
                 }),
                 _ => false,
             },
+            Condition::RouteDistinguisher(rd) => route_key.rd() == Some(*rd),
+            Condition::EvpnRouteType(route_type) => match route_key {
+                RouteKey::Evpn(nlri) => nlri.route.route_type() == *route_type,
+                _ => false,
+            },
+            Condition::EvpnVni(vni) => path
+                .attrs
+                .evpn_attrs
+                .as_ref()
+                .is_some_and(|attrs| [attrs.label, attrs.label2].contains(&Some(*vni))),
             Condition::TunnelEncap => has_tunnel(&path.attrs, None),
             Condition::TunnelType(tunnel_type) => has_tunnel(&path.attrs, Some(tunnel_type.code())),
             Condition::TunnelColor(color) => {
@@ -924,9 +954,10 @@ fn add_conditions(
             "ipv4-unicast" => AfiSafiMatch::Ipv4Unicast,
             "ipv6-unicast" => AfiSafiMatch::Ipv6Unicast,
             "bgp-ls" => AfiSafiMatch::BgpLs,
+            "l2vpn-evpn" => AfiSafiMatch::L2vpnEvpn,
             _ => {
                 return Err(format!(
-                    "invalid afi-safi '{}' (must be 'ipv4-unicast', 'ipv6-unicast', or 'bgp-ls')",
+                    "invalid afi-safi '{}' (must be 'ipv4-unicast', 'ipv6-unicast', 'bgp-ls', or 'l2vpn-evpn')",
                     afi_safi_str
                 ))
             }
@@ -980,6 +1011,19 @@ fn add_conditions(
         let router_id = IpAddr::from_str(router_id_str)
             .map_err(|e| format!("invalid ls-node-router-id '{}': {}", router_id_str, e))?;
         stmt = stmt.when(Condition::LsNodeRouterId(router_id));
+    }
+
+    if let Some(ref rd) = cond.route_distinguisher {
+        stmt = stmt.when(Condition::RouteDistinguisher(rd.parse()?));
+    }
+
+    if let Some(ref route_type) = cond.evpn_route_type {
+        stmt = stmt.when(Condition::EvpnRouteType(route_type.parse()?));
+    }
+
+    if let Some(vni) = cond.evpn_vni {
+        let vni = LabelField::try_from(vni).map_err(|err| format!("invalid evpn-vni: {err}"))?;
+        stmt = stmt.when(Condition::EvpnVni(vni));
     }
 
     if cond.match_tunnel_encap == Some(true) {
@@ -1148,6 +1192,7 @@ mod tests {
     use crate::bgp::table::RouteSource;
     use crate::bgp::test_helpers::ebgp_source;
     use crate::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::evpn_nlri::{Esi, EvpnNlri, EvpnRoute, MacAddr};
     use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
     };
@@ -1789,6 +1834,109 @@ mod tests {
                 "expected error for invalid {}",
                 field
             );
+        }
+    }
+
+    #[test]
+    fn test_evpn_conditions() {
+        let rd: RouteDistinguisher = "65000:100".parse().unwrap();
+        let evpn = |route: EvpnRoute| {
+            let (key, attrs) = EvpnNlri { rd, route }.split();
+            let mut path = ebgp_path();
+            path.update_attrs(|path_attrs| path_attrs.evpn_attrs = Some(Box::new(attrs)));
+            (RouteKey::Evpn(Box::new(key)), path)
+        };
+        let mac_ip = evpn(EvpnRoute::MacIp {
+            esi: Esi::default(),
+            ethernet_tag: 0,
+            mac: MacAddr([2, 0, 0, 0, 0, 1]),
+            ip: None,
+            label1: LabelField(100),
+            label2: Some(LabelField(5000)),
+        });
+        let multicast = evpn(EvpnRoute::InclusiveMulticast {
+            ethernet_tag: 0,
+            originator: test_ip(1),
+        });
+        let mut ls_vpn_key = make_ls_route_key(LsNlriType::Node, 4, 0, None, None);
+        if let RouteKey::LinkState(nlri) = &mut ls_vpn_key {
+            nlri.route_distinguisher = Some(rd);
+        }
+        let ls_vpn = (ls_vpn_key, ebgp_path());
+        let ipv4 = (test_prefix_key(), ebgp_path());
+
+        // (condition, whether it matches mac_ip, multicast, ls_vpn, ipv4)
+        let cases = [
+            (
+                Condition::AfiSafi(AfiSafiMatch::L2vpnEvpn),
+                [true, true, false, false],
+            ),
+            (Condition::RouteDistinguisher(rd), [true, true, true, false]),
+            (
+                Condition::RouteDistinguisher("65000:101".parse().unwrap()),
+                [false; 4],
+            ),
+            (
+                Condition::EvpnRouteType(EvpnRouteType::MacIp),
+                [true, false, false, false],
+            ),
+            (
+                Condition::EvpnRouteType(EvpnRouteType::InclusiveMulticast),
+                [false, true, false, false],
+            ),
+            (
+                Condition::EvpnVni(LabelField(100)),
+                [true, false, false, false],
+            ),
+            (
+                Condition::EvpnVni(LabelField(5000)),
+                [true, false, false, false],
+            ),
+            (Condition::EvpnVni(LabelField(0)), [false; 4]),
+        ];
+        for (condition, want) in cases {
+            let got = [&mac_ip, &multicast, &ls_vpn, &ipv4]
+                .map(|(key, path)| condition.matches(key, path));
+            assert_eq!(got, want, "{condition:?}");
+        }
+    }
+
+    #[test]
+    fn test_evpn_condition_config() {
+        let build = |conditions: ConditionsConfig| {
+            let config = StatementConfig {
+                name: None,
+                conditions,
+                actions: ActionsConfig::default(),
+            };
+            build_statement(&config, &DefinedSets::default())
+        };
+        let conditions = ConditionsConfig {
+            afi_safi: Some("l2vpn-evpn".to_string()),
+            route_distinguisher: Some("65000:100".to_string()),
+            evpn_route_type: Some("mac-ip".to_string()),
+            evpn_vni: Some(0xff_ffff),
+            ..Default::default()
+        };
+        let statement = build(conditions.clone()).unwrap();
+        assert_eq!(statement.to_config().conditions, conditions);
+
+        let invalid = [
+            ConditionsConfig {
+                route_distinguisher: Some("65000".to_string()),
+                ..Default::default()
+            },
+            ConditionsConfig {
+                evpn_route_type: Some("macip".to_string()),
+                ..Default::default()
+            },
+            ConditionsConfig {
+                evpn_vni: Some(0x100_0000),
+                ..Default::default()
+            },
+        ];
+        for conditions in invalid {
+            assert!(build(conditions.clone()).is_err(), "{conditions:?}");
         }
     }
 

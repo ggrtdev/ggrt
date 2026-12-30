@@ -124,6 +124,11 @@ pub enum MatchClause {
     LsInstanceId(u64),
     LsNodeAs(u32),
     LsNodeRouterId(String),
+    /// Of an EVPN or BGP-LS-VPN route, e.g. `65000:100`.
+    RouteDistinguisher(String),
+    /// EVPN route type name, e.g. `mac-ip`.
+    EvpnRouteType(String),
+    EvpnVni(u32),
     /// Has a tunnel: the attribute or an Encapsulation extended community.
     TunnelEncap,
     /// Tunnel type name, e.g. `ip-in-ip`.
@@ -378,6 +383,13 @@ impl fmt::Display for MatchClause {
             MatchClause::LsNodeRouterId(s) => {
                 write!(f, "match ls-node-router-id {}", quote_word(s))
             }
+            MatchClause::RouteDistinguisher(rd) => {
+                write!(f, "match route-distinguisher {}", quote_word(rd))
+            }
+            MatchClause::EvpnRouteType(name) => {
+                write!(f, "match evpn-route-type {}", quote_word(name))
+            }
+            MatchClause::EvpnVni(vni) => write!(f, "match evpn-vni {}", vni),
             MatchClause::TunnelEncap => write!(f, "match tunnel-encap"),
             MatchClause::TunnelType(s) => write!(f, "match tunnel-type {}", quote_word(s)),
             MatchClause::TunnelColor(v) => write!(f, "match tunnel-color {}", v),
@@ -666,6 +678,16 @@ fn parse_match_clause(
             )
         }
         "ls-node-router-id" => MatchClause::LsNodeRouterId(expect_word(tokens, pos)?.0),
+        "route-distinguisher" => MatchClause::RouteDistinguisher(expect_word(tokens, pos)?.0),
+        "evpn-route-type" => MatchClause::EvpnRouteType(expect_word(tokens, pos)?.0),
+        "evpn-vni" => {
+            let (value, _) = expect_word(tokens, pos)?;
+            MatchClause::EvpnVni(
+                value
+                    .parse()
+                    .map_err(|_| parse_err(line, format!("invalid evpn-vni '{}'", value)))?,
+            )
+        }
         "tunnel-encap" => MatchClause::TunnelEncap,
         "tunnel-type" => MatchClause::TunnelType(expect_word(tokens, pos)?.0),
         "tunnel-color" => {

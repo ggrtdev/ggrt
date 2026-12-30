@@ -336,7 +336,7 @@ for route in bgp.ListRoutesStream(request):
 
 ### Route
 
-A `Route` has its key, `prefix` or `ls_nlri`, and one or more `paths`. A `Path` has the attributes of `AddIpRouteRequest`, and:
+A `Route` has its key, `prefix`, `ls_nlri` or `evpn_nlri`, and one or more `paths`. A `Path` has the attributes of `AddIpRouteRequest`, and:
 
 | Field | Type | Description |
 |---|---|---|
@@ -348,7 +348,22 @@ A `Route` has its key, `prefix` or `ls_nlri`, and one or more `paths`. A `Path` 
 | `aggregator` | Aggregator, optional | `asn` and `ip_addr` |
 | `ls_attribute` | LsAttribute, optional | BGP-LS attribute |
 | `tunnel_encap` | list of TunnelEncapTlv | [Tunnels](tunnel-encapsulation.md) on the route |
+| `evpn_attributes` | EvpnAttributes, optional | Label, ESI and gateway of an EVPN route, see below |
 | `unknown_attributes` | list of UnknownAttribute | Attributes we don't decode, as bytes |
+
+An `evpn_nlri` has the `route_distinguisher`, and one of `ethernet_ad`, `mac_ip`,
+`inclusive_multicast`, `ethernet_segment` or `ip_prefix`, for route types 1 to 5. It holds only
+the fields that tell routes apart. The others can differ between the paths of a route, so each
+path has them in `evpn_attributes`:
+
+| Field | Type | Description |
+|---|---|---|
+| `label` | uint32, optional | Types 1, 2 and 5. The 24-bit label field: the VNI with VXLAN. With MPLS, the label is the first 20 bits, `label >> 4` |
+| `label2` | uint32, optional | Type 2. The second label field: the L3 VNI with VXLAN |
+| `esi` | bytes, optional | Types 2 and 5. Ethernet Segment Identifier, 10 octets. All zeros if there is none |
+| `gateway` | string, optional | Type 5. `0.0.0.0` or `::` if there is none |
+
+EVPN routes can't be added with `AddRoute`.
 
 ## Policy
 
@@ -427,6 +442,8 @@ All `conditions` of a statement must match. Without conditions it matches every 
 | `rpki_validation` | RpkiValidation | Matches this RPKI state |
 | `afi_safi` | string | Matches this address family |
 | `ls_nlri_type`, `ls_protocol_id`, `ls_instance_id`, `ls_node_as`, `ls_node_router_id` | - | Match BGP-LS routes, see [Match Clauses](policy.md#match-clauses) |
+| `route_distinguisher` | string | Matches EVPN and BGP-LS-VPN routes with this Route Distinguisher, e.g. `65000:100` |
+| `evpn_route_type`, `evpn_vni` | string, uint32 | Match EVPN routes, see [EVPN Routes](policy.md#evpn-routes) |
 
 `actions`:
 

@@ -17,7 +17,11 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::{AfiSafiConfig, SessionConfig};
+use ggrt::bgp::grpc::proto::{
+    evpn_nlri as proto_nlri, extended_community, route, ActionsConfig, AfiSafiConfig,
+    ConditionsConfig, EvpnAttributes, EvpnNlri as ProtoEvpnNlri, ExtendedCommunity,
+    ListRoutesRequest, Route, SessionConfig, StatementConfig,
+};
 use ggrt::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
 use ggrt::bgp::wire::evpn_nlri::{
     write_evpn_nlri_list, Esi, EvpnNlri, EvpnRoute, LabelField, MacAddr,
@@ -106,9 +110,37 @@ fn mac_ip_route(vni: u32) -> EvpnNlri {
     }
 }
 
+/// One route of each type, and a type 2 route with an L3 VNI.
 fn evpn_routes() -> Vec<EvpnNlri> {
+    let esi = Esi([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     vec![
         mac_ip_route(100),
+        EvpnNlri {
+            rd: rd(100),
+            route: EvpnRoute::MacIp {
+                esi,
+                ethernet_tag: 0,
+                mac: MacAddr([0x02, 0, 0, 0, 0, 0x02]),
+                ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))),
+                label1: LabelField(100),
+                label2: Some(LabelField(5000)),
+            },
+        },
+        EvpnNlri {
+            rd: rd(300),
+            route: EvpnRoute::EthernetAd {
+                esi,
+                ethernet_tag: 10,
+                label: LabelField(300),
+            },
+        },
+        EvpnNlri {
+            rd: rd(300),
+            route: EvpnRoute::EthernetSegment {
+                esi,
+                originator: IpAddr::V4(VTEP_A),
+            },
+        },
         EvpnNlri {
             rd: rd(100),
             route: EvpnRoute::InclusiveMulticast {
@@ -316,4 +348,238 @@ async fn test_evpn_invalid_tunnel_removed() {
     let update = client_b.read_update().await;
     assert_eq!(update.evpn_nlri_list(), vec![mac_ip_route(100)]);
     assert_eq!(update.tunnel_encap().unwrap().to_bytes(), valid);
+}
+
+/// gRPC lists each route by its type's key, and the fields outside the key with
+/// the path (RFC 7432 Section 7, RFC 9136 Section 3.1).
+#[tokio::test]
+async fn test_evpn_list_routes() {
+    let (server, mut client_a, mut client_b) = setup_reflector().await;
+    let routes = evpn_routes();
+    client_a.send_raw(&announce(&routes)).await;
+    read_evpn_routes(&mut client_b, routes.len()).await;
+
+    let esi: Vec<u8> = (0..10).collect();
+    let mac = |last: u8| vec![0x02, 0, 0, 0, 0, last];
+    let want = [
+        (
+            "65001:100",
+            proto_nlri::Route::MacIp(proto_nlri::MacIp {
+                ethernet_tag: 0,
+                mac_address: mac(1),
+                ip_address: Some("192.168.1.1".to_string()),
+            }),
+            EvpnAttributes {
+                label: Some(100),
+                esi: Some(vec![0; 10]),
+                ..Default::default()
+            },
+        ),
+        (
+            "65001:100",
+            proto_nlri::Route::MacIp(proto_nlri::MacIp {
+                ethernet_tag: 0,
+                mac_address: mac(2),
+                ip_address: Some("192.168.1.2".to_string()),
+            }),
+            EvpnAttributes {
+                label: Some(100),
+                label2: Some(5000),
+                esi: Some(esi.clone()),
+                gateway: None,
+            },
+        ),
+        (
+            "65001:300",
+            proto_nlri::Route::EthernetAd(proto_nlri::EthernetAd {
+                esi: esi.clone(),
+                ethernet_tag: 10,
+            }),
+            EvpnAttributes {
+                label: Some(300),
+                ..Default::default()
+            },
+        ),
+        (
+            "65001:300",
+            proto_nlri::Route::EthernetSegment(proto_nlri::EthernetSegment {
+                esi,
+                originator: "10.0.0.2".to_string(),
+            }),
+            EvpnAttributes::default(),
+        ),
+        (
+            "65001:100",
+            proto_nlri::Route::InclusiveMulticast(proto_nlri::InclusiveMulticast {
+                ethernet_tag: 0,
+                originator: "10.0.0.2".to_string(),
+            }),
+            EvpnAttributes::default(),
+        ),
+        (
+            "65001:200",
+            proto_nlri::Route::IpPrefix(proto_nlri::IpPrefix {
+                ethernet_tag: 0,
+                prefix: "10.1.0.0/16".to_string(),
+            }),
+            EvpnAttributes {
+                label: Some(5000),
+                esi: Some(vec![0; 10]),
+                gateway: Some("0.0.0.0".to_string()),
+                ..Default::default()
+            },
+        ),
+    ];
+    let ext_comm = |community| ExtendedCommunity {
+        community: Some(community),
+    };
+    let ext_comms = vec![
+        ext_comm(extended_community::Community::TwoOctetAs(
+            extended_community::TwoOctetAsSpecific {
+                is_transitive: true,
+                sub_type: SUBTYPE_ROUTE_TARGET.into(),
+                asn: 65001,
+                local_admin: 100,
+            },
+        )),
+        ext_comm(extended_community::Community::Encapsulation(
+            extended_community::Encapsulation {
+                is_transitive: true,
+                tunnel_type: TUNNEL_TYPE_VXLAN.into(),
+            },
+        )),
+    ];
+    let want: Vec<Route> = want
+        .into_iter()
+        .map(|(rd, route, evpn_attributes)| Route {
+            key: Some(route::Key::EvpnNlri(Box::new(ProtoEvpnNlri {
+                route_distinguisher: rd.to_string(),
+                route: Some(route),
+            }))),
+            paths: vec![build_path(PathParams {
+                next_hop: VTEP_A.to_string(),
+                peer_addr: "127.0.0.2".to_string(),
+                local_pref: Some(100),
+                extended_communities: ext_comms.clone(),
+                evpn_attributes: Some(evpn_attributes),
+                ..Default::default()
+            })],
+        })
+        .collect();
+    poll_rib(&[(&server, want)]).await;
+}
+
+/// Import policies match EVPN routes by family, type, RD and VNI.
+#[tokio::test]
+async fn test_evpn_policy_match() {
+    let (server, mut client_a, mut client_b) = setup_reflector().await;
+    let routes = evpn_routes();
+    client_a.send_raw(&announce(&routes)).await;
+    read_evpn_routes(&mut client_b, routes.len()).await;
+
+    let route_type = |name: &str| ConditionsConfig {
+        evpn_route_type: Some(name.to_string()),
+        ..Default::default()
+    };
+    let vni = |vni| ConditionsConfig {
+        evpn_vni: Some(vni),
+        ..Default::default()
+    };
+    // (conditions, types of the routes that match)
+    let cases = [
+        (route_type("ethernet-ad"), vec![1]),
+        (route_type("mac-ip"), vec![2, 2]),
+        (route_type("inclusive-multicast"), vec![3]),
+        (route_type("ethernet-segment"), vec![4]),
+        (route_type("ip-prefix"), vec![5]),
+        (
+            ConditionsConfig {
+                route_distinguisher: Some("65001:100".to_string()),
+                ..Default::default()
+            },
+            vec![2, 2, 3],
+        ),
+        (vni(100), vec![2, 2]),
+        // The second label of a type 2 route counts too.
+        (vni(5000), vec![2, 5]),
+        (
+            ConditionsConfig {
+                evpn_vni: Some(5000),
+                ..route_type("mac-ip")
+            },
+            vec![2],
+        ),
+        (
+            ConditionsConfig {
+                afi_safi: Some("l2vpn-evpn".to_string()),
+                ..Default::default()
+            },
+            vec![1, 2, 2, 3, 4, 5],
+        ),
+    ];
+    for (conditions, want) in cases {
+        let decide = |accept: bool| {
+            Some(ActionsConfig {
+                accept: Some(accept),
+                reject: Some(!accept),
+                ..Default::default()
+            })
+        };
+        let statements = vec![
+            StatementConfig {
+                conditions: Some(conditions.clone()),
+                actions: decide(true),
+            },
+            StatementConfig {
+                conditions: None,
+                actions: decide(false),
+            },
+        ];
+        server
+            .client
+            .add_policy("matching".to_string(), statements)
+            .await
+            .unwrap();
+        server
+            .client
+            .set_policy_assignment(
+                "127.0.0.2".to_string(),
+                25,
+                SAFI_EVPN.into(),
+                "import".to_string(),
+                vec!["matching".to_string()],
+            )
+            .await
+            .unwrap();
+        poll_until(
+            || async { evpn_route_types(&server).await == want },
+            &format!("Timeout waiting for the routes that match {conditions:?}"),
+        )
+        .await;
+    }
+}
+
+/// Types of the server's EVPN routes, sorted.
+async fn evpn_route_types(server: &TestServer) -> Vec<u8> {
+    let request = ListRoutesRequest {
+        afi: Some(25),
+        safi: Some(SAFI_EVPN.into()),
+        ..Default::default()
+    };
+    let routes = server.client.list_routes(request).await.unwrap();
+    let mut types: Vec<u8> = routes
+        .into_iter()
+        .map(|listed| match listed.key {
+            Some(route::Key::EvpnNlri(nlri)) => match nlri.route.unwrap() {
+                proto_nlri::Route::EthernetAd(_) => 1,
+                proto_nlri::Route::MacIp(_) => 2,
+                proto_nlri::Route::InclusiveMulticast(_) => 3,
+                proto_nlri::Route::EthernetSegment(_) => 4,
+                proto_nlri::Route::IpPrefix(_) => 5,
+            },
+            key => panic!("expected an EVPN route, got {key:?}"),
+        })
+        .collect();
+    types.sort();
+    types
 }
