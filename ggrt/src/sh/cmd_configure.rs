@@ -358,7 +358,7 @@ fn flatten(root: &Root) -> Vec<String> {
             | BgpStmt::CommunitySet(_)
             | BgpStmt::ExtCommunitySet(_)
             | BgpStmt::LargeCommunitySet(_)
-            | BgpStmt::TunnelSet(_)
+            | BgpStmt::Tunnel(_)
             | BgpStmt::OriginateLs(_) => {}
         }
     }

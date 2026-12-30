@@ -193,19 +193,18 @@ async fn show_bgp_routes_encapsulation() {
   asn 65000
   router-id 5.5.5.5
   listen-addr 127.0.0.1:0
-  tunnel-set edge {
-    tunnel ip-in-ip {
-      endpoint 10.0.0.10
-      color 10
-      protocol ipv6
-      ds 46
-    }
-    tunnel ip-in-ip {
-      endpoint next-hop
-      color 20
-    }
+  tunnel edge {
+    type ip-in-ip
+    endpoint 10.0.0.10
+    color 10
+    protocol ipv6
+    ds 46
   }
-  originate 10.3.0.0/16 nexthop 192.0.2.1 tunnel-encap edge
+  tunnel colored {
+    type ip-in-ip
+    color 20
+  }
+  originate 10.3.0.0/16 nexthop 192.0.2.1 tunnel-encap edge,colored
 }
 ",
     )

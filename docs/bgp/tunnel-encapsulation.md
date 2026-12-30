@@ -170,56 +170,61 @@ peer.
 
 ## Adding Tunnels With Policy
 
-Tunnels are defined in a `tunnel-set`, then attached by policy or to an
-originated route:
+Each `tunnel` block defines a tunnel. Policies and originated routes attach it
+by its name:
 
 ```
-tunnel-set edge-tunnels {
-  tunnel ip-in-ip {
-    endpoint 10.0.0.10
-    color 10
-    ds 46
-  }
-  tunnel ip-in-ip {
-    endpoint next-hop
-  }
-  tunnel vxlan {
-    endpoint 10.0.0.20
-    vn-id 100
-    udp-port 4790
-  }
+tunnel edge {
+  type ip-in-ip
+  endpoint 10.0.0.10
+  color 10
+  ds 46
+}
+
+tunnel overlay {
+  type vxlan
+  endpoint 10.0.0.20
+  vn-id 100
+  udp-port 4790
+}
+
+tunnel plain {
+  type ip-in-ip
 }
 
 policy to-edge {
   statement tunnel-edge-prefixes {
     match prefix-set edge-prefixes
-    set tunnel-encap edge-tunnels
+    set tunnel-encap edge,overlay
     accept
   }
   default accept
 }
 
-originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap edge-tunnels
+originate 10.10.0.0/16 nexthop 192.0.2.1 tunnel-encap plain
 ```
 
-`set tunnel-encap` replaces the route's tunnels. A tunnel with only an
-endpoint of `next-hop` is sent as the Encapsulation extended community, as
-RFC 9012 Section 4.1 requires. `set tunnel-encap` leaves the Router's MAC
+Routes that match `edge-prefixes` offer two tunnels, `edge` and `overlay`.
+To offer several, separate their names with commas, without spaces.
+
+`set tunnel-encap` replaces the route's tunnels. A tunnel with only a `type`,
+like `plain`, is sent as the Encapsulation extended community, as RFC 9012
+Section 4.1 requires. `set tunnel-encap` leaves the Router's MAC
 community alone: set it with `set ext-community add
 router-mac:02:00:00:00:00:01`. See [Policy](policy.md) for the match and
 set clauses.
 
-`endpoint next-hop` follows the next hop as it is sent: with
-`next-hop-self`, the tunnel ends at this router. ggrt doesn't rewrite
-endpoints.
+A tunnel without an `endpoint` ends at the route's next hop as we send it: with
+`next-hop-self`, that is this router. We don't rewrite an `endpoint`.
 
-### Tunnel sets
+### Tunnel Settings
 
-A `tunnel-set` lists the tunnels that `set tunnel-encap` in a policy and `originate` attach. Each `tunnel <type>` block names a tunnel type (`ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`) and takes:
+A `tunnel <name>` block takes:
 
 | Line | Tunnel types | Description |
 |---|---|---|
-| `endpoint <addr\|next-hop>` | all | Required. Tunnel egress endpoint. |
+| `type <type>` | all | Required. `ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`. |
+| `endpoint <addr>` | all | IPv4 or IPv6 address where the tunnel ends. Default: the route's next hop. |
 | `color <N>` | all | Color, may repeat. |
 | `protocol <ipv4\|ipv6\|mpls>` | all | Allowed payload, may repeat. IP-in-IP takes only `ipv4` and `ipv6`, MPLS-in-GRE and MPLS-in-UDP only `mpls`. |
 | `ds <N>` | all | DS byte of the outer IP header. |
@@ -233,4 +238,4 @@ A `tunnel-set` lists the tunnels that `set tunnel-encap` in a policy and `origin
 | `label <N>` | all | MPLS label to push, may repeat, topmost first. |
 | `label-index <N>`, `srgb <first>-<last>` | all | Prefix-SID label index and SRGB ranges. `srgb` may repeat. |
 
-A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. A `tunnel-set` can't be named `remove` or `remove-type`.
+A line the tunnel type doesn't use is a config error. An endpoint in a special-purpose block that can't be a destination (RFC 6890, such as loopback or documentation addresses) is a config error. Two tunnels can't have the same name. A name can't be `remove` or `remove-type`, or contain a comma.

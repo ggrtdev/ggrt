@@ -51,7 +51,7 @@ pub use wire::mp::{Afi, AfiSafi, Safi};
 pub use wire::msg_update::{
     Aggregator, AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathAttribute,
 };
-pub use wire::tunnel::{Tunnel, TunnelEncap, TunnelEndpoint};
+pub use wire::tunnel::{TunnelEncap, TunnelEndpoint, TunnelTlv};
 
 #[cfg(test)]
 pub(crate) mod test_helpers {

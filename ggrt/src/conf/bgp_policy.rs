@@ -21,8 +21,8 @@ use crate::conf::lang_bgp::{
     FilterAction, LabelRange, LargeCommunitySetBlock, MacAddr, MasklengthRange, MatchClause,
     MatchOptionKind, MatchSetRef, MedSet, NeighborSetBlock, PolicyBlock, PolicyRule,
     PolicyStatementStmt, PrefixListBlock, PrefixListEntry, RpkiValidationKind, SetClause,
-    StatementBlock, TunnelBlock, TunnelEncapSet, TunnelEndpointConfig, TunnelLabelHandling,
-    TunnelProtocol, TunnelSetBlock, TunnelStmt, TunnelTypeConfig,
+    StatementBlock, TunnelBlock, TunnelEncapSet, TunnelLabelHandling, TunnelProtocol, TunnelStmt,
+    TunnelTypeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::iter;
@@ -44,8 +44,6 @@ pub struct DefinedSetsConfig {
     pub ext_community_sets: Vec<ExtCommunitySetConfig>,
     #[serde(default)]
     pub large_community_sets: Vec<LargeCommunitySetConfig>,
-    #[serde(default)]
-    pub tunnel_sets: Vec<TunnelSetConfig>,
 }
 
 /// Named prefix set with masklength range support (YAML representation)
@@ -101,20 +99,15 @@ pub struct LargeCommunitySetConfig {
     pub large_communities: Vec<String>,
 }
 
-/// Named set of tunnels (RFC 9012) for policy and origination.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct TunnelSetConfig {
-    pub name: String,
-    pub tunnels: Vec<TunnelConfig>,
-}
-
-/// One tunnel of a tunnel-set.
+/// Named tunnel (RFC 9012) for policy and origination.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunnelConfig {
-    #[serde(default)]
+    pub name: String,
     pub tunnel_type: TunnelTypeConfig,
-    pub endpoint: TunnelEndpointConfig,
+    /// Tunnel egress endpoint. None is the route's next hop.
+    #[serde(default)]
+    pub endpoint: Option<IpAddr>,
     #[serde(default)]
     pub colors: Vec<u32>,
     #[serde(default)]
@@ -146,11 +139,12 @@ pub struct TunnelConfig {
 }
 
 impl TunnelConfig {
-    /// A tunnel of `tunnel_type` to `endpoint` with no other parameters.
-    pub fn new(tunnel_type: TunnelTypeConfig, endpoint: TunnelEndpointConfig) -> Self {
+    /// A tunnel of `tunnel_type` with no parameters.
+    pub fn new(name: String, tunnel_type: TunnelTypeConfig) -> Self {
         TunnelConfig {
+            name,
             tunnel_type,
-            endpoint,
+            endpoint: None,
             colors: Vec::new(),
             protocols: Vec::new(),
             ds: None,
@@ -382,8 +376,8 @@ pub struct ActionsConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TunnelEncapActionConfig {
-    /// Replace the tunnels with those of the named tunnel-set.
-    Set(String),
+    /// Replace the tunnels with the named ones.
+    Set(Vec<String>),
     /// Remove every tunnel.
     Remove,
     /// Remove tunnels of a type, e.g. `ip-in-ip`.
@@ -585,7 +579,7 @@ fn apply_set_clause(actions: ActionsConfig, clause: &SetClause) -> ActionsConfig
         },
         SetClause::TunnelEncap(op) => ActionsConfig {
             tunnel_encap: Some(match op {
-                TunnelEncapSet::Set(name) => TunnelEncapActionConfig::Set(name.clone()),
+                TunnelEncapSet::Set(names) => TunnelEncapActionConfig::Set(names.clone()),
                 TunnelEncapSet::Remove => TunnelEncapActionConfig::Remove,
                 TunnelEncapSet::RemoveType(tunnel_type) => {
                     TunnelEncapActionConfig::RemoveType(tunnel_type.clone())
@@ -842,7 +836,7 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
     }
     if let Some(op) = &acts.tunnel_encap {
         sets.push(SetClause::TunnelEncap(match op {
-            TunnelEncapActionConfig::Set(name) => TunnelEncapSet::Set(name.clone()),
+            TunnelEncapActionConfig::Set(names) => TunnelEncapSet::Set(names.clone()),
             TunnelEncapActionConfig::Remove => TunnelEncapSet::Remove,
             TunnelEncapActionConfig::RemoveType(tunnel_type) => {
                 TunnelEncapSet::RemoveType(tunnel_type.clone())
@@ -990,19 +984,18 @@ pub(super) fn large_community_set_block_to_config(
     }
 }
 
-pub(super) fn tunnel_set_block_to_config(block: &TunnelSetBlock) -> TunnelSetConfig {
-    TunnelSetConfig {
-        name: block.name.clone(),
-        tunnels: block.tunnels().filter_map(tunnel_block_to_config).collect(),
-    }
-}
-
-/// None without an endpoint.
-fn tunnel_block_to_config(block: &TunnelBlock) -> Option<TunnelConfig> {
-    let mut tunnel = TunnelConfig::new(block.tunnel_type, block.endpoint()?);
+pub(super) fn tunnel_block_to_config(block: &TunnelBlock) -> Result<TunnelConfig, String> {
+    let tunnel_type = stmts(&block.items)
+        .find_map(|stmt| match stmt {
+            TunnelStmt::Type(tunnel_type) => Some(*tunnel_type),
+            _ => None,
+        })
+        .ok_or_else(|| format!("tunnel '{}' requires a type", block.name))?;
+    let mut tunnel = TunnelConfig::new(block.name.clone(), tunnel_type);
     for stmt in stmts(&block.items) {
         match stmt {
-            TunnelStmt::Endpoint(_) => {}
+            TunnelStmt::Type(_) => {}
+            TunnelStmt::Endpoint(endpoint) => tunnel.endpoint = Some(*endpoint),
             TunnelStmt::Color(color) => tunnel.colors.push(*color),
             TunnelStmt::Protocol(protocol) => tunnel.protocols.push(*protocol),
             TunnelStmt::Ds(ds) => tunnel.ds = Some(*ds),
@@ -1018,33 +1011,28 @@ fn tunnel_block_to_config(block: &TunnelBlock) -> Option<TunnelConfig> {
             TunnelStmt::Srgb(range) => tunnel.srgb.push(*range),
         }
     }
-    Some(tunnel)
+    Ok(tunnel)
 }
 
-pub(super) fn tunnel_set_to_block(set: &TunnelSetConfig) -> TunnelSetBlock {
-    let tunnels = set.tunnels.iter().map(|tunnel| {
-        let tunnel_stmts = iter::once(TunnelStmt::Endpoint(tunnel.endpoint))
-            .chain(tunnel.vn_id.map(TunnelStmt::VnId))
-            .chain(tunnel.mac.map(TunnelStmt::Mac))
-            .chain(tunnel.session_id.map(TunnelStmt::SessionId))
-            .chain((!tunnel.cookie.is_empty()).then(|| TunnelStmt::Cookie(tunnel.cookie.clone())))
-            .chain(tunnel.key.map(TunnelStmt::Key))
-            .chain(tunnel.colors.iter().copied().map(TunnelStmt::Color))
-            .chain(tunnel.protocols.iter().copied().map(TunnelStmt::Protocol))
-            .chain(tunnel.ds.map(TunnelStmt::Ds))
-            .chain(tunnel.udp_port.map(TunnelStmt::UdpPort))
-            .chain(tunnel.label_handling.map(TunnelStmt::LabelHandling))
-            .chain(tunnel.labels.iter().copied().map(TunnelStmt::Label))
-            .chain(tunnel.label_index.map(TunnelStmt::LabelIndex))
-            .chain(tunnel.srgb.iter().copied().map(TunnelStmt::Srgb));
-        TunnelBlock {
-            tunnel_type: tunnel.tunnel_type,
-            items: lines(tunnel_stmts),
-        }
-    });
-    TunnelSetBlock {
-        name: set.name.clone(),
-        items: lines(tunnels),
+pub(super) fn tunnel_to_block(tunnel: &TunnelConfig) -> TunnelBlock {
+    let tunnel_stmts = iter::once(TunnelStmt::Type(tunnel.tunnel_type))
+        .chain(tunnel.endpoint.map(TunnelStmt::Endpoint))
+        .chain(tunnel.vn_id.map(TunnelStmt::VnId))
+        .chain(tunnel.mac.map(TunnelStmt::Mac))
+        .chain(tunnel.session_id.map(TunnelStmt::SessionId))
+        .chain((!tunnel.cookie.is_empty()).then(|| TunnelStmt::Cookie(tunnel.cookie.clone())))
+        .chain(tunnel.key.map(TunnelStmt::Key))
+        .chain(tunnel.colors.iter().copied().map(TunnelStmt::Color))
+        .chain(tunnel.protocols.iter().copied().map(TunnelStmt::Protocol))
+        .chain(tunnel.ds.map(TunnelStmt::Ds))
+        .chain(tunnel.udp_port.map(TunnelStmt::UdpPort))
+        .chain(tunnel.label_handling.map(TunnelStmt::LabelHandling))
+        .chain(tunnel.labels.iter().copied().map(TunnelStmt::Label))
+        .chain(tunnel.label_index.map(TunnelStmt::LabelIndex))
+        .chain(tunnel.srgb.iter().copied().map(TunnelStmt::Srgb));
+    TunnelBlock {
+        name: tunnel.name.clone(),
+        items: lines(tunnel_stmts),
     }
 }
 
@@ -1314,39 +1302,39 @@ service bgp {
 service bgp {
   asn 65001
   router-id 1.1.1.1
-  tunnel-set \"edge tunnels\" {
-    tunnel ip-in-ip {
-      endpoint 10.0.0.10
-      color 10
-      color 20
-      protocol ipv4
-      protocol ipv6
-      ds 46
-    }
-    tunnel ip-in-ip {
-      endpoint next-hop
-    }
-    tunnel vxlan {
-      endpoint 10.0.0.20
-      vn-id 100
-      mac aa:bb:cc:00:00:01
-      udp-port 4790
-      label-handling vn-id
-    }
-    tunnel l2tpv3 {
-      endpoint 10.0.0.30
-      session-id 9
-      cookie 0xdead
-    }
-    tunnel mpls-in-gre {
-      endpoint 10.0.0.40
-      key 42
-      protocol mpls
-      label 16
-      label 17
-      label-index 5
-      srgb 16000-23999
-    }
+  tunnel \"edge 1\" {
+    type ip-in-ip
+    endpoint 10.0.0.10
+    color 10
+    color 20
+    protocol ipv4
+    protocol ipv6
+    ds 46
+  }
+  tunnel plain {
+    type ip-in-ip
+  }
+  tunnel overlay {
+    type vxlan
+    endpoint 10.0.0.20
+    vn-id 100
+    mac aa:bb:cc:00:00:01
+    udp-port 4790
+    label-handling vn-id
+  }
+  tunnel l2 {
+    type l2tpv3
+    session-id 9
+    cookie 0xdead
+  }
+  tunnel labeled {
+    type mpls-in-gre
+    key 42
+    protocol mpls
+    label 16
+    label 17
+    label-index 5
+    srgb 16000-23999
   }
   policy p {
     statement {
@@ -1361,51 +1349,50 @@ service bgp {
     }
     statement {
       match tunnel-color 10
-      set tunnel-encap \"edge tunnels\"
+      set tunnel-encap \"edge 1,plain\"
       accept
     }
   }
 }
 ";
-        let addr = |text: &str| TunnelEndpointConfig::Addr(text.parse().unwrap());
         let config = BgpConfig::from_conf_str(text).unwrap();
+        let tunnel = |name: &str, tunnel_type| TunnelConfig::new(name.to_string(), tunnel_type);
         assert_eq!(
-            config.defined_sets.tunnel_sets,
-            vec![TunnelSetConfig {
-                name: "edge tunnels".to_string(),
-                tunnels: vec![
-                    TunnelConfig {
-                        colors: vec![10, 20],
-                        protocols: vec![TunnelProtocol::Ipv4, TunnelProtocol::Ipv6],
-                        ds: Some(46),
-                        ..TunnelConfig::new(TunnelTypeConfig::IpInIp, addr("10.0.0.10"))
-                    },
-                    TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
-                    TunnelConfig {
-                        vn_id: Some(100),
-                        mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
-                        udp_port: Some(4790),
-                        label_handling: Some(TunnelLabelHandling::VnId),
-                        ..TunnelConfig::new(TunnelTypeConfig::Vxlan, addr("10.0.0.20"))
-                    },
-                    TunnelConfig {
-                        session_id: Some(9),
-                        cookie: vec![0xde, 0xad],
-                        ..TunnelConfig::new(TunnelTypeConfig::L2tpv3, addr("10.0.0.30"))
-                    },
-                    TunnelConfig {
-                        key: Some(42),
-                        protocols: vec![TunnelProtocol::Mpls],
-                        labels: vec![16, 17],
-                        label_index: Some(5),
-                        srgb: vec![LabelRange {
-                            first: 16000,
-                            last: 23999,
-                        }],
-                        ..TunnelConfig::new(TunnelTypeConfig::MplsInGre, addr("10.0.0.40"))
-                    },
-                ],
-            }]
+            config.tunnels,
+            vec![
+                TunnelConfig {
+                    endpoint: Some("10.0.0.10".parse().unwrap()),
+                    colors: vec![10, 20],
+                    protocols: vec![TunnelProtocol::Ipv4, TunnelProtocol::Ipv6],
+                    ds: Some(46),
+                    ..tunnel("edge 1", TunnelTypeConfig::IpInIp)
+                },
+                tunnel("plain", TunnelTypeConfig::IpInIp),
+                TunnelConfig {
+                    endpoint: Some("10.0.0.20".parse().unwrap()),
+                    vn_id: Some(100),
+                    mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
+                    udp_port: Some(4790),
+                    label_handling: Some(TunnelLabelHandling::VnId),
+                    ..tunnel("overlay", TunnelTypeConfig::Vxlan)
+                },
+                TunnelConfig {
+                    session_id: Some(9),
+                    cookie: vec![0xde, 0xad],
+                    ..tunnel("l2", TunnelTypeConfig::L2tpv3)
+                },
+                TunnelConfig {
+                    key: Some(42),
+                    protocols: vec![TunnelProtocol::Mpls],
+                    labels: vec![16, 17],
+                    label_index: Some(5),
+                    srgb: vec![LabelRange {
+                        first: 16000,
+                        last: 23999,
+                    }],
+                    ..tunnel("labeled", TunnelTypeConfig::MplsInGre)
+                },
+            ]
         );
         let statements = &config.policy_definitions[0].statements;
         assert_eq!(statements[0].conditions.match_tunnel_encap, Some(true));
@@ -1424,13 +1411,23 @@ service bgp {
         assert_eq!(statements[2].conditions.match_tunnel_color, Some(10));
         assert_eq!(
             statements[2].actions.tunnel_encap,
-            Some(TunnelEncapActionConfig::Set("edge tunnels".to_string()))
+            Some(TunnelEncapActionConfig::Set(vec![
+                "edge 1".to_string(),
+                "plain".to_string()
+            ]))
         );
 
         let rendered = config.to_conf_str().unwrap();
         let reparsed = BgpConfig::from_conf_str(&rendered).unwrap();
-        assert_eq!(reparsed.defined_sets, config.defined_sets);
+        assert_eq!(reparsed.tunnels, config.tunnels);
         assert_eq!(reparsed.policy_definitions, config.policy_definitions);
+    }
+
+    #[test]
+    fn test_tunnel_without_type() {
+        let text = "service bgp { asn 1\n router-id 1.1.1.1\n tunnel t { color 10 } }";
+        let err = BgpConfig::from_conf_str(text).unwrap_err();
+        assert_eq!(err.to_string(), "tunnel 't' requires a type");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 
 use crate::conf::bgp_asn::Asn;
 use crate::conf::lang::{expect_word, parse_err, peek_kind, ParseError, Token, TokenKind};
-use crate::conf::lang_bgp::{parse_list, quote_word};
+use crate::conf::lang_bgp::{parse_list, quote_word, split_list};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -45,8 +45,8 @@ pub struct OriginateRoute {
     pub large_communities: Vec<String>,
     pub originator_id: Option<Ipv4Addr>,
     pub cluster_list: Vec<Ipv4Addr>,
-    /// Name of a tunnel-set.
-    pub tunnel_encap: Option<String>,
+    /// Names of tunnels.
+    pub tunnel_encap: Vec<String>,
 }
 
 /// ORIGIN of an `originate` entry.
@@ -123,10 +123,7 @@ impl fmt::Display for OriginateRoute {
             write!(f, " originator-id {}", id)?;
         }
         write_list(f, "cluster-list", &self.cluster_list, |id| id.to_string())?;
-        if let Some(name) = &self.tunnel_encap {
-            write!(f, " tunnel-encap {}", quote_word(name))?;
-        }
-        Ok(())
+        write_list(f, "tunnel-encap", &self.tunnel_encap, String::clone)
     }
 }
 
@@ -228,11 +225,6 @@ fn parse_aggregator(value: &str) -> Option<(Asn, Ipv4Addr)> {
     Some((asn.parse().ok()?, addr.parse().ok()?))
 }
 
-/// The items of a comma-separated list, as text.
-fn split_list(value: &str) -> Vec<String> {
-    value.split(',').map(str::to_string).collect()
-}
-
 /// Consume the body of an `originate <prefix> nexthop <addr> [<attribute>
 /// <value>]...` line. The leading `originate` keyword is already consumed by
 /// the caller.
@@ -302,7 +294,7 @@ pub(super) fn parse_originate_setting(
                 route.cluster_list =
                     parse_list(&value, |item| item.parse().ok()).ok_or_else(invalid)?
             }
-            "tunnel-encap" => route.tunnel_encap = Some(value),
+            "tunnel-encap" => route.tunnel_encap = split_list(&value),
             _ => {
                 return Err(parse_err(
                     line,

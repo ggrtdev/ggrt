@@ -61,7 +61,7 @@ use crate::conf::lang_bgp_policy::{
 };
 use crate::conf::lang_bgp_rpki::parse_rpki_cache_block;
 use crate::conf::lang_bgp_telemetry::parse_telemetry_block;
-use crate::conf::lang_bgp_tunnel::parse_tunnel_set_block;
+use crate::conf::lang_bgp_tunnel::parse_tunnel_block;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -84,7 +84,7 @@ pub enum BgpStmt {
     CommunitySet(CommunitySetBlock),
     ExtCommunitySet(ExtCommunitySetBlock),
     LargeCommunitySet(LargeCommunitySetBlock),
-    TunnelSet(TunnelSetBlock),
+    Tunnel(TunnelBlock),
     BmpServer(BmpServerBlock),
     RpkiCache(RpkiCacheBlock),
     BgpLs(BgpLsBlock),
@@ -180,9 +180,9 @@ impl BgpServiceBody {
         })
     }
 
-    pub fn tunnel_sets(&self) -> impl Iterator<Item = &TunnelSetBlock> {
+    pub fn tunnels(&self) -> impl Iterator<Item = &TunnelBlock> {
         stmts(&self.items).filter_map(|stmt| match stmt {
-            BgpStmt::TunnelSet(value) => Some(value),
+            BgpStmt::Tunnel(value) => Some(value),
             _ => None,
         })
     }
@@ -318,6 +318,11 @@ pub enum BgpSetting {
 /// A comma-separated list.
 pub(super) fn parse_list<T>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
     value.split(',').map(parse).collect()
+}
+
+/// The items of a comma-separated list, as text.
+pub(super) fn split_list(value: &str) -> Vec<String> {
+    value.split(',').map(str::to_string).collect()
 }
 
 pub(super) fn to_strings<T: ToString>(values: &[T]) -> Vec<String> {
@@ -546,7 +551,7 @@ impl fmt::Display for BgpStmt {
             BgpStmt::CommunitySet(stmt) => write!(f, "{}", stmt),
             BgpStmt::ExtCommunitySet(stmt) => write!(f, "{}", stmt),
             BgpStmt::LargeCommunitySet(stmt) => write!(f, "{}", stmt),
-            BgpStmt::TunnelSet(stmt) => write!(f, "{}", stmt),
+            BgpStmt::Tunnel(stmt) => write!(f, "{}", stmt),
             BgpStmt::BmpServer(stmt) => write!(f, "{}", stmt),
             BgpStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
             BgpStmt::BgpLs(stmt) => write!(f, "{}", stmt),
@@ -669,13 +674,11 @@ pub(crate) fn parse_bgp_body(
                     items: parse_word_list_block(key, tokens, pos)?,
                 })
             }
-            "tunnel-set" => {
+            "tunnel" => {
                 let name = expect_arg(key, "a name", line, tokens, pos)?;
+                check_once(&mut seen, &format!("{} {}", key, name), line)?;
                 open_block(tokens, pos)?;
-                BgpStmt::TunnelSet(TunnelSetBlock {
-                    name,
-                    items: parse_tunnel_set_block(tokens, pos)?,
-                })
+                BgpStmt::Tunnel(parse_tunnel_block(name, tokens, pos)?)
             }
             "bmp-server" => {
                 let addr = expect_arg(key, "an address", line, tokens, pos)?;
@@ -1489,43 +1492,42 @@ service bgp {
     instance-id 0
   }
 }",
-            // tunnel-set and tunnel policy clauses
+            // tunnels and tunnel policy clauses
             "\
 service bgp {
   asn 65001
   router-id 1.1.1.1
 
-  tunnel-set edge-tunnels {
-    tunnel ip-in-ip {
-      endpoint 2001:db8::1
-      color 10
-      protocol ipv6
-      ds 46
-    }
-    tunnel ip-in-ip {
-      endpoint next-hop
-    }
-    tunnel vxlan {
-      endpoint 10.0.0.20
-      vn-id 100
-      mac aa:bb:cc:00:00:01
-      udp-port 4790
-      label-handling payload
-      label 16
-      label-index 5
-      srgb 16000-23999
-      srgb 100000-100009
-    }
-    tunnel l2tpv3 {
-      endpoint 10.0.0.30
-      session-id 9
-      cookie 0xdead
-    }
-    tunnel mpls-in-gre {
-      endpoint 10.0.0.40
-      key 42
-      protocol mpls
-    }
+  tunnel edge {
+    type ip-in-ip
+    endpoint 2001:db8::1
+    color 10
+    protocol ipv6
+    ds 46
+  }
+
+  tunnel overlay {
+    type vxlan
+    vn-id 100
+    mac aa:bb:cc:00:00:01
+    udp-port 4790
+    label-handling payload
+    label 16
+    label-index 5
+    srgb 16000-23999
+    srgb 100000-100009
+  }
+
+  tunnel l2 {
+    type l2tpv3
+    session-id 9
+    cookie 0xdead
+  }
+
+  tunnel labeled {
+    type mpls-in-gre
+    key 42
+    protocol mpls
   }
 
   policy p {
@@ -1533,7 +1535,7 @@ service bgp {
       match tunnel-encap
       match tunnel-type ip-in-ip
       match tunnel-color 10
-      set tunnel-encap edge-tunnels
+      set tunnel-encap edge,overlay
       accept
     }
     statement {

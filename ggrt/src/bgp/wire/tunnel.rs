@@ -183,12 +183,12 @@ const LABEL_TTL: u8 = 255;
 /// Path attribute 23.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TunnelEncap {
-    pub tunnels: Vec<Tunnel>,
+    pub tunnels: Vec<TunnelTlv>,
 }
 
 /// One Tunnel TLV (RFC 9012 Section 2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Tunnel {
+pub struct TunnelTlv {
     pub tunnel_type: u16,
     sub_tlvs: Vec<SubTlv>,
 }
@@ -326,10 +326,10 @@ impl TunnelEncap {
     }
 }
 
-impl Tunnel {
+impl TunnelTlv {
     /// A tunnel of `tunnel_type` to `endpoint`.
     pub fn new(tunnel_type: TunnelType, endpoint: TunnelEndpoint) -> Self {
-        let mut tunnel = Tunnel {
+        let mut tunnel = TunnelTlv {
             tunnel_type: tunnel_type.code(),
             sub_tlvs: Vec::new(),
         };
@@ -407,6 +407,18 @@ impl Tunnel {
             None => SubTlvValue::Raw,
         };
         self.sub_tlvs.push(SubTlv { code, raw, value });
+    }
+
+    /// Whether the tunnel ends at the route's next hop and has no other
+    /// sub-TLV (RFC 9012 Section 4.1).
+    pub fn is_barebones(&self) -> bool {
+        matches!(
+            self.sub_tlvs.as_slice(),
+            [SubTlv {
+                value: SubTlvValue::EgressEndpoint(TunnelEndpoint::NextHop),
+                ..
+            }]
+        )
     }
 
     pub fn sub_tlvs(&self) -> &[SubTlv] {
@@ -571,11 +583,11 @@ impl PrefixSid {
     }
 }
 
-fn read_tunnel(reader: &mut ByteReader) -> Result<Tunnel, Truncated> {
+fn read_tunnel(reader: &mut ByteReader) -> Result<TunnelTlv, Truncated> {
     let tunnel_type = reader.u16()?;
     let len = reader.u16()?;
     let mut value = reader.take(len.into())?;
-    let mut tunnel = Tunnel {
+    let mut tunnel = TunnelTlv {
         tunnel_type,
         sub_tlvs: Vec::new(),
     };
@@ -755,7 +767,7 @@ fn decode_endpoint(raw: &[u8]) -> SubTlvValue {
 /// RFC 9012 Sections 3.1 and 13: a tunnel of a type we decode needs exactly
 /// one egress endpoint, well formed and not a martian. Other types are
 /// valid.
-fn valid_tunnel(tunnel: &Tunnel) -> bool {
+fn valid_tunnel(tunnel: &TunnelTlv) -> bool {
     if TunnelType::from_code(tunnel.tunnel_type).is_none() {
         return true;
     }
@@ -1274,13 +1286,13 @@ mod tests {
     fn test_constructors() {
         let v6: Ipv6Addr = "2600::1".parse().unwrap();
         let tunnels = vec![
-            Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
+            TunnelTlv::new_ip_in_ip(TunnelEndpoint::Addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
                 .with_color(10)
                 .with_color(20)
                 .with_protocol(ETHERTYPE_IPV4)
                 .with_ds(46),
-            Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(IpAddr::V6(v6))),
-            Tunnel::new_ip_in_ip(TunnelEndpoint::NextHop),
+            TunnelTlv::new_ip_in_ip(TunnelEndpoint::Addr(IpAddr::V6(v6))),
+            TunnelTlv::new_ip_in_ip(TunnelEndpoint::NextHop),
         ];
         let encap = TunnelEncap { tunnels };
         let decoded = TunnelEncap::from_bytes(&encap.to_bytes()).unwrap();
@@ -1311,13 +1323,13 @@ mod tests {
             label_index: Some(5),
             srgb: vec![(16000, 8000), (100000, 10)],
         };
-        let vxlan = Tunnel::new(TunnelType::Vxlan, endpoint.clone())
+        let vxlan = TunnelTlv::new(TunnelType::Vxlan, endpoint.clone())
             .with_encapsulation(&vn)
             .with_udp_port(4790)
             .with_label_handling(LabelHandling::Payload)
             .with_label_stack(&[16, 0xf_ffff])
             .with_prefix_sid(&prefix_sid);
-        let l2tpv3 = Tunnel::new(TunnelType::L2tpv3, endpoint.clone()).with_encapsulation(
+        let l2tpv3 = TunnelTlv::new(TunnelType::L2tpv3, endpoint.clone()).with_encapsulation(
             &Encapsulation::L2tpv3 {
                 session_id: 9,
                 cookie: vec![1; 8],

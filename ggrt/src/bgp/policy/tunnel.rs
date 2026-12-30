@@ -12,86 +12,85 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tunnel-sets: tunnels that policy and origination attach (RFC 9012).
+//! Tunnels that policy and origination attach (RFC 9012).
 
 use crate::bgp::table::PathAttrs;
 use crate::bgp::wire::comm_ext::{from_encapsulation, is_encapsulation};
 use crate::bgp::wire::tunnel::{
-    Encapsulation, LabelHandling, PrefixSid, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType,
+    Encapsulation, LabelHandling, PrefixSid, TunnelEncap, TunnelEndpoint, TunnelTlv, TunnelType,
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_MPLS,
 };
-use crate::conf::bgp::{TunnelConfig, TunnelSetConfig};
-use crate::conf::lang_bgp::{
-    TunnelEndpointConfig, TunnelLabelHandling, TunnelProtocol, TunnelTypeConfig,
-};
+use crate::conf::bgp::TunnelConfig;
+use crate::conf::lang_bgp::{TunnelLabelHandling, TunnelProtocol, TunnelTypeConfig};
 use crate::net::is_martian;
+use std::net::IpAddr;
 use std::sync::Arc;
 
-/// Tunnels that policy and origination attach (RFC 9012).
+/// A tunnel from the config, built for the wire.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TunnelSet {
+pub struct Tunnel {
     pub name: String,
-    /// Tunnels for the Tunnel Encapsulation attribute.
-    pub tunnels: Vec<Tunnel>,
-    /// Barebones tunnels, as Encapsulation extended communities (RFC 9012
-    /// Section 4.1).
-    pub encap_communities: Vec<u64>,
+    pub tlv: TunnelTlv,
 }
 
-impl TunnelSet {
-    pub fn new(config: &TunnelSetConfig) -> Result<Self, String> {
-        // `set tunnel-encap remove` would name the set
+impl Tunnel {
+    pub fn new(config: &TunnelConfig) -> Result<Self, String> {
+        // `set tunnel-encap remove` would name the tunnel
         if matches!(config.name.as_str(), "remove" | "remove-type") {
-            return Err(format!("tunnel-set name '{}' is reserved", config.name));
+            return Err(format!("tunnel name '{}' is reserved", config.name));
         }
-        let mut set = TunnelSet {
+        // `set tunnel-encap a,b` names two tunnels
+        if config.name.contains(',') {
+            return Err(format!("tunnel name '{}' can't contain ','", config.name));
+        }
+        let tlv = build_tlv(config).map_err(|err| format!("tunnel '{}': {}", config.name, err))?;
+        Ok(Tunnel {
             name: config.name.clone(),
-            tunnels: Vec::new(),
-            encap_communities: Vec::new(),
-        };
-        let in_set = |err: String| format!("tunnel-set '{}': {}", config.name, err);
-        for tunnel in &config.tunnels {
-            let tunnel_type = wire_tunnel_type(tunnel.tunnel_type);
-            if is_barebones(tunnel) {
-                let comm = from_encapsulation(tunnel_type.code());
-                if !set.encap_communities.contains(&comm) {
-                    set.encap_communities.push(comm);
-                }
-                continue;
-            }
-            let built = build_tunnel(tunnel_type, tunnel).map_err(in_set)?;
-            set.tunnels.push(built);
-        }
-        Ok(set)
-    }
-
-    /// Replace the tunnels in `attrs`, attribute and Encapsulation extended
-    /// communities, with this set's.
-    pub fn attach(&self, attrs: &mut PathAttrs) {
-        attrs
-            .extended_communities
-            .retain(|ec| !is_encapsulation(*ec));
-        attrs
-            .extended_communities
-            .extend_from_slice(&self.encap_communities);
-        attrs.tunnel_encap = (!self.tunnels.is_empty()).then(|| {
-            Arc::new(TunnelEncap {
-                tunnels: self.tunnels.clone(),
-            })
-        });
+            tlv,
+        })
     }
 }
 
-/// A tunnel to the next hop with no other sub-TLV (RFC 9012 Section 4.1).
-fn is_barebones(tunnel: &TunnelConfig) -> bool {
-    tunnel == &TunnelConfig::new(tunnel.tunnel_type, TunnelEndpointConfig::NextHop)
+/// The tunnels of `configs` with these names, in the order of `names`.
+pub fn find_tunnels(configs: &[TunnelConfig], names: &[String]) -> Result<Vec<Tunnel>, String> {
+    names
+        .iter()
+        .map(|name| {
+            let config = configs
+                .iter()
+                .find(|config| &config.name == name)
+                .ok_or_else(|| format!("tunnel '{}' not found", name))?;
+            Tunnel::new(config)
+        })
+        .collect()
+}
+
+/// Replace the tunnels in `attrs`, attribute and Encapsulation extended
+/// communities. A barebones tunnel becomes a community (RFC 9012 Section 4.1).
+pub fn attach_tunnels(attrs: &mut PathAttrs, tunnels: &[Tunnel]) {
+    attrs
+        .extended_communities
+        .retain(|ec| !is_encapsulation(*ec));
+    let mut tlvs = Vec::new();
+    for Tunnel { tlv, .. } in tunnels {
+        if !tlv.is_barebones() {
+            tlvs.push(tlv.clone());
+            continue;
+        }
+        let comm = from_encapsulation(tlv.tunnel_type);
+        if !attrs.extended_communities.contains(&comm) {
+            attrs.extended_communities.push(comm);
+        }
+    }
+    attrs.tunnel_encap = (!tlvs.is_empty()).then(|| Arc::new(TunnelEncap { tunnels: tlvs }));
 }
 
 /// The Tunnel TLV of `config`, checked against what its type uses (RFC 9012
 /// Sections 3.2-3.7).
-fn build_tunnel(tunnel_type: TunnelType, config: &TunnelConfig) -> Result<Tunnel, String> {
+fn build_tlv(config: &TunnelConfig) -> Result<TunnelTlv, String> {
+    let tunnel_type = wire_tunnel_type(config.tunnel_type);
     check_used(tunnel_type, config)?;
-    let mut tunnel = Tunnel::new(tunnel_type, endpoint(config.endpoint)?);
+    let mut tunnel = TunnelTlv::new(tunnel_type, endpoint(config.endpoint)?);
     if let Some(encapsulation) = encapsulation(tunnel_type, config)? {
         tunnel = tunnel.with_encapsulation(&encapsulation);
     }
@@ -156,13 +155,13 @@ fn check_used(tunnel_type: TunnelType, config: &TunnelConfig) -> Result<(), Stri
 
 /// RFC 9012 Section 3.1: an endpoint that can't be a destination makes the
 /// tunnel invalid.
-fn endpoint(config: TunnelEndpointConfig) -> Result<TunnelEndpoint, String> {
-    match config {
-        TunnelEndpointConfig::NextHop => Ok(TunnelEndpoint::NextHop),
-        TunnelEndpointConfig::Addr(addr) if is_martian(addr) => {
+fn endpoint(addr: Option<IpAddr>) -> Result<TunnelEndpoint, String> {
+    match addr {
+        None => Ok(TunnelEndpoint::NextHop),
+        Some(addr) if is_martian(addr) => {
             Err(format!("endpoint {} is a special-purpose address", addr))
         }
-        TunnelEndpointConfig::Addr(addr) => Ok(TunnelEndpoint::Addr(addr)),
+        Some(addr) => Ok(TunnelEndpoint::Addr(addr)),
     }
 }
 
@@ -250,249 +249,237 @@ fn label_handling(handling: TunnelLabelHandling) -> LabelHandling {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::bgp::wire::tunnel::{IP_IN_IP, VXLAN};
     use crate::conf::lang_bgp::{LabelRange, MacAddr};
-
-    fn addr(text: &str) -> TunnelEndpointConfig {
-        TunnelEndpointConfig::Addr(text.parse().unwrap())
-    }
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn test_tunnel_set() {
-        let tunnel = |tunnel_type| TunnelConfig::new(tunnel_type, addr("10.0.0.10"));
-        let config = TunnelSetConfig {
-            name: "edge".to_string(),
-            tunnels: vec![
-                TunnelConfig {
-                    colors: vec![10, 20],
-                    protocols: vec![TunnelProtocol::Ipv4, TunnelProtocol::Ipv6],
-                    ds: Some(46),
-                    ..tunnel(TunnelTypeConfig::IpInIp)
-                },
-                // Not barebones: it has a color
-                TunnelConfig {
-                    colors: vec![30],
-                    ..TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop)
-                },
-                // Barebones, twice: one community
-                TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
-                TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
-                TunnelConfig::new(TunnelTypeConfig::Vxlan, TunnelEndpointConfig::NextHop),
-                TunnelConfig {
-                    vn_id: Some(100),
-                    mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
-                    udp_port: Some(4790),
-                    label_handling: Some(TunnelLabelHandling::VnId),
-                    ..tunnel(TunnelTypeConfig::Vxlan)
-                },
-                TunnelConfig {
-                    mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
-                    ..tunnel(TunnelTypeConfig::Nvgre)
-                },
-                TunnelConfig {
-                    session_id: Some(9),
-                    cookie: vec![0xde, 0xad],
-                    ..tunnel(TunnelTypeConfig::L2tpv3)
-                },
-                TunnelConfig {
-                    key: Some(42),
-                    labels: vec![16, 17],
-                    label_index: Some(5),
-                    srgb: vec![LabelRange {
-                        first: 16000,
-                        last: 23999,
-                    }],
-                    ..tunnel(TunnelTypeConfig::MplsInGre)
-                },
-                TunnelConfig {
-                    protocols: vec![TunnelProtocol::Mpls],
-                    udp_port: Some(6635),
-                    ..tunnel(TunnelTypeConfig::MplsInUdp)
-                },
-                tunnel(TunnelTypeConfig::Gre),
-            ],
+    fn test_attach_tunnels() {
+        let tunnel = |name: &str, tunnel_type| TunnelConfig {
+            endpoint: Some("10.0.0.10".parse().unwrap()),
+            ..TunnelConfig::new(name.to_string(), tunnel_type)
         };
-        let set = TunnelSet::new(&config).unwrap();
+        let configs = [
+            TunnelConfig {
+                colors: vec![10, 20],
+                protocols: vec![TunnelProtocol::Ipv4, TunnelProtocol::Ipv6],
+                ds: Some(46),
+                ..tunnel("ip-in-ip", TunnelTypeConfig::IpInIp)
+            },
+            // Not barebones: it has a color
+            TunnelConfig {
+                colors: vec![30],
+                ..TunnelConfig::new("colored".to_string(), TunnelTypeConfig::IpInIp)
+            },
+            // Barebones, two of one type: one community
+            TunnelConfig::new("plain1".to_string(), TunnelTypeConfig::IpInIp),
+            TunnelConfig::new("plain2".to_string(), TunnelTypeConfig::IpInIp),
+            TunnelConfig::new("plain3".to_string(), TunnelTypeConfig::Vxlan),
+            TunnelConfig {
+                vn_id: Some(100),
+                mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
+                udp_port: Some(4790),
+                label_handling: Some(TunnelLabelHandling::VnId),
+                ..tunnel("vxlan", TunnelTypeConfig::Vxlan)
+            },
+            TunnelConfig {
+                mac: Some(MacAddr([0xaa, 0xbb, 0xcc, 0, 0, 1])),
+                ..tunnel("nvgre", TunnelTypeConfig::Nvgre)
+            },
+            TunnelConfig {
+                session_id: Some(9),
+                cookie: vec![0xde, 0xad],
+                ..tunnel("l2tpv3", TunnelTypeConfig::L2tpv3)
+            },
+            TunnelConfig {
+                key: Some(42),
+                labels: vec![16, 17],
+                label_index: Some(5),
+                srgb: vec![LabelRange {
+                    first: 16000,
+                    last: 23999,
+                }],
+                ..tunnel("mpls-in-gre", TunnelTypeConfig::MplsInGre)
+            },
+            TunnelConfig {
+                protocols: vec![TunnelProtocol::Mpls],
+                udp_port: Some(6635),
+                ..tunnel("mpls-in-udp", TunnelTypeConfig::MplsInUdp)
+            },
+            tunnel("gre", TunnelTypeConfig::Gre),
+        ];
+        let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
+        let tunnels = find_tunnels(&configs, &names).unwrap();
+        let mut attrs = PathAttrs::local(NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        attach_tunnels(&mut attrs, &tunnels);
         let endpoint = TunnelEndpoint::Addr("10.0.0.10".parse().unwrap());
         assert_eq!(
-            set.tunnels,
+            attrs.tunnel_encap.unwrap().tunnels,
             vec![
-                Tunnel::new_ip_in_ip(endpoint.clone())
+                TunnelTlv::new_ip_in_ip(endpoint.clone())
                     .with_color(10)
                     .with_color(20)
                     .with_protocol(ETHERTYPE_IPV4)
                     .with_protocol(ETHERTYPE_IPV6)
                     .with_ds(46),
-                Tunnel::new_ip_in_ip(TunnelEndpoint::NextHop).with_color(30),
-                Tunnel::new(TunnelType::Vxlan, endpoint.clone())
+                TunnelTlv::new_ip_in_ip(TunnelEndpoint::NextHop).with_color(30),
+                TunnelTlv::new(TunnelType::Vxlan, endpoint.clone())
                     .with_encapsulation(&Encapsulation::VirtualNetwork {
                         vn_id: Some(100),
                         mac: Some([0xaa, 0xbb, 0xcc, 0, 0, 1]),
                     })
                     .with_udp_port(4790)
                     .with_label_handling(LabelHandling::VirtualNetwork),
-                Tunnel::new(TunnelType::Nvgre, endpoint.clone()).with_encapsulation(
+                TunnelTlv::new(TunnelType::Nvgre, endpoint.clone()).with_encapsulation(
                     &Encapsulation::VirtualNetwork {
                         vn_id: None,
                         mac: Some([0xaa, 0xbb, 0xcc, 0, 0, 1]),
                     }
                 ),
-                Tunnel::new(TunnelType::L2tpv3, endpoint.clone()).with_encapsulation(
+                TunnelTlv::new(TunnelType::L2tpv3, endpoint.clone()).with_encapsulation(
                     &Encapsulation::L2tpv3 {
                         session_id: 9,
                         cookie: vec![0xde, 0xad],
                     }
                 ),
-                Tunnel::new(TunnelType::MplsInGre, endpoint.clone())
+                TunnelTlv::new(TunnelType::MplsInGre, endpoint.clone())
                     .with_encapsulation(&Encapsulation::GreKey(42))
                     .with_label_stack(&[16, 17])
                     .with_prefix_sid(&PrefixSid {
                         label_index: Some(5),
                         srgb: vec![(16000, 8000)],
                     }),
-                Tunnel::new(TunnelType::MplsInUdp, endpoint.clone())
+                TunnelTlv::new(TunnelType::MplsInUdp, endpoint.clone())
                     .with_protocol(ETHERTYPE_MPLS)
                     .with_udp_port(6635),
-                Tunnel::new(TunnelType::Gre, endpoint),
+                TunnelTlv::new(TunnelType::Gre, endpoint),
             ]
         );
         assert_eq!(
-            set.encap_communities,
+            attrs.extended_communities,
             vec![from_encapsulation(IP_IN_IP), from_encapsulation(VXLAN)]
         );
     }
 
     #[test]
-    fn test_tunnel_set_errors() {
-        let tunnel = |tunnel_type| TunnelConfig::new(tunnel_type, addr("10.0.0.1"));
+    fn test_tunnel_errors() {
+        let tunnel = |tunnel_type| TunnelConfig::new("t".to_string(), tunnel_type);
+        let named = |name: &str| TunnelConfig::new(name.to_string(), TunnelTypeConfig::IpInIp);
         let cases = [
+            (named("remove"), "tunnel name 'remove' is reserved"),
             (
-                "t",
-                TunnelConfig::new(TunnelTypeConfig::IpInIp, addr("127.0.0.1")),
-                "tunnel-set 't': endpoint 127.0.0.1 is a special-purpose address",
+                named("remove-type"),
+                "tunnel name 'remove-type' is reserved",
+            ),
+            (named("a,b"), "tunnel name 'a,b' can't contain ','"),
+            (
+                TunnelConfig {
+                    endpoint: Some("127.0.0.1".parse().unwrap()),
+                    ..tunnel(TunnelTypeConfig::IpInIp)
+                },
+                "tunnel 't': endpoint 127.0.0.1 is a special-purpose address",
             ),
             (
-                "t",
-                TunnelConfig::new(TunnelTypeConfig::Vxlan, addr("192.0.2.1")),
-                "tunnel-set 't': endpoint 192.0.2.1 is a special-purpose address",
+                TunnelConfig {
+                    endpoint: Some("192.0.2.1".parse().unwrap()),
+                    ..tunnel(TunnelTypeConfig::Vxlan)
+                },
+                "tunnel 't': endpoint 192.0.2.1 is a special-purpose address",
             ),
             (
-                "remove",
-                tunnel(TunnelTypeConfig::IpInIp),
-                "tunnel-set name 'remove' is reserved",
-            ),
-            (
-                "remove-type",
-                tunnel(TunnelTypeConfig::IpInIp),
-                "tunnel-set name 'remove-type' is reserved",
-            ),
-            (
-                "t",
                 TunnelConfig {
                     vn_id: Some(1),
                     ..tunnel(TunnelTypeConfig::Gre)
                 },
-                "tunnel-set 't': gre tunnels don't use vn-id",
+                "tunnel 't': gre tunnels don't use vn-id",
             ),
             (
-                "t",
                 TunnelConfig {
                     label_handling: Some(TunnelLabelHandling::Payload),
                     ..tunnel(TunnelTypeConfig::MplsInGre)
                 },
-                "tunnel-set 't': mpls-in-gre tunnels don't use label-handling",
+                "tunnel 't': mpls-in-gre tunnels don't use label-handling",
             ),
             (
-                "t",
                 TunnelConfig {
                     session_id: Some(1),
                     ..tunnel(TunnelTypeConfig::Vxlan)
                 },
-                "tunnel-set 't': vxlan tunnels don't use session-id",
+                "tunnel 't': vxlan tunnels don't use session-id",
             ),
             (
-                "t",
                 TunnelConfig {
                     key: Some(1),
                     ..tunnel(TunnelTypeConfig::IpInIp)
                 },
-                "tunnel-set 't': ip-in-ip tunnels don't use key",
+                "tunnel 't': ip-in-ip tunnels don't use key",
             ),
             (
-                "t",
                 TunnelConfig {
                     udp_port: Some(4789),
                     ..tunnel(TunnelTypeConfig::Nvgre)
                 },
-                "tunnel-set 't': nvgre tunnels don't use udp-port",
+                "tunnel 't': nvgre tunnels don't use udp-port",
             ),
             (
-                "t",
                 TunnelConfig {
                     protocols: vec![TunnelProtocol::Mpls],
                     ..tunnel(TunnelTypeConfig::IpInIp)
                 },
-                "tunnel-set 't': ip-in-ip tunnels don't carry mpls",
+                "tunnel 't': ip-in-ip tunnels don't carry mpls",
             ),
             (
-                "t",
                 TunnelConfig {
                     protocols: vec![TunnelProtocol::Ipv4],
                     ..tunnel(TunnelTypeConfig::MplsInUdp)
                 },
-                "tunnel-set 't': mpls-in-udp tunnels don't carry ipv4",
+                "tunnel 't': mpls-in-udp tunnels don't carry ipv4",
             ),
             (
-                "t",
                 TunnelConfig {
                     vn_id: Some(0x100_0000),
                     ..tunnel(TunnelTypeConfig::Vxlan)
                 },
-                "tunnel-set 't': vn-id 16777216 is over 24 bits",
+                "tunnel 't': vn-id 16777216 is over 24 bits",
             ),
             (
-                "t",
                 TunnelConfig {
                     session_id: Some(0),
                     ..tunnel(TunnelTypeConfig::L2tpv3)
                 },
-                "tunnel-set 't': session-id must not be 0",
+                "tunnel 't': session-id must not be 0",
             ),
             (
-                "t",
                 TunnelConfig {
                     session_id: Some(1),
                     cookie: vec![1; 9],
                     ..tunnel(TunnelTypeConfig::L2tpv3)
                 },
-                "tunnel-set 't': cookie is over 8 bytes",
+                "tunnel 't': cookie is over 8 bytes",
             ),
             (
-                "t",
                 TunnelConfig {
                     cookie: vec![1],
                     ..tunnel(TunnelTypeConfig::L2tpv3)
                 },
-                "tunnel-set 't': cookie needs a session-id",
+                "tunnel 't': cookie needs a session-id",
             ),
             (
-                "t",
                 TunnelConfig {
                     udp_port: Some(0),
                     ..tunnel(TunnelTypeConfig::Vxlan)
                 },
-                "tunnel-set 't': udp-port must not be 0",
+                "tunnel 't': udp-port must not be 0",
             ),
             (
-                "t",
                 TunnelConfig {
                     labels: vec![16, 0x10_0000],
                     ..tunnel(TunnelTypeConfig::Gre)
                 },
-                "tunnel-set 't': label 1048576 is over 20 bits",
+                "tunnel 't': label 1048576 is over 20 bits",
             ),
             (
-                "t",
                 TunnelConfig {
                     srgb: vec![LabelRange {
                         first: 20,
@@ -500,10 +487,9 @@ mod tests {
                     }],
                     ..tunnel(TunnelTypeConfig::Gre)
                 },
-                "tunnel-set 't': invalid srgb 20-10",
+                "tunnel 't': invalid srgb 20-10",
             ),
             (
-                "t",
                 TunnelConfig {
                     srgb: vec![LabelRange {
                         first: 16000,
@@ -511,16 +497,11 @@ mod tests {
                     }],
                     ..tunnel(TunnelTypeConfig::Gre)
                 },
-                "tunnel-set 't': invalid srgb 16000-16777216",
+                "tunnel 't': invalid srgb 16000-16777216",
             ),
         ];
-        for (name, tunnel, want) in cases {
-            let config = TunnelSetConfig {
-                name: name.to_string(),
-                tunnels: vec![tunnel],
-            };
-            let err = TunnelSet::new(&config).unwrap_err();
-            assert!(err.starts_with(want), "{want}: {err}");
+        for (config, want) in cases {
+            assert_eq!(Tunnel::new(&config).unwrap_err(), want);
         }
     }
 }

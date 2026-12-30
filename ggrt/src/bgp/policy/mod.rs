@@ -13,15 +13,15 @@
 // limitations under the License.
 
 pub mod set;
-pub mod set_tunnel;
 pub mod stmt;
+pub mod tunnel;
 
 pub use set::{DefinedSetType, DefinedSets};
 pub use stmt::{CommunityOp, RouteType, Statement};
 
 use crate::bgp::table::{Path, RouteKey};
 use crate::bgp::wire::mp::AfiSafi;
-use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig, StatementConfig};
+use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig, StatementConfig, TunnelConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -100,6 +100,7 @@ impl Policy {
     pub fn from_config(
         def: &PolicyDefinitionConfig,
         defined_sets: &DefinedSets,
+        tunnels: &[TunnelConfig],
     ) -> Result<Self, String> {
         if Self::is_reserved_name(&def.name) {
             return Err(format!("policy name '{}' is reserved", def.name));
@@ -107,12 +108,14 @@ impl Policy {
         let statements = def
             .statements
             .iter()
-            .map(|stmt_def| stmt::build_statement(stmt_def, defined_sets))
+            .map(|stmt_def| stmt::build_statement(stmt_def, defined_sets, tunnels))
             .collect::<Result<_, _>>()?;
         let default_statement = def
             .default_action
             .clone()
-            .map(|actions| stmt::build_statement(&StatementConfig::from(actions), defined_sets))
+            .map(|actions| {
+                stmt::build_statement(&StatementConfig::from(actions), defined_sets, tunnels)
+            })
             .transpose()?;
         Ok(Self {
             name: def.name.clone(),
@@ -171,7 +174,7 @@ impl PolicyContext {
         // Build named policies
         let mut policies = HashMap::new();
         for policy_def in &config.policy_definitions {
-            let policy = Policy::from_config(policy_def, &defined_sets)?;
+            let policy = Policy::from_config(policy_def, &defined_sets, &config.tunnels)?;
             policies.insert(policy_def.name.clone(), Arc::new(policy));
         }
 

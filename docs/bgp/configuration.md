@@ -10,7 +10,7 @@ These blocks have their own pages:
 | Block | Page |
 |---|---|
 | `policy`, `prefix-list` and other sets | [Policy](policy.md) |
-| `tunnel-set` | [Tunnel Encapsulation](tunnel-encapsulation.md#tunnel-sets) |
+| `tunnel` | [Tunnel Encapsulation](tunnel-encapsulation.md#tunnel-settings) |
 | `graceful-restart`, `llgr` | [Graceful Restart](graceful-restart.md#configuration) |
 | `rpki-cache` | [RPKI](rpki.md#configuration) |
 | `bmp-server` | [BMP](bmp.md) |
@@ -201,7 +201,7 @@ service bgp {
   originate 10.0.0.0/24 nexthop 192.168.1.1
   originate 2001:db8::/32 nexthop fe80::1
   originate 10.1.0.0/24 nexthop 192.168.1.1 origin egp as-path "65010 65020 {65030 65040}" med 50 local-pref 200 community 65000:100
-  originate 10.10.0.0/16 nexthop 192.168.1.1 tunnel-encap edge-tunnels
+  originate 10.10.0.0/16 nexthop 192.168.1.1 tunnel-encap edge
 }
 ```
 
@@ -220,7 +220,7 @@ After `nexthop`, a line can set any of these path attributes:
 | `large-community` | Comma-separated, `65000:1:2` |
 | `originator-id` | IPv4 address |
 | `cluster-list` | Comma-separated IPv4 addresses |
-| `tunnel-encap` | Name of a `tunnel-set`, whose tunnels are attached (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
+| `tunnel-encap` | Comma-separated names of `tunnel` blocks to attach (see [Tunnel Encapsulation](tunnel-encapsulation.md)) |
 
 AddRoute and RemoveRoute change these lines: an added route is saved as an `originate` line (replacing the line for the same prefix), and a removed one loses its line, so routes added through the API survive a restart. BGP-LS routes are saved the same way as `originate-ls` blocks, see [BGP-LS](bgp-ls.md#originate-bgp-ls-routes).
 

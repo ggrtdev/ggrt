@@ -53,9 +53,6 @@ large-community-set lc-set {
 - `<prefix> exact` - match only the exact masklength.
 - `<prefix> ge N` / `le M` - match masklengths in the given range.
 
-A `tunnel-set` isn't matched against: it lists tunnels to attach to routes. See
-[Tunnel Encapsulation](tunnel-encapsulation.md#tunnel-sets).
-
 ## Policy Blocks
 
 The shorthand form covers the common case of "match a set, decide":
@@ -193,7 +190,7 @@ policy vni-100 {
 | `set ext-community <add\|remove\|replace> <...>` | Edit extended communities. |
 | `set large-community <add\|remove\|replace> <GA:LD1:LD2>...` | Edit large communities. |
 | `set rpki-state <valid\|invalid\|not-found>` | Override RPKI state. |
-| `set tunnel-encap <tunnel-set>` | Replace the route's tunnels with those of a `tunnel-set`. |
+| `set tunnel-encap <tunnel>[,<tunnel>]...` | Replace the route's tunnels with these [`tunnel` blocks](tunnel-encapsulation.md#tunnel-settings). |
 | `set tunnel-encap remove` | Remove all tunnels: the attribute and Encapsulation extended communities. |
 | `set tunnel-encap remove-type <type>` | Remove tunnels of this type (names as for `match tunnel-type`). |
 

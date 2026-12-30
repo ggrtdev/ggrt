@@ -19,7 +19,7 @@ use crate::conf::lang::{
     expect_word, finish_statement, parse_err, parse_items, peek_kind, stmts, take_word,
     write_block, Item, ParseError, Token, TokenKind,
 };
-use crate::conf::lang_bgp::{check_once, expect_arg, open_block, quote_word, quoted};
+use crate::conf::lang_bgp::{check_once, expect_arg, open_block, quote_word, quoted, split_list};
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -173,11 +173,11 @@ pub enum SetClause {
     TunnelEncap(TunnelEncapSet),
 }
 
-/// `set tunnel-encap <tunnel-set|remove|remove-type <type>>`.
+/// `set tunnel-encap <tunnel>[,<tunnel>]...|remove|remove-type <type>`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TunnelEncapSet {
-    /// Name of a tunnel-set.
-    Set(String),
+    /// Names of tunnels.
+    Set(Vec<String>),
     Remove,
     /// Tunnel type name, e.g. `ip-in-ip`.
     RemoveType(String),
@@ -410,8 +410,8 @@ impl fmt::Display for SetClause {
             SetClause::SetRpkiState(v) => {
                 write!(f, "set rpki-state {}", rpki_validation_to_str(*v))
             }
-            SetClause::TunnelEncap(TunnelEncapSet::Set(name)) => {
-                write!(f, "set tunnel-encap {}", quote_word(name))
+            SetClause::TunnelEncap(TunnelEncapSet::Set(names)) => {
+                write!(f, "set tunnel-encap {}", quote_word(&names.join(",")))
             }
             SetClause::TunnelEncap(TunnelEncapSet::Remove) => write!(f, "set tunnel-encap remove"),
             SetClause::TunnelEncap(TunnelEncapSet::RemoveType(tunnel_type)) => {
@@ -796,15 +796,12 @@ fn parse_set_clause(
         "rpki-state" => SetClause::SetRpkiState(parse_rpki_validation(line, tokens, pos)?),
         "tunnel-encap" => {
             let (value, _) = expect_word(tokens, pos).map_err(|_| {
-                parse_err(
-                    line,
-                    "tunnel-encap requires a tunnel-set, remove or remove-type",
-                )
+                parse_err(line, "tunnel-encap requires tunnels, remove or remove-type")
             })?;
             SetClause::TunnelEncap(match value.as_str() {
                 "remove" => TunnelEncapSet::Remove,
                 "remove-type" => TunnelEncapSet::RemoveType(expect_word(tokens, pos)?.0),
-                _ => TunnelEncapSet::Set(value),
+                _ => TunnelEncapSet::Set(split_list(&value)),
             })
         }
         other => {
