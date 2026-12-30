@@ -12,42 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `tunnel-set` blocks (RFC 9012).
+//! `tunnel` blocks (RFC 9012).
 
 use crate::conf::lang::{
-    finish_statement, parse_err, parse_items, stmts, write_block, Item, ParseError, Token,
+    finish_statement, parse_err, parse_items, write_block, Item, ParseError, Token,
 };
-use crate::conf::lang_bgp::{check_once, expect_arg, open_block, parse_scalar, quote_word};
+use crate::conf::lang_bgp::{check_once, expect_arg, parse_scalar, quote_word};
 use crate::conf::lang_bgp_ls::{format_hex, parse_hex};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
-/// `tunnel-set <name> { tunnel <type> { ... } }` block (RFC 9012).
+/// `tunnel <name> { ... }` block (RFC 9012).
 #[derive(Debug, Clone, PartialEq)]
-pub struct TunnelSetBlock {
-    pub name: String,
-    pub items: Vec<Item<TunnelBlock>>,
-}
-
-impl TunnelSetBlock {
-    pub fn tunnels(&self) -> impl Iterator<Item = &TunnelBlock> {
-        stmts(&self.items)
-    }
-}
-
-/// `tunnel <type> { ... }` block of a tunnel-set.
-#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TunnelBlock {
-    pub tunnel_type: TunnelTypeConfig,
+    pub name: String,
     pub items: Vec<Item<TunnelStmt>>,
 }
 
 /// A statement of a `tunnel` block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TunnelStmt {
-    Endpoint(TunnelEndpointConfig),
+    Type(TunnelTypeConfig),
+    /// Tunnel egress endpoint.
+    Endpoint(IpAddr),
     Color(u32),
     Protocol(TunnelProtocol),
     Ds(u8),
@@ -63,21 +52,12 @@ pub enum TunnelStmt {
     Srgb(LabelRange),
 }
 
-/// Tunnel egress endpoint of a `tunnel` block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TunnelEndpointConfig {
-    NextHop,
-    Addr(IpAddr),
-}
-
 /// Tunnel type of a `tunnel` block (RFC 9012 Section 14.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TunnelTypeConfig {
     L2tpv3,
     Gre,
-    #[default]
     IpInIp,
     Vxlan,
     Nvgre,
@@ -115,34 +95,20 @@ pub struct LabelRange {
     pub last: u32,
 }
 
-impl TunnelBlock {
-    pub fn endpoint(&self) -> Option<TunnelEndpointConfig> {
-        stmts(&self.items).find_map(|stmt| match stmt {
-            TunnelStmt::Endpoint(endpoint) => Some(*endpoint),
-            _ => None,
-        })
-    }
-}
-
-impl fmt::Display for TunnelSetBlock {
+impl fmt::Display for TunnelBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_block(
             f,
-            &format!("tunnel-set {}", quote_word(&self.name)),
+            &format!("tunnel {}", quote_word(&self.name)),
             &self.items,
         )
-    }
-}
-
-impl fmt::Display for TunnelBlock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_block(f, &format!("tunnel {}", self.tunnel_type), &self.items)
     }
 }
 
 impl fmt::Display for TunnelStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TunnelStmt::Type(tunnel_type) => write!(f, "type {}", tunnel_type),
             TunnelStmt::Endpoint(endpoint) => write!(f, "endpoint {}", endpoint),
             TunnelStmt::Color(color) => write!(f, "color {}", color),
             TunnelStmt::Protocol(protocol) => write!(f, "protocol {}", protocol),
@@ -158,29 +124,6 @@ impl fmt::Display for TunnelStmt {
             TunnelStmt::LabelIndex(index) => write!(f, "label-index {}", index),
             TunnelStmt::Srgb(range) => write!(f, "srgb {}", range),
         }
-    }
-}
-
-impl fmt::Display for TunnelEndpointConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TunnelEndpointConfig::NextHop => write!(f, "next-hop"),
-            TunnelEndpointConfig::Addr(addr) => write!(f, "{}", addr),
-        }
-    }
-}
-
-impl FromStr for TunnelEndpointConfig {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "next-hop" {
-            return Ok(TunnelEndpointConfig::NextHop);
-        }
-        value
-            .parse()
-            .map(TunnelEndpointConfig::Addr)
-            .map_err(|_| "expected an address or next-hop".to_string())
     }
 }
 
@@ -309,33 +252,9 @@ impl FromStr for LabelRange {
     }
 }
 
-/// The `tunnel` blocks of a tunnel-set.
-pub(super) fn parse_tunnel_set_block(
-    tokens: &[Token],
-    pos: &mut usize,
-) -> Result<Vec<Item<TunnelBlock>>, ParseError> {
-    parse_items(tokens, pos, "tunnel-set", |key, line, tokens, pos| {
-        if key != "tunnel" {
-            return Err(parse_err(
-                line,
-                format!("unknown tunnel-set directive '{}'", key),
-            ));
-        }
-        let name = expect_arg(key, "a tunnel type", line, tokens, pos)?;
-        let tunnel_type = name
-            .parse()
-            .map_err(|err| parse_err(line, format!("invalid tunnel type '{}': {}", name, err)))?;
-        open_block(tokens, pos)?;
-        let block = parse_tunnel_block(tunnel_type, tokens, pos)?;
-        if block.endpoint().is_none() {
-            return Err(parse_err(line, "tunnel requires an endpoint"));
-        }
-        Ok(block)
-    })
-}
-
-fn parse_tunnel_block(
-    tunnel_type: TunnelTypeConfig,
+/// The rest of a `tunnel <name> { ... }` block, after the `{`.
+pub(super) fn parse_tunnel_block(
+    name: String,
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<TunnelBlock, ParseError> {
@@ -345,6 +264,7 @@ fn parse_tunnel_block(
             check_once(&mut seen, key, line)?;
         }
         let stmt = match key {
+            "type" => TunnelStmt::Type(parse_scalar(key, line, tokens, pos)?),
             "endpoint" => TunnelStmt::Endpoint(parse_scalar(key, line, tokens, pos)?),
             "color" => TunnelStmt::Color(parse_scalar(key, line, tokens, pos)?),
             "protocol" => TunnelStmt::Protocol(parse_scalar(key, line, tokens, pos)?),
@@ -378,7 +298,7 @@ fn parse_tunnel_block(
         };
         Ok(stmt)
     })?;
-    Ok(TunnelBlock { tunnel_type, items })
+    Ok(TunnelBlock { name, items })
 }
 
 #[cfg(test)]
@@ -386,74 +306,31 @@ mod tests {
     use crate::conf::lang::parse;
 
     #[test]
-    fn test_parse_tunnel_set_errors() {
+    fn test_parse_tunnel_errors() {
         let cases = [
             (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { color 10 } } }",
-                "tunnel requires an endpoint",
+                "type geneve",
+                "invalid type 'geneve': expected one of l2tpv3, gre, ip-in-ip",
             ),
+            ("type gre\n type vxlan", "duplicate 'type'"),
             (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint 10.0.0.1\n endpoint 10.0.0.2 } } }",
+                "endpoint 10.0.0.1\n endpoint 10.0.0.2",
                 "duplicate 'endpoint'",
             ),
-            (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint here } } }",
-                "invalid endpoint 'here'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint next-hop\n protocol ipx } } }",
-                "invalid protocol 'ipx'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n vn-id 1\n vn-id 2 } } }",
-                "duplicate 'vn-id'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n mac aa:bb:cc:dd:ee } } }",
-                "invalid mac 'aa:bb:cc:dd:ee'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel l2tpv3 { endpoint next-hop\n cookie dead } } }",
-                "invalid cookie 'dead'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel vxlan { endpoint next-hop\n label-handling top } } }",
-                "invalid label-handling 'top'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel gre { endpoint next-hop\n srgb 16000 } } }",
-                "invalid srgb '16000'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel geneve { endpoint next-hop } } }",
-                "invalid tunnel type 'geneve': expected one of l2tpv3, gre, ip-in-ip",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel gre { endpoint next-hop\n weight 1 } } }",
-                "unknown tunnel directive 'weight'",
-            ),
-            (
-                "service bgp { tunnel-set t { tunnel ip-in-ip { endpoint next-hop\n ds 256 } } }",
-                "invalid ds '256'",
-            ),
-            (
-                "service bgp { tunnel-set t { endpoint next-hop } }",
-                "unknown tunnel-set directive 'endpoint'",
-            ),
-            (
-                "service bgp { policy p { statement { match tunnel-color red } } }",
-                "invalid tunnel-color 'red'",
-            ),
+            ("endpoint next-hop", "invalid endpoint 'next-hop'"),
+            ("protocol ipx", "invalid protocol 'ipx'"),
+            ("vn-id 1\n vn-id 2", "duplicate 'vn-id'"),
+            ("mac aa:bb:cc:dd:ee", "invalid mac 'aa:bb:cc:dd:ee'"),
+            ("cookie dead", "invalid cookie 'dead'"),
+            ("label-handling top", "invalid label-handling 'top'"),
+            ("srgb 16000", "invalid srgb '16000'"),
+            ("weight 1", "unknown tunnel directive 'weight'"),
+            ("ds 256", "invalid ds '256'"),
+            ("}\n tunnel t {", "duplicate 'tunnel t'"),
         ];
-        for (input, expected) in cases {
-            let err = parse(input).unwrap_err();
-            assert!(
-                err.message.contains(expected),
-                "for {:?}: expected {:?} in {:?}",
-                input,
-                expected,
-                err.message
-            );
+        for (body, expected) in cases {
+            let err = parse(&format!("service bgp {{ tunnel t {{ {body} }} }}")).unwrap_err();
+            assert!(err.message.contains(expected), "{body}: {}", err.message);
         }
     }
 }

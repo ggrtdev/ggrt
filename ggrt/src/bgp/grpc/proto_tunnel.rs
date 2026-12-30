@@ -16,9 +16,9 @@
 
 use super::proto;
 use super::proto::tunnel_encap_sub_tlv::{SubTlv as ProtoSubTlv, Unknown};
-use crate::bgp::wire::tunnel::{Encapsulation, SubTlv, SubTlvValue, Tunnel, TunnelEndpoint};
+use crate::bgp::wire::tunnel::{Encapsulation, SubTlv, SubTlvValue, TunnelEndpoint, TunnelTlv};
 
-pub fn tunnel_to_proto(tunnel: &Tunnel) -> proto::TunnelEncapTlv {
+pub fn tunnel_to_proto(tunnel: &TunnelTlv) -> proto::TunnelEncapTlv {
     proto::TunnelEncapTlv {
         tunnel_type: tunnel.tunnel_type.into(),
         sub_tlvs: tunnel.sub_tlvs().iter().map(sub_tlv_to_proto).collect(),

@@ -147,7 +147,7 @@ enhanced-rr-stale-ttl <seconds>
 
 ```
 originate <prefix> nexthop <addr>
-originate <prefix> nexthop <addr> tunnel-encap <tunnel-set>
+originate <prefix> nexthop <addr> tunnel-encap <tunnel>[,<tunnel>]...
 ```
 
 ### Peer

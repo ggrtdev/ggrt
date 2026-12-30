@@ -25,7 +25,7 @@ use crate::conf::bgp_peer::{
 use crate::conf::bgp_policy::{
     as_path_set_block_to_config, community_set_block_to_config, ext_community_set_block_to_config,
     large_community_set_block_to_config, neighbor_set_block_to_config, policy_block_to_definition,
-    prefix_list_block_to_set, tunnel_set_block_to_config, tunnel_set_to_block,
+    prefix_list_block_to_set, tunnel_block_to_config, tunnel_to_block,
 };
 use crate::conf::fs::read_service_block;
 use crate::conf::lang;
@@ -243,6 +243,9 @@ pub struct BgpConfig {
     /// Defined sets for policy matching
     #[serde(default)]
     pub defined_sets: DefinedSetsConfig,
+    /// Tunnels that policies and originated routes attach
+    #[serde(default)]
+    pub tunnels: Vec<TunnelConfig>,
     /// Policy definitions
     #[serde(default)]
     pub policy_definitions: Vec<PolicyDefinitionConfig>,
@@ -423,8 +426,8 @@ impl BgpConfig {
         Ok(())
     }
 
-    /// Names of peers, policies, statements and defined sets, and AS path
-    /// patterns.
+    /// Names of peers, policies, statements, defined sets and tunnels, and AS
+    /// path patterns.
     fn words(&self) -> impl Iterator<Item = &String> {
         let sets = &self.defined_sets;
         let policies = &self.policy_definitions;
@@ -445,7 +448,7 @@ impl BgpConfig {
             .chain(sets.ext_community_sets.iter().map(|set| &set.name))
             .chain(sets.large_community_sets.iter().map(|set| &set.name))
             .chain(sets.as_path_sets.iter().flat_map(|set| &set.patterns))
-            .chain(sets.tunnel_sets.iter().map(|set| &set.name))
+            .chain(self.tunnels.iter().map(|tunnel| &tunnel.name))
     }
 
     /// Parse a ggrt.conf string into a BgpConfig.
@@ -558,11 +561,8 @@ impl BgpConfig {
                 .large_community_sets
                 .push(large_community_set_block_to_config(block));
         }
-        for block in bgp.tunnel_sets() {
-            config
-                .defined_sets
-                .tunnel_sets
-                .push(tunnel_set_block_to_config(block));
+        for block in bgp.tunnels() {
+            config.tunnels.push(tunnel_block_to_config(block)?);
         }
 
         for policy_block in bgp.policies() {
@@ -598,6 +598,7 @@ impl Default for BgpConfig {
             sys_descr: None,
             log_level: default_log_level(),
             defined_sets: DefinedSetsConfig::default(),
+            tunnels: Vec::new(),
             policy_definitions: Vec::new(),
             cluster_id: None,
             llgr: None,
@@ -721,9 +722,9 @@ impl BgpConfig {
             blocks.push(set.block()?);
         }
         blocks.extend(
-            sets.tunnel_sets
+            self.tunnels
                 .iter()
-                .map(|set| BgpStmt::TunnelSet(tunnel_set_to_block(set))),
+                .map(|tunnel| BgpStmt::Tunnel(tunnel_to_block(tunnel))),
         );
         let bgp_ls = [
             (self.bgp_ls.instance_id != 0)
@@ -1148,7 +1149,7 @@ service bgp {
   router-id 1.1.1.1
   originate 10.0.0.0/24 nexthop 192.168.1.1
   originate 2001:db8::/32 nexthop fe80::1
-  originate 10.1.0.0/24 nexthop 192.168.1.1 origin egp as-path \"65010 65020 {65030 65040}\" med 50 local-pref 200 atomic-aggregate aggregator 65010:1.1.1.1 community 65000:100,65535:65281 ext-community rt:65000:1 large-community 65000:1:2 originator-id 1.1.1.1 cluster-list 2.2.2.2,3.3.3.3 tunnel-encap edge-tunnels
+  originate 10.1.0.0/24 nexthop 192.168.1.1 origin egp as-path \"65010 65020 {65030 65040}\" med 50 local-pref 200 atomic-aggregate aggregator 65010:1.1.1.1 community 65000:100,65535:65281 ext-community rt:65000:1 large-community 65000:1:2 originator-id 1.1.1.1 cluster-list 2.2.2.2,3.3.3.3 tunnel-encap edge,overlay
   originate 2001:db8:1::/48 nexthop 2001:db8::1 link-local fe80::1
 }";
         let config = BgpConfig::from_conf_str(input).unwrap();
@@ -1176,7 +1177,7 @@ service bgp {
             large_communities: vec!["65000:1:2".to_string()],
             originator_id: Some(Ipv4Addr::new(1, 1, 1, 1)),
             cluster_list: vec![Ipv4Addr::new(2, 2, 2, 2), Ipv4Addr::new(3, 3, 3, 3)],
-            tunnel_encap: Some("edge-tunnels".to_string()),
+            tunnel_encap: vec!["edge".to_string(), "overlay".to_string()],
         };
         assert_eq!(config.originate[2], full);
         assert_eq!(

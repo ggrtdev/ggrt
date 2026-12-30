@@ -230,6 +230,7 @@ impl BgpdProcess {
             bmp_servers: vec![],
             rpki_caches: vec![],
             defined_sets: Default::default(),
+            tunnels: vec![],
             policy_definitions: vec![],
             sys_name: None,
             sys_descr: None,

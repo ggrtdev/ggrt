@@ -16,7 +16,7 @@ use crate::bgp::policy::set::{
     AsPathSet, CommunitySet, DefinedSets, ExtCommunitySet, LargeCommunitySet, NeighborSet,
     PrefixSet,
 };
-use crate::bgp::policy::set_tunnel::TunnelSet;
+use crate::bgp::policy::tunnel::{attach_tunnels, find_tunnels, Tunnel};
 use crate::bgp::policy::PolicyResult;
 use crate::bgp::rpki::vrp::rpki_validation_to_config;
 use crate::bgp::rpki::vrp::RpkiValidation;
@@ -34,7 +34,7 @@ use crate::bgp::wire::utils::is_valid_unicast_ipv4;
 use crate::conf::bgp::{
     ActionsConfig, Asn, CommunityActionConfig, ConditionsConfig, ExtCommunityActionConfig,
     LargeCommunityActionConfig, MatchOptionConfig, MatchSetRefConfig, MedActionConfig,
-    StatementConfig, TunnelEncapActionConfig,
+    StatementConfig, TunnelConfig, TunnelEncapActionConfig,
 };
 use crate::net::IpNetwork;
 use std::net::IpAddr;
@@ -379,8 +379,9 @@ impl Statement {
                 Action::SetRpkiState(state) => {
                     actions.set_rpki_state = Some(rpki_validation_to_config(*state));
                 }
-                Action::SetTunnelEncap(set) => {
-                    actions.tunnel_encap = Some(TunnelEncapActionConfig::Set(set.name.clone()));
+                Action::SetTunnelEncap(tunnels) => {
+                    let names = tunnels.iter().map(|tunnel| tunnel.name.clone()).collect();
+                    actions.tunnel_encap = Some(TunnelEncapActionConfig::Set(names));
                 }
                 Action::RemoveTunnelEncap => {
                     actions.tunnel_encap = Some(TunnelEncapActionConfig::Remove);
@@ -452,8 +453,8 @@ pub enum Action {
     SetExtCommunity(ExtCommunityOp),
     SetLargeCommunity(LargeCommunityOp),
     SetRpkiState(RpkiValidation),
-    /// Replace the tunnels with a tunnel-set's (RFC 9012 Section 6).
-    SetTunnelEncap(Arc<TunnelSet>),
+    /// Replace the tunnels (RFC 9012 Section 6).
+    SetTunnelEncap(Vec<Tunnel>),
     /// Remove the attribute and Encapsulation extended communities.
     RemoveTunnelEncap,
     /// Remove tunnels and Encapsulation extended communities of a type.
@@ -515,9 +516,9 @@ impl Action {
                     attrs.large_communities = new_large_comms.clone().into();
                 }
             },
-            Action::SetTunnelEncap(set) => {
+            Action::SetTunnelEncap(tunnels) => {
                 let local = attrs.source == RouteSource::Local;
-                set.attach(attrs);
+                attach_tunnels(attrs, tunnels);
                 let partial = attrs.tunnel_encap.is_some() && !local;
                 set_partial(&mut attrs.partial_attrs, partial);
             }
@@ -817,6 +818,7 @@ impl Condition {
 pub(super) fn build_statement(
     def: &StatementConfig,
     defined_sets: &DefinedSets,
+    tunnels: &[TunnelConfig],
 ) -> Result<Statement, String> {
     let mut stmt = Statement::new();
 
@@ -824,7 +826,7 @@ pub(super) fn build_statement(
     stmt = add_conditions(stmt, &def.conditions, defined_sets)?;
 
     // Add actions
-    stmt = add_actions(stmt, &def.actions, defined_sets)?;
+    stmt = add_actions(stmt, &def.actions, tunnels)?;
 
     Ok(stmt)
 }
@@ -1059,7 +1061,7 @@ fn is_valid_nh(addr: IpAddr) -> bool {
 fn add_actions(
     mut stmt: Statement,
     actions: &ActionsConfig,
-    defined_sets: &DefinedSets,
+    tunnels: &[TunnelConfig],
 ) -> Result<Statement, String> {
     // Local preference
     if let Some(value) = actions.local_pref {
@@ -1162,12 +1164,8 @@ fn add_actions(
 
     if let Some(ref tunnel_action) = actions.tunnel_encap {
         let action = match tunnel_action {
-            TunnelEncapActionConfig::Set(name) => {
-                let set = defined_sets
-                    .tunnel_sets
-                    .get(name)
-                    .ok_or_else(|| format!("tunnel-set '{}' not found", name))?;
-                Action::SetTunnelEncap(Arc::new(set.clone()))
+            TunnelEncapActionConfig::Set(names) => {
+                Action::SetTunnelEncap(find_tunnels(tunnels, names)?)
             }
             TunnelEncapActionConfig::Remove => Action::RemoveTunnelEncap,
             TunnelEncapActionConfig::RemoveType(name) => Action::RemoveTunnelType(name.parse()?),
@@ -1197,9 +1195,9 @@ mod tests {
     use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
     };
-    use crate::bgp::wire::tunnel::{Tunnel, TunnelEndpoint, IP_IN_IP, MPLS_IN_UDP};
-    use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig, TunnelConfig, TunnelSetConfig};
-    use crate::conf::lang_bgp::{TunnelEndpointConfig, TunnelTypeConfig};
+    use crate::bgp::wire::tunnel::{TunnelEndpoint, TunnelTlv, IP_IN_IP, MPLS_IN_UDP};
+    use crate::conf::bgp::{BgpConfig, PolicyDefinitionConfig};
+    use crate::conf::lang_bgp::TunnelTypeConfig;
     use crate::net::Ipv4Net;
     use std::net::{IpAddr, Ipv4Addr};
     use thin_vec::thin_vec;
@@ -1485,7 +1483,7 @@ mod tests {
         };
 
         // Parse from config
-        let actual = Policy::from_config(&policy_def, &defined_sets).unwrap();
+        let actual = Policy::from_config(&policy_def, &defined_sets, &[]).unwrap();
 
         // Build expected policy manually
         let expected = Policy::new("test-policy".to_string())
@@ -1526,7 +1524,7 @@ mod tests {
                 next_hop: Some(addr.parse().unwrap()),
                 ..Default::default()
             });
-            let statement = build_statement(&config, &DefinedSets::default());
+            let statement = build_statement(&config, &DefinedSets::default(), &[]);
             assert_eq!(statement.is_ok(), accepted, "{addr}");
             if let Ok(statement) = statement {
                 assert_eq!(statement.to_config(), config, "{addr}");
@@ -1772,7 +1770,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let statement = build_statement(&config, &defined_sets).unwrap();
+        let statement = build_statement(&config, &defined_sets, &[]).unwrap();
         let roundtripped = statement.to_config();
         assert_eq!(roundtripped.conditions.afi_safi, Some("bgp-ls".to_string()));
         assert_eq!(
@@ -1831,7 +1829,7 @@ mod tests {
                 },
             };
             assert!(
-                build_statement(&config, &defined_sets).is_err(),
+                build_statement(&config, &defined_sets, &[]).is_err(),
                 "expected error for invalid {}",
                 field
             );
@@ -1910,7 +1908,7 @@ mod tests {
                 conditions,
                 actions: ActionsConfig::default(),
             };
-            build_statement(&config, &DefinedSets::default())
+            build_statement(&config, &DefinedSets::default(), &[])
         };
         let conditions = ConditionsConfig {
             afi_safi: Some("l2vpn-evpn".to_string()),
@@ -1945,40 +1943,34 @@ mod tests {
         create_path(ebgp_source(test_ip(1), Ipv4Addr::new(1, 1, 1, 1)))
     }
 
-    fn ip_in_ip(last: u8) -> Tunnel {
-        Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(test_ip(last)))
+    fn ip_in_ip(last: u8) -> TunnelTlv {
+        TunnelTlv::new_ip_in_ip(TunnelEndpoint::Addr(test_ip(last)))
     }
 
-    fn vxlan() -> Tunnel {
-        Tunnel::new(TunnelType::Vxlan, TunnelEndpoint::Addr(test_ip(20)))
+    fn vxlan() -> TunnelTlv {
+        TunnelTlv::new(TunnelType::Vxlan, TunnelEndpoint::Addr(test_ip(20)))
     }
 
-    fn set_tunnels(path: &mut Path, tunnels: Vec<Tunnel>) {
+    fn set_tunnels(path: &mut Path, tunnels: Vec<TunnelTlv>) {
         path.update_attrs(|attrs| attrs.tunnel_encap = Some(Arc::new(TunnelEncap { tunnels })));
     }
 
-    fn tunnels(path: &Path) -> Option<Vec<Tunnel>> {
+    fn tunnels(path: &Path) -> Option<Vec<TunnelTlv>> {
         path.attrs
             .tunnel_encap
             .as_ref()
             .map(|encap| encap.tunnels.clone())
     }
 
-    fn edge_tunnels() -> Arc<TunnelSet> {
-        let config = TunnelSetConfig {
-            name: "edge".to_string(),
-            tunnels: vec![
-                TunnelConfig {
-                    colors: vec![10],
-                    ..TunnelConfig::new(
-                        TunnelTypeConfig::IpInIp,
-                        TunnelEndpointConfig::Addr(test_ip(10)),
-                    )
-                },
-                TunnelConfig::new(TunnelTypeConfig::IpInIp, TunnelEndpointConfig::NextHop),
-            ],
-        };
-        Arc::new(TunnelSet::new(&config).unwrap())
+    fn tunnel_configs() -> Vec<TunnelConfig> {
+        vec![
+            TunnelConfig {
+                endpoint: Some(test_ip(10)),
+                colors: vec![10],
+                ..TunnelConfig::new("edge".to_string(), TunnelTypeConfig::IpInIp)
+            },
+            TunnelConfig::new("plain".to_string(), TunnelTypeConfig::IpInIp),
+        ]
     }
 
     #[test]
@@ -2079,7 +2071,8 @@ mod tests {
     #[test]
     fn test_set_tunnel_encap() {
         let route_target = from_two_octet_as(SUBTYPE_ROUTE_TARGET, 65001, 100);
-        let action = Action::SetTunnelEncap(edge_tunnels());
+        let names = ["edge".to_string(), "plain".to_string()];
+        let action = Action::SetTunnelEncap(find_tunnels(&tunnel_configs(), &names).unwrap());
 
         // A learned route: tunnels and Encapsulation communities replaced,
         // the barebones tunnel sent as a community, Partial set
@@ -2157,14 +2150,12 @@ mod tests {
 
     #[test]
     fn test_tunnel_statement_config() {
-        let mut defined_sets = DefinedSets::default();
-        defined_sets
-            .tunnel_sets
-            .insert("edge".to_string(), (*edge_tunnels()).clone());
+        let defined_sets = DefinedSets::default();
+        let tunnels = tunnel_configs();
         let cases = [
             (
                 Some("ip-in-ip"),
-                TunnelEncapActionConfig::Set("edge".to_string()),
+                TunnelEncapActionConfig::Set(vec!["plain".to_string(), "edge".to_string()]),
             ),
             (None, TunnelEncapActionConfig::Remove),
             (
@@ -2191,7 +2182,7 @@ mod tests {
                     ..Default::default()
                 },
             };
-            let statement = build_statement(&config, &defined_sets).unwrap();
+            let statement = build_statement(&config, &defined_sets, &tunnels).unwrap();
             assert_eq!(statement.to_config(), config);
         }
 
@@ -2206,8 +2197,11 @@ mod tests {
             ),
             (
                 ConditionsConfig::default(),
-                Some(TunnelEncapActionConfig::Set("missing".to_string())),
-                "tunnel-set 'missing' not found",
+                Some(TunnelEncapActionConfig::Set(vec![
+                    "edge".to_string(),
+                    "missing".to_string(),
+                ])),
+                "tunnel 'missing' not found",
             ),
             (
                 ConditionsConfig::default(),
@@ -2224,7 +2218,7 @@ mod tests {
                     ..Default::default()
                 },
             };
-            let err = build_statement(&config, &defined_sets).unwrap_err();
+            let err = build_statement(&config, &defined_sets, &tunnels).unwrap_err();
             assert!(err.contains(want), "{err}");
         }
     }

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::policy::set_tunnel::TunnelSet;
 use crate::bgp::wire::comm::Community;
 use crate::bgp::wire::comm_large::{parse_large_comm, LargeCommunity};
 use crate::conf::bgp::{DefinedSetsConfig, PrefixMatchConfig};
@@ -72,7 +71,6 @@ pub struct DefinedSets {
     pub community_sets: HashMap<String, CommunitySet>,
     pub ext_community_sets: HashMap<String, ExtCommunitySet>,
     pub large_community_sets: HashMap<String, LargeCommunitySet>,
-    pub tunnel_sets: HashMap<String, TunnelSet>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,11 +301,6 @@ impl DefinedSets {
             );
         }
 
-        for tunnel_set in &config.tunnel_sets {
-            sets.tunnel_sets
-                .insert(tunnel_set.name.clone(), TunnelSet::new(tunnel_set)?);
-        }
-
         Ok(sets)
     }
 
@@ -498,7 +491,6 @@ mod tests {
             }],
             ext_community_sets: vec![],
             large_community_sets: vec![],
-            tunnel_sets: vec![],
         };
 
         let sets = DefinedSets::new(&config).unwrap();

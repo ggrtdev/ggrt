@@ -36,7 +36,7 @@ use ggrt::bgp::wire::comm_ext::{
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr, UpdateMessage};
 use ggrt::bgp::wire::tunnel::{
-    Encapsulation, Tunnel, TunnelEncap, TunnelEndpoint, TunnelType, IP_IN_IP, VXLAN,
+    Encapsulation, TunnelEncap, TunnelEndpoint, TunnelTlv, TunnelType, IP_IN_IP, VXLAN,
 };
 use ggrt::conf::bgp::{
     ActionsConfig as ConfActions, Afi, Asn, BgpConfig, ExtCommunityActionConfig, RpkiCacheConfig,
@@ -1186,9 +1186,9 @@ async fn test_policy_tunnel_encap() {
     let encap_ip_in_ip = from_encapsulation(IP_IN_IP);
     let encap_vxlan = from_encapsulation(VXLAN);
     let router_mac = from_router_mac([0x02, 0, 0, 0, 0, 0x01]);
-    let ip_in_ip = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap()));
+    let ip_in_ip = TunnelTlv::new_ip_in_ip(TunnelEndpoint::Addr("10.0.0.10".parse().unwrap()));
     let colored = ip_in_ip.clone().with_color(10);
-    let vxlan = Tunnel::new(
+    let vxlan = TunnelTlv::new(
         TunnelType::Vxlan,
         TunnelEndpoint::Addr("10.0.0.20".parse().unwrap()),
     )
@@ -1197,7 +1197,7 @@ async fn test_policy_tunnel_encap() {
         mac: None,
     });
     let vxlan_colored = vxlan.clone().with_color(20);
-    let gre = Tunnel::new(
+    let gre = TunnelTlv::new(
         TunnelType::Gre,
         TunnelEndpoint::Addr("10.0.0.30".parse().unwrap()),
     )
@@ -1210,7 +1210,7 @@ async fn test_policy_tunnel_encap() {
     let cases = [
         (
             "set",
-            "statement { set tunnel-encap edge-tunnels\n accept }",
+            "statement { set tunnel-encap edge,plain-ip-in-ip\n accept }",
             accept_all,
             vec![],
             vec![route_target],
@@ -1220,7 +1220,7 @@ async fn test_policy_tunnel_encap() {
         ),
         (
             "set vxlan and gre",
-            "statement { set tunnel-encap overlay-tunnels\n accept }",
+            "statement { set tunnel-encap overlay,gre,plain-vxlan\n accept }",
             accept_all,
             vec![ip_in_ip.clone()],
             vec![encap_ip_in_ip],
@@ -1230,7 +1230,7 @@ async fn test_policy_tunnel_encap() {
         ),
         (
             "set replaces",
-            "statement { set tunnel-encap edge-tunnels\n accept }",
+            "statement { set tunnel-encap edge,plain-ip-in-ip\n accept }",
             accept_all,
             vec![vxlan.clone()],
             vec![encap_vxlan],
@@ -1351,7 +1351,7 @@ async fn test_policy_tunnel_encap() {
         // RFC 9135 Section 8.1
         (
             "set router-mac",
-            "statement { set tunnel-encap overlay-tunnels\n set ext-community add router-mac:02:00:00:00:00:01\n accept }",
+            "statement { set tunnel-encap overlay,gre,plain-vxlan\n set ext-community add router-mac:02:00:00:00:00:01\n accept }",
             accept_all,
             vec![],
             vec![route_target],
@@ -1377,28 +1377,27 @@ async fn test_policy_tunnel_encap() {
   asn 65001
   router-id 1.1.1.1
   listen-addr 127.0.0.1:0
-  tunnel-set edge-tunnels {{
-    tunnel ip-in-ip {{
-      endpoint 10.0.0.10
-      color 10
-    }}
-    tunnel ip-in-ip {{
-      endpoint next-hop
-    }}
+  tunnel edge {{
+    type ip-in-ip
+    endpoint 10.0.0.10
+    color 10
   }}
-  tunnel-set overlay-tunnels {{
-    tunnel vxlan {{
-      endpoint 10.0.0.20
-      vn-id 100
-      udp-port 4790
-    }}
-    tunnel gre {{
-      endpoint 10.0.0.30
-      key 42
-    }}
-    tunnel vxlan {{
-      endpoint next-hop
-    }}
+  tunnel plain-ip-in-ip {{
+    type ip-in-ip
+  }}
+  tunnel overlay {{
+    type vxlan
+    endpoint 10.0.0.20
+    vn-id 100
+    udp-port 4790
+  }}
+  tunnel gre {{
+    type gre
+    endpoint 10.0.0.30
+    key 42
+  }}
+  tunnel plain-vxlan {{
+    type vxlan
   }}
   policy from-sender {{
     {import}
@@ -1498,17 +1497,16 @@ async fn test_policy_tunnel_encap_partial() {
   asn 65001
   router-id 1.1.1.1
   listen-addr 127.0.0.1:0
-  tunnel-set edge-tunnels {
-    tunnel ip-in-ip {
-      endpoint 10.0.0.10
-    }
+  tunnel edge {
+    type ip-in-ip
+    endpoint 10.0.0.10
   }
   policy accept-all {
     default accept
   }
   policy attach {
     statement {
-      set tunnel-encap edge-tunnels
+      set tunnel-encap edge
       accept
     }
   }
@@ -1583,8 +1581,8 @@ async fn test_policy_tunnel_encap_partial() {
     assert!(!partial(&receiver.read_update().await), "originated route");
 }
 
-/// An `originate` line attaches a tunnel-set's tunnels, with Partial clear
-/// (RFC 4271 Section 5). Changing the tunnel-set resends the route.
+/// An `originate` line attaches tunnels, with Partial clear (RFC 4271
+/// Section 5). Changing a tunnel resends the route.
 #[tokio::test]
 async fn test_originate_tunnel_encap() {
     let config_text = |endpoint: &str| {
@@ -1593,15 +1591,14 @@ async fn test_originate_tunnel_encap() {
   asn 65001
   router-id 1.1.1.1
   listen-addr 127.0.0.1:0
-  tunnel-set edge-tunnels {{
-    tunnel ip-in-ip {{
-      endpoint {endpoint}
-    }}
-    tunnel ip-in-ip {{
-      endpoint next-hop
-    }}
+  tunnel edge {{
+    type ip-in-ip
+    endpoint {endpoint}
   }}
-  originate 10.1.0.0/24 nexthop 192.168.1.1 tunnel-encap edge-tunnels
+  tunnel plain {{
+    type ip-in-ip
+  }}
+  originate 10.1.0.0/24 nexthop 192.168.1.1 tunnel-encap edge,plain
   policy accept-all {{
     default accept
   }}
@@ -1633,7 +1630,7 @@ async fn test_originate_tunnel_encap() {
             server.apply_config(config_text(endpoint)).await.unwrap();
         }
         let update = receiver.read_update().await;
-        let tunnel = Tunnel::new_ip_in_ip(TunnelEndpoint::Addr(endpoint.parse().unwrap()));
+        let tunnel = TunnelTlv::new_ip_in_ip(TunnelEndpoint::Addr(endpoint.parse().unwrap()));
         assert_eq!(
             update.tunnel_encap().map(|encap| encap.tunnels),
             Some(vec![tunnel]),
