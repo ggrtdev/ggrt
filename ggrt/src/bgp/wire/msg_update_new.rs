@@ -14,6 +14,7 @@
 
 //! Building the UPDATEs that we send.
 
+use super::evpn_nlri::{write_evpn_nlri_list, EvpnNlri};
 use super::ls_attr::LsAttr;
 use super::ls_nlri::{write_ls_nlri_list, LsNlri};
 use super::mp::{Afi, AfiSafi, Safi};
@@ -118,6 +119,7 @@ impl UpdateMessage {
                         next_hop: *path.nh(),
                         nlri: make_nlri_list(&ipv4_routes, ipv4_path_id),
                         ls_nlri: vec![],
+                        evpn_nlri: vec![],
                     }),
                 });
             }
@@ -132,6 +134,7 @@ impl UpdateMessage {
                     next_hop: *path.nh(),
                     nlri: make_nlri_list(&ipv6_routes, ipv6_path_id),
                     ls_nlri: vec![],
+                    evpn_nlri: vec![],
                 }),
             });
         }
@@ -199,6 +202,7 @@ impl UpdateMessage {
                 next_hop: *path.nh(),
                 nlri: vec![],
                 ls_nlri,
+                evpn_nlri: vec![],
             }),
         });
 
@@ -209,21 +213,16 @@ impl UpdateMessage {
                 value: PathAttrValue::LsAttr(LsAttr::clone(ls_attr)),
             });
         }
-
-        UpdateMessage {
-            withdrawn_routes_len: 0,
-            withdrawn_routes: vec![],
-            total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
-                .len() as u16,
-            path_attributes,
-            nlri_list: vec![],
-            format,
-        }
+        Self::with_attrs(path_attributes, format)
     }
 
-    /// Create a withdrawal UPDATE for IP routes. IPv4 -> traditional withdrawn field,
-    /// IPv6 -> MP_UNREACH_NLRI.
-    pub fn new_withdraw(withdrawn: Vec<Nlri>, format: MessageFormat) -> Self {
+    /// Create a withdrawal UPDATE for IP and EVPN routes. IPv4 -> traditional withdrawn
+    /// field, IPv6 and EVPN -> an MP_UNREACH_NLRI each.
+    pub fn new_withdraw(
+        withdrawn: Vec<Nlri>,
+        evpn_withdrawn: Vec<EvpnNlri>,
+        format: MessageFormat,
+    ) -> Self {
         let (ipv4_withdrawn, ipv6_withdrawn): (Vec<_>, Vec<_>) = withdrawn
             .into_iter()
             .partition(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)));
@@ -238,6 +237,21 @@ impl UpdateMessage {
                     safi: Safi::Unicast,
                     withdrawn_routes: ipv6_withdrawn,
                     ls_withdrawn: vec![],
+                    evpn_withdrawn: vec![],
+                    is_eor: false,
+                }),
+            });
+        }
+
+        if !evpn_withdrawn.is_empty() {
+            path_attributes.push(PathAttribute {
+                flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
+                value: PathAttrValue::MpUnreachNlri(MpUnreachNlri {
+                    afi: Afi::L2vpn,
+                    safi: Safi::Evpn,
+                    withdrawn_routes: vec![],
+                    ls_withdrawn: vec![],
+                    evpn_withdrawn,
                     is_eor: false,
                 }),
             });
@@ -267,7 +281,7 @@ impl UpdateMessage {
         let ipv6 = chunk_by_size(ipv6, MP_UNREACH_BUDGET, size);
         ipv4.into_iter()
             .chain(ipv6)
-            .map(|chunk| Self::new_withdraw(chunk, format))
+            .map(|chunk| Self::new_withdraw(chunk, vec![], format))
             .collect()
     }
 
@@ -297,15 +311,57 @@ impl UpdateMessage {
                 safi: afi_safi.safi,
                 withdrawn_routes: vec![],
                 ls_withdrawn,
+                evpn_withdrawn: vec![],
                 is_eor: false,
             }),
         }];
+        Self::with_attrs(path_attributes, format)
+    }
 
+    /// EVPN announcement UPDATEs of at most MAX_MESSAGE_SIZE octets.
+    pub fn new_evpn_announces(
+        path: &Path,
+        evpn_nlri: Vec<EvpnNlri>,
+        format: MessageFormat,
+    ) -> Vec<Self> {
+        let size = |nlri: &EvpnNlri| write_evpn_nlri_list(slice::from_ref(nlri)).len();
+        let build = |chunk: Vec<EvpnNlri>| Self::new_evpn(path, chunk, format);
+        split_announcements(evpn_nlri, size, build)
+    }
+
+    /// An UPDATE for EVPN routes, in MP_REACH_NLRI (RFC 7432 Section 7).
+    pub fn new_evpn(path: &Path, evpn_nlri: Vec<EvpnNlri>, format: MessageFormat) -> Self {
+        let mut path_attributes = Self::build_common_path_attrs(path);
+        path_attributes.push(PathAttribute {
+            flags: PathAttrFlag(PathAttrFlag::OPTIONAL),
+            value: PathAttrValue::MpReachNlri(MpReachNlri {
+                afi: Afi::L2vpn,
+                safi: Safi::Evpn,
+                next_hop: *path.nh(),
+                nlri: vec![],
+                ls_nlri: vec![],
+                evpn_nlri,
+            }),
+        });
+        Self::with_attrs(path_attributes, format)
+    }
+
+    /// EVPN withdrawal UPDATEs of at most MAX_MESSAGE_SIZE octets.
+    pub fn new_evpn_withdraws(evpn_withdrawn: Vec<EvpnNlri>, format: MessageFormat) -> Vec<Self> {
+        let size = |nlri: &EvpnNlri| write_evpn_nlri_list(slice::from_ref(nlri)).len();
+        chunk_by_size(evpn_withdrawn, MP_UNREACH_BUDGET, size)
+            .into_iter()
+            .map(|chunk| Self::new_withdraw(vec![], chunk, format))
+            .collect()
+    }
+
+    /// An UPDATE with only path attributes.
+    fn with_attrs(path_attributes: Vec<PathAttribute>, format: MessageFormat) -> Self {
         UpdateMessage {
             withdrawn_routes_len: 0,
+            withdrawn_routes: vec![],
             total_path_attributes_len: write_path_attributes(&path_attributes, format.use_4byte_asn)
                 .len() as u16,
-            withdrawn_routes: vec![],
             path_attributes,
             nlri_list: vec![],
             format,
@@ -436,6 +492,7 @@ impl UpdateMessage {
                         safi,
                         withdrawn_routes: Vec::new(),
                         ls_withdrawn: Vec::new(),
+                        evpn_withdrawn: Vec::new(),
                         is_eor: true,
                     }),
                 }],
@@ -450,15 +507,17 @@ impl UpdateMessage {
 mod tests {
     use super::*;
     use crate::bgp::wire::comm::Community;
+    use crate::bgp::wire::evpn_nlri::EvpnRoute;
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
     };
     use crate::bgp::wire::msg_update::tests::test_path;
     use crate::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType, PathId};
+    use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::{nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT};
     use crate::conf::bgp::Asn;
     use crate::net::{Ipv4Net, Ipv6Net};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use thin_vec::thin_vec;
 
     #[test]
@@ -474,7 +533,7 @@ mod tests {
             nlri_v4(192, 168, 1, 0, 24, None),
         ];
 
-        let message = UpdateMessage::new_withdraw(withdrawn, DEFAULT_FORMAT);
+        let message = UpdateMessage::new_withdraw(withdrawn, vec![], DEFAULT_FORMAT);
 
         // Verify message structure
         assert_eq!(message.withdrawn_routes, withdrawn_nlri);
@@ -676,11 +735,51 @@ mod tests {
     }
 
     #[test]
+    fn test_new_evpn_updates_fit_max_message_size() {
+        for (count, expected) in [(0, 0), (1, 1), (500, 3)] {
+            let routes: Vec<EvpnNlri> = (0..count)
+                .map(|i: u32| EvpnNlri {
+                    rd: RouteDistinguisher([0, 0, 0xfd, 0xe9, 0, 0, 0, 1]),
+                    route: EvpnRoute::InclusiveMulticast {
+                        ethernet_tag: i,
+                        originator: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    },
+                })
+                .collect();
+            let announces =
+                UpdateMessage::new_evpn_announces(&test_path(), routes.clone(), DEFAULT_FORMAT);
+            let withdraws = UpdateMessage::new_evpn_withdraws(routes.clone(), DEFAULT_FORMAT);
+            assert_eq!(announces.len(), expected, "{count}");
+            assert_eq!(withdraws.len(), expected, "{count}");
+
+            let mut announced = Vec::new();
+            let mut withdrawn = Vec::new();
+            for update in announces.iter().chain(&withdraws) {
+                let bytes = update.serialize();
+                assert!(bytes.len() <= MAX_MESSAGE_SIZE as usize, "{}", bytes.len());
+                let decoded =
+                    UpdateMessage::from_bytes(update.to_bytes(), DEFAULT_FORMAT, &[]).unwrap();
+                announced.extend(decoded.evpn_nlri_list());
+                withdrawn.extend(decoded.evpn_withdrawn_list());
+                assert!(!decoded.is_eor(), "{count}");
+            }
+            assert_eq!(announced, routes, "{count}");
+            assert_eq!(withdrawn, routes, "{count}");
+        }
+        let eor = UpdateMessage::new_eor(Afi::L2vpn, Safi::Evpn, DEFAULT_FORMAT);
+        let decoded = UpdateMessage::from_bytes(eor.to_bytes(), DEFAULT_FORMAT, &[]).unwrap();
+        assert_eq!(
+            decoded.eor_afi_safi(),
+            Some(AfiSafi::new(Afi::L2vpn, Safi::Evpn))
+        );
+    }
+
+    #[test]
     fn test_new_withdraw_serialization() {
         // Create a withdraw message
         let withdrawn: Vec<Nlri> = vec![nlri_v4(10, 0, 0, 0, 24, None)];
 
-        let message = UpdateMessage::new_withdraw(withdrawn, DEFAULT_FORMAT);
+        let message = UpdateMessage::new_withdraw(withdrawn, vec![], DEFAULT_FORMAT);
 
         // Serialize the message - created with use_4byte_asn=true
         let serialized = message.serialize();

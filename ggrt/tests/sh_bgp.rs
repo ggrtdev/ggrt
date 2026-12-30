@@ -15,7 +15,7 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::conf::bgp::Asn;
+use ggrt::conf::bgp::{Afi, Asn, Safi};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -160,7 +160,13 @@ async fn show_bgp_routes() {
     let ggrt = Ggrt::new(SEED_WITH_PEER).await;
     // No assertion on content -- empty RIB, just verify the command runs
     // cleanly in every mode (the harness asserts exit 0).
-    assert_all_modes(&ggrt, "show bgp routes", &[]);
+    for cmd in [
+        "show bgp routes",
+        "show bgp routes l2vpn evpn",
+        "show bgp routes ls link-state",
+    ] {
+        assert_all_modes(&ggrt, cmd, &[]);
+    }
 }
 
 /// Without `service krib`, krib tracks no next hops and has no routes of ours.
@@ -425,6 +431,43 @@ async fn configure_prefer_current_path() {
         let prefer = ggrt.running_config().await.prefer_current_path;
         assert_eq!((prefer.ebgp, prefer.ibgp), expected, "{commands}");
         assert_eq!(ggrt.read_ggrt_conf().prefer_current_path, prefer);
+    }
+}
+
+#[tokio::test]
+async fn configure_peer_family() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    ggrt.ggsh(
+        "configure
+service bgp
+policy all default accept
+peer edge10 addr 192.0.2.10
+peer edge10 remote-as 65099
+commit
+",
+    );
+
+    for (family, afi, safi) in [
+        ("ipv6 unicast", Afi::Ipv6, Safi::Unicast),
+        ("l2vpn evpn", Afi::L2vpn, Safi::Evpn),
+        ("ls link-state", Afi::LinkState, Safi::LinkState),
+        ("ls link-state-vpn", Afi::LinkState, Safi::LinkStateVpn),
+    ] {
+        ggrt.ggsh(&format!(
+            "configure
+service bgp
+peer edge10 family {family} import policy all
+commit
+"
+        ));
+        let cfg = ggrt.read_ggrt_conf();
+        assert!(
+            cfg.peers[0].afi_safis.iter().any(|entry| {
+                (entry.afi, entry.safi) == (afi, safi) && entry.import_policy == ["all"]
+            }),
+            "{family}: {:?}",
+            cfg.peers[0].afi_safis
+        );
     }
 }
 

@@ -20,10 +20,11 @@ use crate::bgp::peer::{PeerCapabilities, PeerOp, SessionNum, SessionType};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
 use crate::bgp::table::rib_loc::LocRib;
 use crate::bgp::table::{
-    split_withdrawals, AdjRibOut, Interned, Path, PathAttrs, RouteDelta, RouteKey, RoutePath,
+    withdrawal_updates, AdjRibOut, Interned, Path, PathAttrs, RouteDelta, RouteKey, RoutePath,
     Withdrawal,
 };
 use crate::bgp::wire::comm::{self, Community};
+use crate::bgp::wire::evpn_nlri::EvpnNlri;
 use crate::bgp::wire::ls_nlri::LsNlri;
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg::{AfiSafiMask, Message, MessageFormat, MAX_MESSAGE_SIZE};
@@ -61,6 +62,24 @@ impl AnnouncementBatch {
                     })
                     .collect();
                 UpdateMessage::new_announces(&self.path, prefixes, format)
+            }
+            Afi::L2vpn => {
+                let evpn_attrs = self
+                    .path
+                    .attrs
+                    .evpn_attrs
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                let evpn_nlri: Vec<EvpnNlri> = self
+                    .keys
+                    .iter()
+                    .filter_map(|k| match k {
+                        RouteKey::Evpn(nlri) => Some(nlri.with_attrs(&evpn_attrs)),
+                        _ => None,
+                    })
+                    .collect();
+                UpdateMessage::new_evpn_announces(&self.path, evpn_nlri, format)
             }
             Afi::LinkState => {
                 let ls_nlri: Vec<LsNlri> = self
@@ -196,22 +215,10 @@ fn should_filter_by_comm(comms: &[Community], local_asn: Asn, peer_asn: Asn) -> 
     is_ebgp && (comms.contains(&NO_EXPORT) || comms.contains(&NO_EXPORT_SUBCONFED))
 }
 
-/// Send withdrawal messages to a peer: IP, LS, and LS-VPN in separate UPDATEs,
-/// each split to fit MAX_MESSAGE_SIZE.
+/// Send withdrawal messages to a peer, one or more UPDATEs per family.
 fn send_withdrawals(ctx: &PeerExportContext, withdrawn: Vec<Withdrawal>, format: MessageFormat) {
     let count = withdrawn.len();
-    let (ip_withdrawn, ls_withdrawn, ls_vpn_withdrawn) = split_withdrawals(&withdrawn);
-    let ls = AfiSafi::new(Afi::LinkState, Safi::LinkState);
-    let ls_vpn = AfiSafi::new(Afi::LinkState, Safi::LinkStateVpn);
-
-    let updates = UpdateMessage::new_withdraws(ip_withdrawn, format)
-        .into_iter()
-        .chain(UpdateMessage::new_ls_withdraws(ls_withdrawn, ls, format))
-        .chain(UpdateMessage::new_ls_withdraws(
-            ls_vpn_withdrawn,
-            ls_vpn,
-            format,
-        ));
+    let updates = withdrawal_updates(&withdrawn, format);
     let mut sent = 0;
     for update in updates {
         if let Err(e) = ctx.peer_op_tx.send(PeerOp::SendUpdate {
@@ -615,6 +622,7 @@ pub(crate) mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         })
     }

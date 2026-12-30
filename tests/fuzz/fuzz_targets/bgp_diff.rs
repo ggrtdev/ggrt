@@ -21,7 +21,7 @@
 
 use bgpkit_parser::models::{
     AsPathSegment as KitSegment, AsnLength, AttrType, Community, MetaCommunity, NetworkPrefix,
-    Safi as KitSafi,
+    Nlri, Safi as KitSafi,
 };
 use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
 use bytes::Bytes;
@@ -46,6 +46,11 @@ fn kit_prefixes(list: &[NetworkPrefix]) -> HashSet<Prefix> {
         })
         .filter(|prefix| !(prefix.afi == 1 && prefix.addr[0] & 0xf0 == 0xe0))
         .collect()
+}
+
+fn has_evpn(nlri: Option<&Nlri>) -> bool {
+    nlri.and_then(|nlri| nlri.evpn_nlris.as_ref())
+        .is_some_and(|routes| !routes.is_empty())
 }
 
 fn kit_comm(comm: &Community) -> u32 {
@@ -112,6 +117,13 @@ fuzz_target!(|data: &[u8]| {
                 ),
             ..
         }) => return,
+        // bgpkit-parser doesn't check the lengths inside an EVPN route.
+        Err(ParserError::BgpError {
+            error: BgpError::UpdateMessageError(UpdateMessageError::OptionalAttributeError),
+            ..
+        }) if has_evpn(attrs.get_reachable_nlri()) || has_evpn(attrs.get_unreachable_nlri()) => {
+            return
+        }
         Err(err) => {
             let debug = format!("{err:?}");
             check!(
@@ -145,7 +157,9 @@ fuzz_target!(|data: &[u8]| {
     }
     let ggrt_announced = prefix_set(&ggrt.nlri_list());
     let ggrt_withdrawn = prefix_set(&ggrt.withdrawn_routes());
-    if ggrt_announced.is_empty() && !kit_announced.is_empty() {
+    if (ggrt_announced.is_empty() && !kit_announced.is_empty())
+        || (ggrt.evpn_nlri_list().is_empty() && has_evpn(attrs.get_reachable_nlri()))
+    {
         // ggrt treated it as withdraw; bgpkit-parser has no such notion.
         return;
     }

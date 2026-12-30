@@ -45,7 +45,7 @@ pub use crate::conf::lang_bgp_rpki::*;
 pub use crate::conf::lang_bgp_telemetry::*;
 pub use crate::conf::lang_bgp_tunnel::*;
 
-use crate::conf::bgp::PeerAddr;
+use crate::conf::bgp::{Afi, PeerAddr, Safi};
 use crate::conf::bgp_asn::Asn;
 use crate::conf::bgp_timer::HoldTime;
 use crate::conf::lang::{
@@ -1005,8 +1005,8 @@ impl ValueKind {
             ValueKind::PeerAddr => token.parse::<PeerAddr>().is_ok(),
             ValueKind::AddrPort => token.parse::<std::net::SocketAddr>().is_ok(),
             ValueKind::Prefix => token.contains('/'),
-            ValueKind::Afi => matches!(token, "ipv4" | "ipv6" | "ls"),
-            ValueKind::Safi => matches!(token, "unicast" | "multicast"),
+            ValueKind::Afi => token.parse::<Afi>().is_ok(),
+            ValueKind::Safi => token.parse::<Safi>().is_ok(),
             ValueKind::LogLevel
             | ValueKind::String
             | ValueKind::PolicyName

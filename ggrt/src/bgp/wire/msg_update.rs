@@ -20,6 +20,7 @@ pub use super::msg_update_types::{
 
 use super::comm::Community;
 use super::comm_ext::is_tunnel_comm;
+use super::evpn_nlri::EvpnNlri;
 use super::ls_attr::LsAttr;
 use super::ls_nlri::LsNlri;
 use super::mp::{Afi, AfiSafi, Safi};
@@ -109,6 +110,32 @@ impl UpdateMessage {
             }
         }
         ls_withdrawn
+    }
+
+    /// EVPN routes in MP_REACH_NLRI.
+    pub fn evpn_nlri_list(&self) -> Vec<EvpnNlri> {
+        self.path_attributes
+            .iter()
+            .filter_map(|attr| match &attr.value {
+                PathAttrValue::MpReachNlri(mp_reach) => Some(mp_reach.evpn_nlri.iter()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// EVPN routes in MP_UNREACH_NLRI.
+    pub fn evpn_withdrawn_list(&self) -> Vec<EvpnNlri> {
+        self.path_attributes
+            .iter()
+            .filter_map(|attr| match &attr.value {
+                PathAttrValue::MpUnreachNlri(mp_unreach) => Some(mp_unreach.evpn_withdrawn.iter()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     pub fn origin(&self) -> Option<Origin> {
@@ -526,14 +553,15 @@ impl UpdateMessage {
 
         // RFC 4271 Section 5 + RFC 4760 Section 3: ORIGIN and AS_PATH must
         // be present when advertising routes via either NLRI field or MP_REACH_NLRI.
-        let has_mp_reach_nlri = path_attributes.iter().any(
-            |attr| matches!(&attr.value, PathAttrValue::MpReachNlri(mp) if !mp.nlri.is_empty()),
-        );
+        let has_mp_reach_nlri = path_attributes.iter().any(|attr| {
+            matches!(&attr.value, PathAttrValue::MpReachNlri(mp)
+                if !mp.nlri.is_empty() || !mp.evpn_nlri.is_empty())
+        });
         if !nlri_list.is_empty() || has_mp_reach_nlri {
             treat_as_withdraw |=
                 !validate_well_known_mandatory_attributes(&path_attributes, !nlri_list.is_empty());
         }
-        if !nlri_list.is_empty() || has_unicast_mp_reach(&path_attributes) {
+        if !nlri_list.is_empty() || has_tunnel_encap_mp_reach(&path_attributes) {
             treat_as_withdraw |= !validate_tunnel_encap(&path_attributes);
             remove_invalid_tunnels(&mut path_attributes);
         }
@@ -553,16 +581,18 @@ impl UpdateMessage {
             let mut all_withdrawn: HashSet<Nlri> = HashSet::from_iter(withdrawn_routes);
             all_withdrawn.extend(nlri_list);
             all_withdrawn.extend(collect_mp_nlri(&path_attributes));
+            let evpn_withdrawn = collect_evpn_nlri(&path_attributes);
 
             // RFC 7606 Section 6: log the full UPDATE body for debugging
             warn!(
-                route_count = all_withdrawn.len(),
+                route_count = all_withdrawn.len() + evpn_withdrawn.len(),
                 update_hex = %format_bytes_hex(data),
                 "treat-as-withdraw per RFC 7606"
             );
 
             Ok(Self::new_withdraw(
                 all_withdrawn.into_iter().collect(),
+                evpn_withdrawn,
                 format,
             ))
         } else {
@@ -715,11 +745,13 @@ fn should_escalate_to_session_reset(
         && matches!(path_attributes[0].value, PathAttrValue::MpUnreachNlri(_)))
 }
 
-/// Whether MP_REACH_NLRI carries IPv4 or IPv6 unicast routes.
-fn has_unicast_mp_reach(path_attributes: &[PathAttribute]) -> bool {
+/// Whether MP_REACH_NLRI carries routes of a family that can have the Tunnel
+/// Encapsulation attribute (RFC 9012 Section 6): IPv4 unicast, IPv6 unicast or
+/// EVPN.
+fn has_tunnel_encap_mp_reach(path_attributes: &[PathAttribute]) -> bool {
     path_attributes.iter().any(|attr| {
         matches!(&attr.value, PathAttrValue::MpReachNlri(mp)
-            if mp.safi == Safi::Unicast && !mp.nlri.is_empty())
+            if (mp.safi == Safi::Unicast && !mp.nlri.is_empty()) || !mp.evpn_nlri.is_empty())
     })
 }
 
@@ -770,7 +802,7 @@ fn remove_invalid_ipv6_prefixes(path_attributes: &mut [PathAttribute]) {
     }
 }
 
-/// Collect all NLRI from MP_REACH_NLRI and MP_UNREACH_NLRI attributes.
+/// Collect the IPv4 and IPv6 NLRI from MP_REACH_NLRI and MP_UNREACH_NLRI attributes.
 fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
     let mut nlri = Vec::new();
     for attr in path_attributes {
@@ -785,11 +817,26 @@ fn collect_mp_nlri(path_attributes: &[PathAttribute]) -> Vec<Nlri> {
     nlri
 }
 
+/// Collect the EVPN NLRI from MP_REACH_NLRI and MP_UNREACH_NLRI attributes.
+fn collect_evpn_nlri(path_attributes: &[PathAttribute]) -> Vec<EvpnNlri> {
+    path_attributes
+        .iter()
+        .filter_map(|attr| match &attr.value {
+            PathAttrValue::MpReachNlri(mp_reach) => Some(&mp_reach.evpn_nlri),
+            PathAttrValue::MpUnreachNlri(mp_unreach) => Some(&mp_unreach.evpn_withdrawn),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::bgp::table::{Path, PathAttrs, RouteSource};
     use crate::bgp::wire::comm::NO_EXPORT;
+    use crate::bgp::wire::evpn_nlri::EvpnRoute;
     use crate::bgp::wire::ls_attr::{build_ls_attr, LsAttrTlv, NodeAttrTlv};
     use crate::bgp::wire::ls_nlri::{
         build_ls_nlri, LsDescriptors, LsNlriType, LsProtocolId, NodeDescriptor,
@@ -797,6 +844,7 @@ pub(crate) mod tests {
     use crate::bgp::wire::msg::AfiSafiMask;
     use crate::bgp::wire::msg_update_codec::{read_path_attribute, write_path_attribute};
     use crate::bgp::wire::msg_update_types::{AttrType, MpReachNlri, MpUnreachNlri, PathId};
+    use crate::bgp::wire::rd::{RouteDistinguisher, RD_LEN};
     use crate::bgp::wire::{
         nlri_v4, ADDPATH_FORMAT, DEFAULT_FORMAT, PATH_ATTR_COMMUNITIES_TWO,
         PATH_ATTR_EXTENDED_COMMUNITIES_TWO,
@@ -824,6 +872,7 @@ pub(crate) mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         })
     }
@@ -836,6 +885,7 @@ pub(crate) mod tests {
             next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
             nlri: vec![nlri_v4(10, 0, 0, 0, 8, None)],
             ls_nlri: vec![],
+            evpn_nlri: vec![],
         }
     }
 
@@ -1234,6 +1284,7 @@ pub(crate) mod tests {
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 1, 1)),
                 nlri: vec![nlri_v4(10, 0, 0, 0, 8, path_id)],
                 ls_nlri: vec![],
+                evpn_nlri: vec![],
             };
 
             let mp_unreach = MpUnreachNlri {
@@ -1241,6 +1292,7 @@ pub(crate) mod tests {
                 safi: Safi::Unicast,
                 withdrawn_routes: vec![nlri_v4(20, 0, 0, 0, 8, path_id)],
                 ls_withdrawn: vec![],
+                evpn_withdrawn: vec![],
                 is_eor: false,
             };
 
@@ -1492,6 +1544,7 @@ pub(crate) mod tests {
                 next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                 nlri: vec![nlri_v4(10, 11, 12, 0, 24, None)],
                 ls_nlri: vec![],
+                evpn_nlri: vec![],
             }),
         };
         let mp_reach_bytes = write_path_attribute(&mp_reach, false);
@@ -1515,6 +1568,62 @@ pub(crate) mod tests {
 
         let result = UpdateMessage::from_bytes(input, DEFAULT_FORMAT, &[]);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_treat_as_withdraw_mixed_families() {
+        // RFC 7606 Section 2: all routes in the UPDATE are withdrawn, whichever
+        // field and family they are in.
+        let evpn_route = |originator: u8| EvpnNlri {
+            rd: RouteDistinguisher([0; RD_LEN]),
+            route: EvpnRoute::InclusiveMulticast {
+                ethernet_tag: 0,
+                originator: Ipv4Addr::new(10, 0, 0, originator).into(),
+            },
+        };
+        let evpn_reach = UpdateMessage::new_evpn(&test_path(), vec![evpn_route(1)], DEFAULT_FORMAT);
+        let evpn_unreach =
+            UpdateMessage::new_evpn_withdraws(vec![evpn_route(2)], DEFAULT_FORMAT).remove(0);
+        let mp_attrs = [evpn_reach, evpn_unreach]
+            .iter()
+            .flat_map(|update| update.path_attributes.clone())
+            .filter(|attr| {
+                matches!(
+                    attr.value,
+                    PathAttrValue::MpReachNlri(_) | PathAttrValue::MpUnreachNlri(_)
+                )
+            })
+            .collect::<Vec<_>>();
+        let body = build_update_body(
+            &[
+                PATH_ATTR_ORIGIN_IGP,
+                PATH_ATTR_AS_PATH_EMPTY,
+                PATH_ATTR_NEXT_HOP,
+                &[
+                    PathAttrFlag::OPTIONAL,
+                    AttrType::MultiExtiDisc as u8,
+                    3,
+                    0,
+                    0,
+                    1,
+                ],
+                &write_path_attributes(&mp_attrs, true),
+            ],
+            NLRI_SINGLE,
+        );
+
+        let msg = UpdateMessage::from_bytes(body, DEFAULT_FORMAT, &[]).unwrap();
+
+        assert!(msg.nlri_list().is_empty());
+        assert!(msg.evpn_nlri_list().is_empty());
+        assert_eq!(
+            msg.withdrawn_routes(),
+            vec![nlri_v4(10, 11, 12, 0, 24, None)]
+        );
+        assert_eq!(
+            msg.evpn_withdrawn_list(),
+            vec![evpn_route(1), evpn_route(2)]
+        );
     }
 
     #[test]
@@ -1893,6 +2002,7 @@ pub(crate) mod tests {
                             safi: Safi::Unicast,
                             withdrawn_routes: vec![],
                             ls_withdrawn: vec![],
+                            evpn_withdrawn: vec![],
                             is_eor: true,
                         }),
                     }],
@@ -1931,6 +2041,7 @@ pub(crate) mod tests {
                                 body: None,
                                 route_distinguisher: None,
                             }],
+                            evpn_withdrawn: vec![],
                             is_eor: false,
                         }),
                     }],
@@ -1952,6 +2063,7 @@ pub(crate) mod tests {
                             safi: Safi::LinkState,
                             withdrawn_routes: vec![],
                             ls_withdrawn: vec![],
+                            evpn_withdrawn: vec![],
                             is_eor: true,
                         }),
                     }],
@@ -2116,7 +2228,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             let expected_nlri = withdrawn.clone();
-            let msg = UpdateMessage::new_withdraw(withdrawn, ADDPATH_FORMAT);
+            let msg = UpdateMessage::new_withdraw(withdrawn, vec![], ADDPATH_FORMAT);
             let bytes = msg.to_bytes();
             let decoded = UpdateMessage::from_bytes(bytes, ADDPATH_FORMAT, &[]).unwrap();
 
@@ -2150,6 +2262,7 @@ pub(crate) mod tests {
                         path_id: None,
                     }],
                     ls_nlri: vec![],
+                    evpn_nlri: vec![],
                 }),
             }],
             nlri_list: vec![Nlri {
@@ -2180,6 +2293,7 @@ pub(crate) mod tests {
                     next_hop: NextHopAddr::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
                     nlri: vec![nlri_mp],
                     ls_nlri: vec![],
+                    evpn_nlri: vec![],
                 }),
             }],
             nlri_list: vec![nlri_traditional],
@@ -2205,6 +2319,7 @@ pub(crate) mod tests {
                     safi: Safi::Unicast,
                     withdrawn_routes: vec![withdrawn_mp],
                     ls_withdrawn: vec![],
+                    evpn_withdrawn: vec![],
                     is_eor: false,
                 }),
             }],

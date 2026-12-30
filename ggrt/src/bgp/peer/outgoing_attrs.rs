@@ -277,11 +277,14 @@ fn default_nh(path: &Path, ctx: &PeerExportContext, route_key: &RouteKey) -> Nex
         RouteKey::Prefix(prefix) => prefix,
         // RFC 9552 Section 5.5: next hop usually set to local endpoint by producers.
         // As propagator, follow standard BGP rules: eBGP/next-hop-self rewrite,
-        // iBGP preserve (next-hop used for tiebreak per Section 5.5).
-        RouteKey::LinkState(_) if ctx.is_ebgp() || ctx.is_next_hop_self(path) => {
+        // iBGP preserve (next-hop used for tiebreak per Section 5.5). EVPN routes
+        // follow the same rules.
+        RouteKey::LinkState(_) | RouteKey::Evpn(_)
+            if ctx.is_ebgp() || ctx.is_next_hop_self(path) =>
+        {
             return ctx.local_nh(ctx.is_ipv6_session(), false).into();
         }
-        RouteKey::LinkState(_) => return *path.nh(),
+        RouteKey::LinkState(_) | RouteKey::Evpn(_) => return *path.nh(),
     };
 
     let ipv6_for_ipv4 = takes_ipv6_for_ipv4(ctx, route_key);
@@ -324,7 +327,7 @@ pub(super) fn build_export_attrs(
     ctx: &PeerExportContext,
     route_key: &RouteKey,
 ) -> Option<PathAttrs> {
-    // RFC 9552 Section 5.5: BGP-LS takes any next hop.
+    // RFC 9552 Section 5.5: BGP-LS takes any next hop. EVPN takes IPv4 and IPv6.
     if let RouteKey::Prefix(prefix) = route_key {
         let next_hop = path.nh();
         let fits = nh_fits_prefix(prefix, next_hop, takes_ipv6_for_ipv4(ctx, route_key));
@@ -368,6 +371,7 @@ pub(super) fn build_export_attrs(
             .tunnel_encap
             .clone()
             .filter(|_| ctx.tunnel_encap_send),
+        evpn_attrs: path.attrs.evpn_attrs.clone(),
         partial_attrs: path.attrs.partial_attrs.clone(),
     })
 }
@@ -410,10 +414,12 @@ mod tests {
     use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::test_helpers::{ebgp_source, ibgp_source};
     use crate::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::evpn_nlri::{EvpnNlri, EvpnRoute};
     use crate::bgp::wire::ls_nlri::LsNlri;
     use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
     use crate::bgp::wire::msg::{AfiSafiMask, MessageFormat};
     use crate::bgp::wire::msg_update::{attr_flags, Origin, PathAttrFlag, PathAttrValue};
+    use crate::bgp::wire::rd::RouteDistinguisher;
     use crate::bgp::wire::tunnel::TunnelEncap;
     use crate::net::Ipv4Net;
     use std::collections::HashSet;
@@ -882,13 +888,21 @@ mod tests {
     }
 
     #[test]
-    fn test_build_export_nh_link_state() {
-        let route_key = RouteKey::LinkState(Box::new(LsNlri {
+    fn test_build_export_nh_link_state_evpn() {
+        let link_state = RouteKey::LinkState(Box::new(LsNlri {
             nlri_type: 1,
             raw: vec![],
             body: None,
             route_distinguisher: None,
         }));
+        let evpn_nlri = EvpnNlri {
+            rd: RouteDistinguisher([0; 8]),
+            route: EvpnRoute::InclusiveMulticast {
+                ethernet_tag: 0,
+                originator: test_ip(1),
+            },
+        };
+        let evpn = RouteKey::Evpn(Box::new(evpn_nlri.split().0));
         let path_nh = NextHopAddr::Ipv4(Ipv4Addr::new(192, 168, 4, 1));
         let local = NextHopAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
 
@@ -896,6 +910,7 @@ mod tests {
             name: &'static str,
             path_source: RouteSource,
             peer_asn: Asn,
+            rs_client: bool,
             next_hop_self: bool,
             expected: NextHopAddr,
         }
@@ -905,6 +920,7 @@ mod tests {
                 name: "eBGP -> local",
                 path_source: RouteSource::Local,
                 peer_asn: Asn::new(65001).unwrap(),
+                rs_client: false,
                 next_hop_self: false,
                 expected: local,
             },
@@ -912,6 +928,7 @@ mod tests {
                 name: "next_hop_self: eBGP-learned -> local",
                 path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
                 peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
                 next_hop_self: true,
                 expected: local,
             },
@@ -924,7 +941,24 @@ mod tests {
                     multihop: true,
                 },
                 peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
                 next_hop_self: true,
+                expected: path_nh,
+            },
+            TestCase {
+                name: "iBGP: reflected route -> preserve",
+                path_source: ibgp_source(test_ip(1), test_bgp_id(1)),
+                peer_asn: Asn::new(65000).unwrap(),
+                rs_client: false,
+                next_hop_self: false,
+                expected: path_nh,
+            },
+            TestCase {
+                name: "RS client -> preserve",
+                path_source: ebgp_source(test_ip(1), test_bgp_id(1)),
+                peer_asn: Asn::new(65001).unwrap(),
+                rs_client: true,
+                next_hop_self: false,
                 expected: path_nh,
             },
         ];
@@ -934,12 +968,18 @@ mod tests {
             let ctx = make_peer_export_ctx(
                 Asn::new(65000).unwrap(),
                 test_case.peer_asn,
-                false,
+                test_case.rs_client,
                 test_case.next_hop_self,
                 false,
             );
-            let result = exported_nh(path, &ctx, &route_key);
-            assert_eq!(result, Some(test_case.expected), "{}", test_case.name);
+            for route_key in [&link_state, &evpn] {
+                assert_eq!(
+                    exported_nh(path.clone(), &ctx, route_key),
+                    Some(test_case.expected),
+                    "{}: {route_key:?}",
+                    test_case.name
+                );
+            }
         }
     }
 
@@ -1383,6 +1423,7 @@ mod tests {
             cluster_list: ThinVec::new(),
             ls_attr: None,
             tunnel_encap: None,
+            evpn_attrs: None,
             partial_attrs: ThinVec::new(),
         });
 
@@ -1569,6 +1610,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
             });
 
@@ -1687,6 +1729,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
             })
             .with_rpki_state(test_case.rpki_state);
@@ -1920,6 +1963,7 @@ mod tests {
                 cluster_list: ThinVec::new(),
                 ls_attr: None,
                 tunnel_encap: None,
+                evpn_attrs: None,
                 partial_attrs: ThinVec::new(),
             })
         };

@@ -321,18 +321,16 @@ fn bgpgg(c: BgpggCommand) -> Command {
     Command::Bgpgg(c)
 }
 
-/// AFI/SAFI arg nodes. AFI accepts ipv4/ipv6/ls, SAFI accepts unicast/multicast.
+const AFI_HELP: &str = "Address family (ipv4, ipv6, l2vpn, ls)";
+const SAFI_HELP: &str = "Sub-address family (unicast, multicast, evpn, link-state, link-state-vpn)";
+
+/// AFI/SAFI arg nodes.
 fn afi_safi_nodes(cmd: Command) -> Vec<Node> {
-    vec![
-        Node::arg("<afi>", "Address family (ipv4, ipv6, ls)", ValueKind::Afi)
-            .cmd(cmd)
-            .children(vec![Node::arg(
-                "<safi>",
-                "Sub-address family (unicast, multicast)",
-                ValueKind::Safi,
-            )
-            .cmd(cmd)]),
-    ]
+    vec![Node::arg("<afi>", AFI_HELP, ValueKind::Afi)
+        .cmd(cmd)
+        .children(vec![
+            Node::arg("<safi>", SAFI_HELP, ValueKind::Safi).cmd(cmd)
+        ])]
 }
 
 fn tree_show_bgp() -> Vec<Node> {
@@ -426,19 +424,15 @@ fn tree_show_rpki() -> Vec<Node> {
 /// `peer <name> ...` subtree: per-peer settings + family directives.
 fn peer_subtree() -> Node {
     let mut peer_children = setting_leaves::<PeerKey>(Command::SetPeer);
-    peer_children.push(
-        Node::keyword("family", "Per-AFI/SAFI directives").children(vec![Node::arg(
+    peer_children.push(Node::keyword("family", "Per-AFI/SAFI directives").children(
+        vec![Node::arg(
             "<afi>",
-            "Address family (ipv4, ipv6, ls)",
+            AFI_HELP,
             ValueKind::Afi,
         )
-        .children(vec![Node::arg(
-            "<safi>",
-            "Sub-address family (unicast, multicast)",
-            ValueKind::Safi,
-        )
-        .children(family_directive_subtree(false))])]),
-    );
+        .children(vec![Node::arg("<safi>", SAFI_HELP, ValueKind::Safi)
+            .children(family_directive_subtree(false))])],
+    ));
     Node::keyword("peer", "Per-peer block").children(vec![Node::arg(
         "<name>",
         "Peer name",
@@ -623,16 +617,12 @@ fn unset_subtree() -> Vec<Node> {
     peer_children.push(
         Node::keyword("family", "Remove a family or directive").children(vec![Node::arg(
             "<afi>",
-            "Address family",
+            AFI_HELP,
             ValueKind::Afi,
         )
-        .children(vec![Node::arg(
-            "<safi>",
-            "Sub-address family",
-            ValueKind::Safi,
-        )
-        .cmd(Command::UnsetPeerFamily)
-        .children(family_directive_subtree(true))])]),
+        .children(vec![Node::arg("<safi>", SAFI_HELP, ValueKind::Safi)
+            .cmd(Command::UnsetPeerFamily)
+            .children(family_directive_subtree(true))])]),
     );
     nodes.push(
         Node::keyword("peer", "Remove a peer or peer setting").children(vec![Node::arg(

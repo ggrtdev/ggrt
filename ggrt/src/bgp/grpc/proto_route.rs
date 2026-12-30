@@ -49,6 +49,7 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
         RouteKey::LinkState(nlri) => Some(proto::route::Key::LsNlri(Box::new(
             proto_ls::ls_nlri_to_proto(nlri),
         ))),
+        RouteKey::Evpn(_) => None,
     };
 
     let proto_paths: Vec<ProtoPath> = route
@@ -239,6 +240,7 @@ pub(super) fn ip_route_from_proto(
         cluster_list: cluster_list.into(),
         ls_attr: None,
         tunnel_encap: None,
+        evpn_attrs: None,
         partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::Prefix(prefix), attrs))
@@ -279,6 +281,7 @@ pub(super) fn ls_route_from_proto(
         cluster_list: ThinVec::new(),
         ls_attr: ls_attr.map(Box::new),
         tunnel_encap: None,
+        evpn_attrs: None,
         partial_attrs: ThinVec::new(),
     };
     Ok((RouteKey::LinkState(Box::new(nlri)), attrs))

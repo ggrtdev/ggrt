@@ -19,7 +19,7 @@ In all calls:
 
 - A field that can't be parsed, such as a bad address, fails with `INVALID_ARGUMENT`.
 - Changes are saved to `ggrt.conf`, except `ResetPeer`, which changes no config.
-- `afi` and `safi` are IANA numbers unless noted: AFI 1 is IPv4, 2 IPv6 and 16388 BGP-LS. SAFI 1 is unicast, 71 BGP-LS and 72 BGP-LS VPN.
+- `afi` and `safi` are IANA numbers unless noted: AFI 1 is IPv4, 2 IPv6, 25 L2VPN and 16388 BGP-LS. SAFI 1 is unicast, 70 EVPN, 71 BGP-LS and 72 BGP-LS VPN.
 
 ## Example
 

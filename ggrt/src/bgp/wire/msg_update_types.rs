@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::evpn_nlri::EvpnNlri;
 use super::ls_attr::LsAttr;
 use super::ls_nlri::LsNlri;
 use super::mp::{Afi, Safi};
@@ -213,6 +214,7 @@ pub struct MpReachNlri {
     pub next_hop: NextHopAddr,
     pub nlri: Vec<Nlri>,
     pub ls_nlri: Vec<LsNlri>,
+    pub evpn_nlri: Vec<EvpnNlri>,
 }
 
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]
@@ -221,6 +223,7 @@ pub struct MpUnreachNlri {
     pub safi: Safi,
     pub withdrawn_routes: Vec<Nlri>,
     pub ls_withdrawn: Vec<LsNlri>,
+    pub evpn_withdrawn: Vec<EvpnNlri>,
     /// The attribute has no routes on the wire.
     pub is_eor: bool,
 }

@@ -337,7 +337,7 @@ pub async fn show_bgp_route(
         Some(afi_str) => {
             let afi = parse_afi(Some(afi_str)).ok_or_else(|| {
                 format!(
-                    "unknown AFI or prefix '{}', expected: ipv4, ipv6, ls, or CIDR prefix",
+                    "unknown AFI or prefix '{}', expected: ipv4, ipv6, l2vpn, ls, or CIDR prefix",
                     afi_str
                 )
             })?;

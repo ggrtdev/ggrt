@@ -164,7 +164,7 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 
 ### Family Block
 
-`family <afi> <safi> { ... }` enables an address family on a peer and attaches per-family directives. Supported families: `ipv4 unicast`, `ipv6 unicast`, `ls link-state`, `ls link-state-vpn`. Other families are rejected.
+`family <afi> <safi> { ... }` enables an address family on a peer and attaches per-family directives. Supported families: `ipv4 unicast`, `ipv6 unicast`, `l2vpn evpn`, `ls link-state`, `ls link-state-vpn`. Other families are rejected.
 
 | Directive | Description |
 |---|---|
@@ -177,6 +177,12 @@ A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompati
 | `add-path-send disabled` | Send only the best path (default). |
 
 `max-prefix` counts the prefixes kept in the peer's Adj-RIB-In. Routes treated as withdraw (an AS_PATH with our AS, a CLUSTER_LIST with our cluster ID, a failed `enforce-first-as` check, our own address as NEXT_HOP) don't count.
+
+`family l2vpn evpn` carries EVPN routes of types 1 to 5 (RFC 7432, RFC 9136), for example to reflect them between the VTEPs of a VXLAN fabric. We pass them on but don't install them, and discard routes of other types. `add-path-send` doesn't apply to EVPN.
+
+By default we remove the Encapsulation and Router's MAC extended communities from every route. A VTEP that gets an EVPN route without the Encapsulation community assumes MPLS, not VXLAN, unless its own config says otherwise. In a VXLAN fabric, turn on both `tunnel-encap-accept` and `tunnel-encap-send` for each EVPN peer. [Tunnel Encapsulation](tunnel-encapsulation.md#filtering) has a route reflector example.
+
+The [next hop](next-hop.md) of an EVPN route is the VTEP to send traffic to. iBGP peers and route server clients get it unchanged. eBGP peers get our own address instead, as in the other families, and so do `next-hop-self` peers for routes we learned over eBGP. We don't forward VXLAN traffic, so don't use either unless this router is also a VTEP.
 
 ## Originate
 

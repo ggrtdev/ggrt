@@ -1665,7 +1665,9 @@ async fn test_large_update_is_split() {
             })
             .filter(|nlri| matches!(nlri.prefix, IpNetwork::V4(_)) == is_v4)
             .collect();
-        let unsplit = UpdateMessage::new_withdraw(nlri, format).serialize().len();
+        let unsplit = UpdateMessage::new_withdraw(nlri, vec![], format)
+            .serialize()
+            .len();
         assert!(unsplit > MAX_MESSAGE_SIZE as usize, "{unsplit} octets fits");
     }
     let routes = prefixes

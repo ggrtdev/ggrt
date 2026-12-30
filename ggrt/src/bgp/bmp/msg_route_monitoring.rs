@@ -75,6 +75,7 @@ mod tests {
         let withdrawn: Vec<Nlri> = vec![nlri_v4(10, 0, 0, 0, 24, None)];
         let update = UpdateMessage::new_withdraw(
             withdrawn,
+            vec![],
             MessageFormat {
                 use_4byte_asn: true,
                 add_path: AfiSafiMask::NONE,
