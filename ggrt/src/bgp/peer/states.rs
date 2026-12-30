@@ -54,7 +54,7 @@ impl Peer {
                                 Ok(message) => {
                                     if let BgpMessage::Open(open) = &message {
                                         if self.on_conn_open(open).await {
-                                            continue;
+                                            return false;
                                         }
                                     }
                                     if let BgpMessage::Notification(_) = &message {
@@ -63,7 +63,7 @@ impl Peer {
                                         if self.takeover_held() {
                                             self.track_received_message(&message);
                                             self.on_conn_lost().await;
-                                            continue;
+                                            return false;
                                         }
                                     }
                                     if let Err(e) = self.handle_received_message(message).await {
@@ -207,6 +207,10 @@ impl Peer {
             // Check if we transitioned out of OpenSent/OpenConfirm
             match self.fsm.state() {
                 BgpState::OpenSent | BgpState::OpenConfirm => {}
+                BgpState::Established => {
+                    self.on_established();
+                    return false;
+                }
                 _ => return false,
             }
         }
