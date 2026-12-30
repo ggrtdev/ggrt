@@ -332,6 +332,7 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
         }
     }
     server.config = config;
+    process_queued_conns(server, &old_config).await;
     if !refresh_peer_ips.is_empty() {
         refresh_peers(server, &refresh_peer_ips).await;
     }
@@ -339,6 +340,23 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     if prefer_current != old_config.prefer_current_path {
         let delta = server.rib.set_prefer_current_path(prefer_current);
         server.apply_delta(delta).await;
+    }
+}
+
+/// Accept the queued connections, except those from new or changed peers with
+/// a TCP MD5 key: the kernel didn't check the ones made before the key was set.
+async fn process_queued_conns(server: &mut BgpServer, old: &BgpConfig) {
+    let peer_ips: HashSet<IpAddr> = server
+        .config
+        .peers
+        .iter()
+        .filter(|peer| peer.md5_key_file.is_some())
+        .filter_map(|peer| peer.ip().map(|ip| (ip, peer)))
+        .filter(|(ip, peer)| old.find_peer(*ip) != Some(*peer))
+        .map(|(ip, _)| ip)
+        .collect();
+    if !peer_ips.is_empty() {
+        server.drain_accept_queue(&peer_ips).await;
     }
 }
 

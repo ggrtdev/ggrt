@@ -60,7 +60,7 @@ use crate::conf::lang_bgp::BgpServiceBody;
 use crate::krib::{
     start as start_krib, KernelError, KribClient, RouteInstall, RouteProtocol, SystemKernel,
 };
-use crate::net::{create_tcp_listener, IpNetwork};
+use crate::net::{bind_listener_socket, IpNetwork, LISTEN_BACKLOG};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
@@ -71,8 +71,10 @@ use ops_peer::PeerEvent;
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io;
 use std::mem;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
+use std::os::fd::AsFd;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
@@ -175,6 +177,8 @@ pub struct BgpServer {
     pub(crate) vrp_table: VrpTable,
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
     pub(crate) listener_fd: Option<i32>,
+    /// The listener, to empty its accept queue without waiting
+    listener: Option<StdTcpListener>,
     /// Peers with a TCP MD5 key on the listener
     listener_md5_peers: HashSet<IpAddr>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
@@ -261,6 +265,7 @@ impl BgpServer {
             rpki_op_tx: None,
             vrp_table: VrpTable::new(),
             listener_fd: None,
+            listener: None,
             listener_md5_peers: HashSet::new(),
             config_path: None,
             telemetry,
@@ -337,23 +342,31 @@ impl BgpServer {
     fn bind(&mut self) -> Result<TcpListener, Error> {
         info!(listen_addr = %self.config.listen_addr, "BGP server starting");
 
-        let listener = create_tcp_listener(SocketAddr::new(self.local_addr, self.local_port))
-            .map_err(|e| Error::Bind(self.config.listen_addr.clone(), e.kind()))?;
-        self.local_port = listener
-            .local_addr()
-            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?
-            .port();
+        let listen_addr = self.config.listen_addr.clone();
+        let bind_error = |e: io::Error| Error::Bind(listen_addr.clone(), e.kind());
+        let socket = bind_listener_socket(SocketAddr::new(self.local_addr, self.local_port))
+            .map_err(bind_error)?;
 
         // Set outgoing TTL=255 on the listener so SYN-ACKs are sent with TTL=255.
         // Remote peers that enforce GTSM by setting IP_MINTTL before connect() will
         // otherwise drop our SYN-ACK (which arrives with the OS default TTL of 64).
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Err(e) = set_outgoing_ttl(listener.as_raw_fd(), TTL_MAX) {
+        if let Err(e) = set_outgoing_ttl(socket.as_raw_fd(), TTL_MAX) {
             warn!(error = %e, "failed to set TTL=255 on listener");
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        self.setup_listener_tcp_md5(&listener);
+        self.setup_listener_tcp_md5(socket.as_raw_fd());
+
+        // The kernel checks signatures only against keys set before a
+        // connection's handshake, so listen last.
+        let listener = socket.listen(LISTEN_BACKLOG).map_err(bind_error)?;
+        self.local_port = listener
+            .local_addr()
+            .map_err(|e| Error::Internal(format!("listener address: {}", e)))?
+            .port();
+        let listener_fd = listener.as_fd().try_clone_to_owned().map_err(bind_error)?;
+        self.listener = Some(StdTcpListener::from(listener_fd));
         Ok(listener)
     }
 

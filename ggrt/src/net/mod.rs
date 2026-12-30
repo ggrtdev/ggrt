@@ -14,7 +14,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 
 use std::os::unix::io::AsRawFd;
 
@@ -53,6 +53,9 @@ pub(crate) use trie::PrefixTrie;
 pub use utils::set_outgoing_ttl;
 pub use utils::set_tcp_keepalive;
 use utils::setsockopt;
+
+/// Connections the kernel queues for a listener.
+pub const LISTEN_BACKLOG: u32 = 1024;
 
 /// BGP protocol port number
 pub const BGP_PORT: u16 = 179;
@@ -278,8 +281,9 @@ pub async fn create_and_bind_tcp_socket(
     Ok(stream)
 }
 
-/// TCP listener on `addr`. An IPv6 listener also accepts IPv4 connections.
-pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Socket bound to `addr` that doesn't listen yet. An IPv6 one also accepts
+/// IPv4 connections.
+pub fn bind_listener_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -294,7 +298,7 @@ pub fn create_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     };
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
-    socket.listen(1024)
+    Ok(socket)
 }
 
 /// Extract the local IP address from a TcpStream.
