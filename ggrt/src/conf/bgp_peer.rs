@@ -28,8 +28,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
-use std::{fmt, fs};
-use tracing::error;
+use std::{fmt, fs, io};
 
 /// Action to take when max prefix limit is reached
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -377,16 +376,22 @@ impl PeerConfig {
         self.idle_hold_time_secs.is_some()
     }
 
-    /// Read MD5 key bytes from file, trimming whitespace/newlines.
-    pub fn read_md5_key(&self) -> Option<Vec<u8>> {
-        let path = self.md5_key_file.as_ref()?;
-        match fs::read_to_string(path) {
-            Ok(s) => Some(s.trim().as_bytes().to_vec()),
-            Err(e) => {
-                error!(peer = %self.name, path = %path, error = %e, "failed to read MD5 key file");
-                None
-            }
+    /// Read MD5 key bytes from file, trimming whitespace/newlines. None if no
+    /// key file is configured, an error if it is unreadable or empty.
+    pub fn read_md5_key(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(path) = &self.md5_key_file else {
+            return Ok(None);
+        };
+        let content = fs::read_to_string(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("MD5 key file {path}: {e}")))?;
+        let key = content.trim();
+        if key.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("MD5 key file {path} is empty"),
+            ));
         }
+        Ok(Some(key.as_bytes().to_vec()))
     }
 
     /// Deduplicated import-policy names across all families, in declaration order.
@@ -1028,10 +1033,10 @@ mod tests {
         };
 
         let key = peer.read_md5_key().unwrap();
-        assert_eq!(key, b"my-secret-key");
+        assert_eq!(key.as_deref(), Some(b"my-secret-key".as_slice()));
 
         let peer = PeerConfig::default();
-        assert!(peer.read_md5_key().is_none());
+        assert!(peer.read_md5_key().unwrap().is_none());
 
         fs::remove_file(temp_path).unwrap();
     }
@@ -1042,7 +1047,19 @@ mod tests {
             md5_key_file: Some("/nonexistent/path/bgp_md5.key".to_string()),
             ..Default::default()
         };
-        assert!(peer.read_md5_key().is_none());
+        assert!(peer.read_md5_key().is_err());
+    }
+
+    #[test]
+    fn test_read_md5_key_empty_file() {
+        let temp_path = env::temp_dir().join("test_bgp_md5_empty.key");
+        fs::write(&temp_path, "\n").unwrap();
+        let peer = PeerConfig {
+            md5_key_file: Some(temp_path.to_str().unwrap().to_string()),
+            ..Default::default()
+        };
+        assert!(peer.read_md5_key().is_err());
+        fs::remove_file(temp_path).unwrap();
     }
 
     #[test]
