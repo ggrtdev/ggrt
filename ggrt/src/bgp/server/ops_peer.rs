@@ -15,8 +15,7 @@
 //! Events from the peer tasks, and the session changes they report.
 
 use super::{
-    AdminState, BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops,
-    PeerInfo,
+    BgpServer, BmpOp, BmpPeerIdentity, ConnectionInfo, LastSession, LocalNextHops, PeerInfo,
 };
 use crate::bgp::log::{debug, info, warn};
 use crate::bgp::metrics;
@@ -87,10 +86,10 @@ pub enum PeerEventBody {
         reason: PeerDownReason,
         gr_afi_safis: Vec<AfiSafi>,
     },
-    /// The session was stopped automatically, e.g. over the max prefix limit.
-    AutoStopped {
-        admin_state: AdminState,
-    },
+    /// The session was stopped, by the operator or over the max prefix limit,
+    /// and won't restart by itself. The peer's routes are not kept, not even
+    /// for graceful restart.
+    SessionStopped,
     /// Route Refresh request from peer
     RouteRefresh {
         afi: Afi,
@@ -213,10 +212,8 @@ impl BgpServer {
                 self.handle_peer_disconnected(peer_ip, reason, gr_afi_safis)
                     .await;
             }
-            PeerEventBody::AutoStopped { admin_state } => {
-                if let Some(peer) = self.peers.get_mut(&peer_ip) {
-                    peer.admin_state = admin_state;
-                }
+            PeerEventBody::SessionStopped => {
+                self.remove_peer_routes(peer_ip).await;
             }
             PeerEventBody::RouteRefresh {
                 afi,

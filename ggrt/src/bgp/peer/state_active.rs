@@ -47,6 +47,9 @@ impl Peer {
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                         }
+                        Some(PeerOp::AutomaticStop(subcode)) => {
+                            self.automatic_stop(subcode).await;
+                        }
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             self.on_conn_accepted(tcp_tx, tcp_rx).await;
                         }
@@ -94,6 +97,9 @@ impl Peer {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
+                    }
+                    Some(PeerOp::AutomaticStop(subcode)) => {
+                        self.automatic_stop(subcode).await;
                     }
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
@@ -219,7 +225,7 @@ impl Peer {
                     let _ = self.send_notification(notif);
                 }
                 self.disconnect(true, PeerDownReason::RemoteNoNotification);
-                self.set_manually_stopped();
+                self.set_stopped();
                 self.fsm.reset_connect_retry_counter();
                 self.fsm.timers.stop_connect_retry();
                 self.fsm.timers.stop_delay_open_timer();
@@ -284,7 +290,7 @@ mod tests {
             peer.process_event(&FsmEvent::ManualStop).await.unwrap();
 
             assert_eq!(peer.state(), BgpState::Idle);
-            assert!(peer.manually_stopped);
+            assert!(peer.stopped);
             assert_eq!(peer.fsm.connect_retry_counter, 0);
             assert!(peer.fsm.timers.connect_retry_started.is_none());
             assert!(peer.fsm.timers.delay_open_timer_started.is_none());

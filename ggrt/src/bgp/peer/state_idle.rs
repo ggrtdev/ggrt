@@ -36,7 +36,7 @@ impl Peer {
     /// RFC 4271 8.1.2: Event 7 (AutomaticStart_with_DampPeerOscillations_and_PassiveTcpEstablishment)
     /// and Event 13 (IdleHoldTimer_Expires) apply to passive peers.
     async fn handle_idle_state_passive(&mut self) -> bool {
-        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.manually_stopped);
+        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.stopped);
         let auto_reconnect = idle_hold_time.is_some();
         let idle_hold_deadline = Instant::now() + idle_hold_time.unwrap_or(NO_AUTO_RECONNECT);
 
@@ -46,7 +46,7 @@ impl Peer {
                     match op {
                         Some(PeerOp::ManualStartPassive) => {
                             debug!(peer_ip = %self.addr, "ManualStartPassive received");
-                            self.manually_stopped = false;
+                            self.stopped = false;
                             self.try_process_event(&FsmEvent::ManualStartPassive).await;
                             return false;
                         }
@@ -59,14 +59,14 @@ impl Peer {
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
-                            self.set_manually_stopped();
+                            self.set_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
                         Some(PeerOp::Shutdown(_)) => return true,
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
-                            self.set_manually_stopped();
+                            self.set_stopped();
                             return false;
                         }
                         Some(PeerOp::GetStatistics(response)) => {
@@ -93,7 +93,7 @@ impl Peer {
 
     /// Non-passive mode: wait for ManualStart, AutomaticStart, or auto-reconnect timer.
     async fn handle_idle_state_active(&mut self) -> bool {
-        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.manually_stopped);
+        let idle_hold_time = self.get_idle_hold_time().filter(|_| !self.stopped);
         let auto_reconnect = idle_hold_time.is_some();
         let idle_hold_deadline = Instant::now() + idle_hold_time.unwrap_or(NO_AUTO_RECONNECT);
 
@@ -103,7 +103,7 @@ impl Peer {
                     match op {
                         Some(PeerOp::ManualStart) => {
                             debug!(peer_ip = %self.addr, "ManualStart received");
-                            self.manually_stopped = false;
+                            self.stopped = false;
                             self.try_process_event(&FsmEvent::ManualStart).await;
                             return false;
                         }
@@ -116,14 +116,14 @@ impl Peer {
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
-                            self.set_manually_stopped();
+                            self.set_stopped();
                             self.fsm.reset_connect_retry_counter();
                             return false;
                         }
                         Some(PeerOp::Shutdown(_)) => return true,
                         Some(PeerOp::AutomaticStop(_)) => {
                             // Session already gone: only cancel the automatic restart
-                            self.set_manually_stopped();
+                            self.set_stopped();
                             return false;
                         }
                         Some(PeerOp::GetStatistics(response)) => {

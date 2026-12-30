@@ -17,8 +17,6 @@ use super::{Peer, PeerError, PeerOp};
 use crate::bgp::log::{debug, error, info};
 use crate::bgp::metrics;
 use crate::bgp::peer::PeerDownReason;
-use crate::bgp::server::ops_peer::PeerEventBody;
-use crate::bgp::server::AdminState;
 use crate::bgp::wire::msg::{BgpMessage, Message};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
@@ -166,9 +164,7 @@ impl Peer {
                             return true;
                         }
                         PeerOp::AutomaticStop(subcode) => {
-                            self.try_process_event(&FsmEvent::AutomaticStop(subcode)).await;
-                            // After disconnect, so a GR restart timer is cancelled too
-                            self.set_manually_stopped();
+                            self.automatic_stop(subcode).await;
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
@@ -313,7 +309,7 @@ impl Peer {
 
     /// Handle ManualStop event - sends admin shutdown notification and transitions to Idle
     pub(super) async fn handle_manual_stop(&mut self) -> Result<(), PeerError> {
-        self.set_manually_stopped();
+        self.set_stopped();
         let notif = NotificationMessage::new(
             BgpError::Cease(CeaseSubcode::AdministrativeShutdown),
             Vec::new(),
@@ -337,13 +333,6 @@ impl Peer {
         self.fsm.timers.stop_connect_retry();
         self.fsm.increment_connect_retry_counter();
         self.stop_session_timers();
-
-        let admin_state = match subcode {
-            CeaseSubcode::MaxPrefixesReached => AdminState::PrefixLimitReached,
-            _ => AdminState::Down,
-        };
-        self.peer_event_tx
-            .send(PeerEventBody::AutoStopped { admin_state });
         Err(PeerError::AutomaticStop(subcode.clone()))
     }
 
@@ -416,6 +405,7 @@ pub(super) mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, Semaphore};
+    use tokio::time::timeout;
 
     pub(crate) async fn create_test_peer_with_state(state: BgpState) -> Peer {
         // Create a test TCP connection
@@ -468,7 +458,7 @@ pub(super) mod tests {
             krib: KribClient::disconnected(),
             consecutive_down_count: 0,
             capabilities_suppressed: false,
-            manually_stopped: false,
+            stopped: false,
             established_at: None,
             session_num: SessionNum::NONE,
             mrai_interval: Duration::from_secs(0),
@@ -514,7 +504,7 @@ pub(super) mod tests {
             peer.process_event(&FsmEvent::ManualStop).await.unwrap();
 
             assert_eq!(peer.state(), BgpState::Idle);
-            assert!(peer.manually_stopped);
+            assert!(peer.stopped);
             assert!(peer.conn.is_none());
             assert_eq!(
                 peer.fsm.connect_retry_counter, 0,
@@ -595,6 +585,62 @@ pub(super) mod tests {
             assert_eq!(
                 peer.statistics.notification_sent, 1,
                 "NOTIFICATION with Cease should be sent"
+            );
+        }
+    }
+
+    /// AutomaticStop in Connect and Active: Idle, without an automatic restart.
+    #[tokio::test]
+    async fn test_automatic_stop_before_open() {
+        // (state, DelayOpen timer running, ops queued before AutomaticStop)
+        let cases = [
+            (BgpState::Connect, false, 0),
+            // Connect takes the first op before it dials, the next one while dialing.
+            (BgpState::Connect, false, 1),
+            (BgpState::Connect, true, 0),
+            (BgpState::Active, false, 0),
+            (BgpState::Active, true, 0),
+        ];
+        for (state, delay_open, ops_before) in cases {
+            let case = format!("{state:?}, delay open {delay_open}, ops before {ops_before}");
+            let mut peer = create_test_peer_with_state(state).await;
+            let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+            peer.peer_op_rx = peer_op_rx;
+            peer.config.idle_hold_time_secs = Some(0);
+            if delay_open {
+                peer.fsm.timers.start_delay_open_timer();
+            } else {
+                peer.conn = None;
+            }
+            for _ in 0..ops_before {
+                let config = Box::new(peer.config.clone());
+                peer_op_tx.send(PeerOp::SetConfig(config)).unwrap();
+            }
+            peer_op_tx
+                .send(PeerOp::AutomaticStop(CeaseSubcode::MaxPrefixesReached))
+                .unwrap();
+
+            let task = tokio::spawn(async move {
+                while !peer.stopped {
+                    match peer.state() {
+                        BgpState::Connect => peer.handle_connect_state().await,
+                        BgpState::Active => peer.handle_active_state().await,
+                        _ => peer.handle_open_states().await,
+                    };
+                }
+                peer
+            });
+            let mut peer = timeout(Duration::from_secs(10), task)
+                .await
+                .unwrap_or_else(|_| panic!("AutomaticStop ignored: {case}"))
+                .unwrap();
+            assert_eq!(peer.state(), BgpState::Idle, "{case}");
+            assert!(peer.conn.is_none(), "{case}");
+            assert!(
+                timeout(Duration::from_millis(100), peer.handle_idle_state())
+                    .await
+                    .is_err(),
+                "restarted: {case}"
             );
         }
     }
