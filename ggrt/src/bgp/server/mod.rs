@@ -175,6 +175,8 @@ pub struct BgpServer {
     pub(crate) vrp_table: VrpTable,
     /// Raw fd of the listener socket, stored for TCP MD5 setup on new peers
     pub(crate) listener_fd: Option<i32>,
+    /// Peers with a TCP MD5 key on the listener
+    listener_md5_peers: HashSet<IpAddr>,
     /// Path to ggrt.conf. Config changes write the `service bgp` block
     /// here. `None` when started from a `BgpConfig` value: changes stay in
     /// memory.
@@ -259,6 +261,7 @@ impl BgpServer {
             rpki_op_tx: None,
             vrp_table: VrpTable::new(),
             listener_fd: None,
+            listener_md5_peers: HashSet::new(),
             config_path: None,
             telemetry,
             prometheus_listener: None,

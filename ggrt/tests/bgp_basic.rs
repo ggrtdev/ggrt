@@ -29,7 +29,10 @@ use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::conf::lang_bgp::OriginateRoute;
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use tokio::join;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn test_announce_withdraw() {
@@ -1418,6 +1421,53 @@ async fn test_tcp_md5_mismatching_keys() {
 
     std::fs::remove_file(&key_a).ok();
     std::fs::remove_file(&key_b).ok();
+}
+
+// Without a usable MD5 key we don't dial the peer, and drop its unsigned
+// connections, also once the key file is fixed.
+#[tokio::test]
+async fn test_tcp_md5_unusable_key() {
+    // (name, key file content)
+    let cases: [(&str, Option<&[u8]>); 2] = [("missing", None), ("empty", Some(b"\n"))];
+    for (name, content) in cases {
+        let key_path = write_key_file(name, content.unwrap_or_default());
+        if content.is_none() {
+            fs::remove_file(&key_path).unwrap();
+        }
+        let server = start_test_server(test_config(65001, 1)).await;
+        let mut dialed = FakePeer::new("127.0.0.1:0", 65002).await;
+        let session = SessionConfig {
+            port: Some(dialed.port() as u32),
+            md5_key_file: Some(key_path.clone()),
+            ..Default::default()
+        };
+        server
+            .client
+            .add_peer(dialed.addr.clone(), Some(session))
+            .await
+            .unwrap();
+        poll_peer_state(&server, BgpState::Active).await;
+        assert!(
+            timeout(Duration::from_secs(1), dialed.accept())
+                .await
+                .is_err(),
+            "{name}: dialed without a key"
+        );
+
+        for key_fixed in [false, true] {
+            if key_fixed {
+                write_key_file(name, b"fixed-key");
+            }
+            let (conn1, conn2) = join!(
+                FakePeer::connect(None, &server),
+                FakePeer::connect(None, &server),
+            );
+            for mut conn in [conn1, conn2] {
+                assert_conn_closed(conn.stream.as_mut().unwrap()).await;
+            }
+        }
+        fs::remove_file(&key_path).unwrap();
+    }
 }
 
 /// Routes from an eBGP peer with a link-local next hop reach iBGP peers
