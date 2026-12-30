@@ -43,6 +43,7 @@ service <kind> {
 - Whitespace and blank lines are insignificant; one statement per line.
 - Strings containing spaces or special characters must be double-quoted: `sys-descr "ggrt edge router"`.
 - A quoted string ends on the same line. There is no escape for `"`, so a value can't contain one. Control characters other than whitespace are rejected.
+- Writing a setting twice in the same block is an error, also when a peer's `family` is split over several blocks. Only settings that add to a list can repeat, such as `originate`, `import policy` and `export policy`.
 - Boolean settings take the literal `true` or `false`.
 - Services: `service bgp { ... }` and `service krib { ... }`.
 

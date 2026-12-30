@@ -48,6 +48,8 @@ large-community-set lc-set {
 }
 ```
 
+Two sets of the same kind can't have the same name, and neither can two policies: ggrt refuses to start, and `commit` fails. To block more prefixes, add them to the existing `prefix-list`, not to a second one.
+
 `prefix-list` entries can take an optional masklength qualifier:
 
 - `<prefix> exact` - match only the exact masklength.
@@ -207,7 +209,7 @@ default {
 }
 ```
 
-The block takes the same lines as a `statement`, except `match`. Without `accept` or `reject`, its `set` clauses apply and the route is handled as [without a policy](#without-a-policy).
+The block takes the same lines as a `statement`, except `match`. Without `accept` or `reject`, its `set` clauses apply and the route goes on to the family's next policy. After the last one, it is handled as [without a policy](#without-a-policy).
 
 ## Attaching Policies
 
@@ -225,7 +227,18 @@ peer customer1 {
 }
 ```
 
-Each family takes one `import` and one `export` policy. Setting it again through `ggsh configure` replaces the previous binding. A policy must be defined before a peer can name it: ggrt refuses to start, and `commit` fails, if a peer names a policy that doesn't exist.
+A family can have several `import` and several `export` policies, one per line. They run in the order they are written, until one accepts or rejects the route:
+
+```
+family ipv4 unicast {
+  import policy drop-bogons
+  import policy import-from-customer
+}
+```
+
+Setting an import policy through `ggsh configure` replaces all import policies in the `family` block, and the same goes for export policies. If the family is split over several blocks, only the first block changes.
+
+A policy must be defined before a peer can name it: ggrt refuses to start, and `commit` fails, if a peer names a policy that doesn't exist.
 
 The Tunnel Encapsulation attribute and the Encapsulation and Router's MAC extended communities are removed before the import policy runs and after the export policy runs, unless the peer has `tunnel-encap-accept` or `tunnel-encap-send` (see [Tunnel Encapsulation](tunnel-encapsulation.md#filtering)). An export policy can't send tunnels to a peer without `tunnel-encap-send true`.
 
@@ -256,7 +269,7 @@ policy carol-v6 {
 
 ### Without a Policy
 
-An eBGP peer with no policy for a family accepts and advertises nothing (RFC 8212). An iBGP peer accepts and advertises everything. A route that a policy neither accepts nor rejects gets the same treatment.
+An eBGP peer with no policy for a family accepts and advertises nothing (RFC 8212). An iBGP peer accepts and advertises everything. A route that no policy accepts or rejects gets the same treatment.
 
 To exchange every route with an eBGP peer, attach a policy that accepts all:
 

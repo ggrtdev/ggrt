@@ -727,9 +727,33 @@ pub(crate) fn parse_bgp_body(
             }
             _ => BgpStmt::Setting(parse_setting(key, line, tokens, pos, BgpSetting::parse)?),
         };
+        match &stmt {
+            BgpStmt::Setting(BgpSetting::Originate(_)) => {}
+            BgpStmt::Setting(_) => check_once(&mut seen, key, line)?,
+            _ => {
+                if let Some(name) = policy_or_set_name(&stmt) {
+                    check_once(&mut seen, &format!("{} {}", key, name), line)?;
+                }
+            }
+        }
         Ok(stmt)
     })?;
     Ok(BgpServiceBody { items })
+}
+
+/// The name of a policy or defined set block.
+fn policy_or_set_name(stmt: &BgpStmt) -> Option<&str> {
+    match stmt {
+        BgpStmt::Policy(block) => Some(&block.name),
+        BgpStmt::PrefixList(block) => Some(&block.name),
+        BgpStmt::NeighborSet(block) => Some(&block.name),
+        BgpStmt::AsPathSet(block) => Some(&block.name),
+        BgpStmt::CommunitySet(block) => Some(&block.name),
+        BgpStmt::ExtCommunitySet(block) => Some(&block.name),
+        BgpStmt::LargeCommunitySet(block) => Some(&block.name),
+        BgpStmt::TunnelSet(block) => Some(&block.name),
+        _ => None,
+    }
 }
 
 /// The rest of a `<key> [<value>]` setting line.
@@ -1790,6 +1814,78 @@ service bgp {
     }
 
     #[test]
+    fn test_parse_duplicates() {
+        let cases = [
+            ("policy x { }\npolicy x { }", Some("policy x")),
+            (
+                "prefix-list x { }\nprefix-list x { }",
+                Some("prefix-list x"),
+            ),
+            (
+                "neighbor-set x { }\nneighbor-set x { }",
+                Some("neighbor-set x"),
+            ),
+            (
+                "as-path-set x { }\nas-path-set x { }",
+                Some("as-path-set x"),
+            ),
+            (
+                "community-set x { }\ncommunity-set x { }",
+                Some("community-set x"),
+            ),
+            (
+                "ext-community-set x { }\next-community-set x { }",
+                Some("ext-community-set x"),
+            ),
+            (
+                "large-community-set x { }\nlarge-community-set x { }",
+                Some("large-community-set x"),
+            ),
+            ("tunnel-set x { }\ntunnel-set x { }", Some("tunnel-set x")),
+            ("hold-time 90\nhold-time 30", Some("hold-time")),
+            (
+                "peer p { admin-down true\nadmin-down false }",
+                Some("admin-down"),
+            ),
+            (
+                "peer p { family ipv4 unicast { max-prefix 1\nmax-prefix 2 } }",
+                Some("family ipv4 unicast max-prefix"),
+            ),
+            (
+                "peer p { family ipv4 unicast { add-path-send all }
+                 family ipv4 unicast { add-path-send disabled } }",
+                Some("family ipv4 unicast add-path-send"),
+            ),
+            // Names are per kind, settings per block and family.
+            ("prefix-list x { }\nprefix-list y { }", None),
+            ("prefix-list x { }\nas-path-set x { }\npolicy x { }", None),
+            ("peer p { port 179 }\npeer q { port 179 }", None),
+            (
+                "peer p { max-prefix 1\nfamily ipv4 unicast { max-prefix 1 }
+                 family ipv6 unicast { max-prefix 1 } }",
+                None,
+            ),
+            // Every policy of a family applies.
+            (
+                "peer p { family ipv4 unicast { import policy x\nimport policy y
+                 export policy x\nexport policy y } }",
+                None,
+            ),
+            (
+                "originate 10.0.0.0/8 nexthop 192.0.2.1
+                 originate 10.0.0.0/8 nexthop 192.0.2.2",
+                None,
+            ),
+        ];
+        for (body, duplicate) in cases {
+            let result = parse(&format!("service bgp {{ {body} }}"));
+            let actual = result.err().map(|err| (err.line, err.message));
+            let expected = duplicate.map(|what| (2, format!("duplicate '{what}'")));
+            assert_eq!(actual, expected, "{body}");
+        }
+    }
+
+    #[test]
     fn test_parse_trailing_tokens_rejected() {
         let cases = vec![
             (
@@ -1869,11 +1965,7 @@ service bgp {
     fn test_top_key_round_trip_through_grammar() {
         for &key in BgpKey::all() {
             let value = sample_for(key.value_kind());
-            let input = format!(
-                "service bgp {{\n  asn 1\n  router-id 0.0.0.0\n  {} {}\n}}",
-                key.as_str(),
-                value
-            );
+            let input = format!("service bgp {{\n  {} {}\n}}", key.as_str(), value);
             let root = parse(&input)
                 .unwrap_or_else(|err| panic!("BgpKey::{:?} grammar parse failed: {:?}", key, err));
             let body = root.bgp().unwrap();
