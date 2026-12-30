@@ -21,8 +21,9 @@ use super::{BgpServer, PolicyDirection};
 use crate::bgp::policy::{DefinedSetType, Policy};
 use crate::bgp::wire::mp::AfiSafi;
 use crate::conf::bgp::{
-    policy_definition_to_block, AsPathSetConfig, CommunitySetConfig, DefinedSetConfig,
-    NeighborSetConfig, PolicyDefinitionConfig, PrefixMatchConfig, PrefixSetConfig, StatementConfig,
+    policy_definition_to_block, ActionsConfig, AsPathSetConfig, CommunitySetConfig,
+    DefinedSetConfig, NeighborSetConfig, PolicyDefinitionConfig, PrefixMatchConfig,
+    PrefixSetConfig, StatementConfig,
 };
 use crate::conf::lang::{push_block, push_stmt, remove_stmts, set_stmt};
 use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, FamilyDirective, FamilyDirectiveKey};
@@ -203,6 +204,7 @@ impl BgpServer {
         &mut self,
         name: String,
         statements: Vec<StatementConfig>,
+        default_action: Option<ActionsConfig>,
         response: oneshot::Sender<Result<(), Error>>,
     ) {
         if name.starts_with('_') {
@@ -215,7 +217,7 @@ impl BgpServer {
         let policy_def = PolicyDefinitionConfig {
             name: name.clone(),
             statements,
-            default_action: None,
+            default_action,
         };
         let block = match policy_definition_to_block(&policy_def) {
             Ok(block) => block,
@@ -407,7 +409,7 @@ impl BgpServer {
 mod tests {
     use super::*;
     use crate::bgp::server::test_helpers::make_server;
-    use crate::conf::bgp::{ActionsConfig, ConditionsConfig, MatchOptionConfig, MatchSetRefConfig};
+    use crate::conf::bgp::{ConditionsConfig, MatchOptionConfig, MatchSetRefConfig};
 
     #[tokio::test]
     async fn test_remove_defined_set_in_use() {
@@ -439,7 +441,7 @@ mod tests {
         };
         let (tx, rx) = oneshot::channel();
         server
-            .handle_add_policy("p".to_string(), vec![stmt], tx)
+            .handle_add_policy("p".to_string(), vec![stmt], None, tx)
             .await;
         assert_eq!(rx.await.unwrap(), Ok(()));
 

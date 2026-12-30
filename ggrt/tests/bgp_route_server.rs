@@ -741,6 +741,7 @@ async fn test_rs_client_gets_changed_route_once() {
                 conditions: None,
                 actions: Some(set_med),
             }],
+            None,
         )
         .await
         .unwrap();

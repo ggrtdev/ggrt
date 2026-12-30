@@ -400,6 +400,7 @@ async fn test_add_policy() {
                 true,
                 Some(200),
             )],
+            None,
         )
         .await;
 
@@ -435,6 +436,74 @@ async fn test_add_policy() {
     );
 }
 
+/// A policy read with ListPolicies and written back with AddPolicy keeps its
+/// default, and AddPolicy without a default removes it.
+#[tokio::test]
+async fn test_add_policy_default_action() {
+    let server = start_test_server(bgp_config(
+        65001,
+        "127.0.0.1:0",
+        Ipv4Addr::new(1, 1, 1, 1),
+        90,
+    ))
+    .await;
+    let client = &server.client;
+
+    let cases = [
+        Some(ActionsConfig {
+            reject: Some(true),
+            ..Default::default()
+        }),
+        Some(ActionsConfig {
+            local_pref: Some(50),
+            med: Some(10),
+            add_communities: vec!["65001:1".to_string()],
+            accept: Some(true),
+            ..Default::default()
+        }),
+        None,
+    ];
+    for default_action in cases {
+        client
+            .add_policy(
+                "filter".to_string(),
+                vec![simple_statement_config(Some("10.1.0.0/16"), true, None)],
+                default_action.clone(),
+            )
+            .await
+            .unwrap();
+        let policies = client.list_policies().await.unwrap();
+        let listed = policies
+            .into_iter()
+            .find(|policy| policy.name == "filter")
+            .unwrap();
+        assert_eq!(listed.default_action, default_action);
+
+        // Write it back with one more statement.
+        let mut statements = vec![simple_statement_config(Some("10.2.0.0/16"), true, None)];
+        statements.extend(listed.statements.into_iter().map(|stmt| StatementConfig {
+            conditions: stmt.conditions,
+            actions: stmt.actions,
+        }));
+        client
+            .add_policy("filter".to_string(), statements, listed.default_action)
+            .await
+            .unwrap();
+        let policies = client.list_policies().await.unwrap();
+        let written = policies
+            .iter()
+            .find(|policy| policy.name == "filter")
+            .unwrap();
+        assert_eq!(written.statements.len(), 2);
+        assert_eq!(written.default_action, default_action);
+
+        let conf = server.read_conf();
+        let saved = &conf.policy_definitions[0];
+        assert_eq!(saved.statements.len(), 2);
+        assert_eq!(saved.default_action.is_some(), default_action.is_some());
+    }
+}
+
 #[tokio::test]
 async fn test_add_policy_missing_defined_set() {
     let server = start_test_server(bgp_config(
@@ -456,6 +525,7 @@ async fn test_add_policy_missing_defined_set() {
                 true,
                 None,
             )],
+            None,
         )
         .await
         .unwrap_err();
@@ -494,6 +564,7 @@ async fn test_list_policies() {
                 true,
                 None,
             )],
+            None,
         )
         .await
         .unwrap();
@@ -503,6 +574,7 @@ async fn test_list_policies() {
         .add_policy(
             "policy2".to_string(),
             vec![simple_statement_config(Some("192.168.0.0/16"), false, None)],
+            None,
         )
         .await
         .unwrap();
@@ -562,6 +634,7 @@ async fn test_remove_policy() {
         .add_policy(
             "policy1".to_string(),
             vec![simple_statement_config(Some("10.0.0.0/8"), true, None)],
+            None,
         )
         .await
         .unwrap();
@@ -571,6 +644,7 @@ async fn test_remove_policy() {
         .add_policy(
             "policy2".to_string(),
             vec![simple_statement_config(Some("192.168.0.0/16"), false, None)],
+            None,
         )
         .await
         .unwrap();
@@ -626,6 +700,7 @@ async fn test_set_policy_assignment() {
         .add_policy(
             "import-policy".to_string(),
             vec![simple_statement_config(Some("10.0.0.0/8"), true, Some(200))],
+            None,
         )
         .await
         .unwrap();
@@ -639,6 +714,7 @@ async fn test_set_policy_assignment() {
                 true,
                 Some(150),
             )],
+            None,
         )
         .await
         .unwrap();
@@ -704,6 +780,7 @@ async fn test_set_policy_assignment() {
                 true,
                 Some(250),
             )],
+            None,
         )
         .await
         .unwrap();
@@ -764,6 +841,7 @@ async fn test_reject_policy_name_starting_with_underscore() {
         .add_policy(
             "_my_policy".to_string(),
             vec![simple_statement_config(Some("10.0.0.0/8"), true, None)],
+            None,
         )
         .await;
 
@@ -805,7 +883,7 @@ async fn test_saved_names_load_back() {
         });
     }
     client
-        .add_policy("my policy".to_string(), vec![statement])
+        .add_policy("my policy".to_string(), vec![statement], None)
         .await
         .unwrap();
     client
@@ -852,6 +930,7 @@ async fn test_saved_names_load_back() {
             .add_policy(
                 name.to_string(),
                 vec![simple_statement_config(Some("10.0.0.0/8"), true, None)],
+                None,
             )
             .await
             .unwrap_err();
@@ -875,6 +954,7 @@ async fn test_set_policy_assignment_unconfigured_family() {
         .add_policy(
             "import-policy".to_string(),
             vec![simple_statement_config(Some("10.0.0.0/8"), true, Some(200))],
+            None,
         )
         .await
         .unwrap();

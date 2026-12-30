@@ -50,8 +50,8 @@ use super::proto_route::{ip_route_from_proto, ls_route_from_proto, route_to_prot
 // Proto conversion functions from sibling modules
 use super::proto_ls;
 use super::proto_policy::{
-    defined_set_config_to_proto, policy_info_to_proto, proto_to_defined_set_config,
-    proto_to_statement_config,
+    defined_set_config_to_proto, policy_info_to_proto, proto_to_actions_config,
+    proto_to_defined_set_config, proto_to_statement_config,
 };
 use crate::conf::grpc::proto::{ApplyConfigRequest, ApplyConfigResponse, GetConfigRequest};
 use crate::conf::grpc::{change_from_stream, config_to_stream, ConfigStream};
@@ -671,10 +671,12 @@ impl BgpService for BgpGrpcService {
             .map(proto_to_statement_config)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Status::invalid_argument(format!("invalid statement config: {}", e)))?;
-        let (success, message) =
-            reply(self.server.add_policy(inner.name, statements).await, || {
-                "policy added".to_string()
-            });
+        let default_action = inner.default_action.map(proto_to_actions_config);
+        let result = self
+            .server
+            .add_policy(inner.name, statements, default_action)
+            .await;
+        let (success, message) = reply(result, || "policy added".to_string());
         Ok(Response::new(AddPolicyResponse { success, message }))
     }
 

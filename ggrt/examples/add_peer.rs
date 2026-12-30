@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     };
-    bgp.add_policy("permit-all".into(), vec![permit_all])
+    bgp.add_policy("permit-all".into(), vec![permit_all], None)
         .await?;
     bgp.set_policy_assignment(
         peer_ip,

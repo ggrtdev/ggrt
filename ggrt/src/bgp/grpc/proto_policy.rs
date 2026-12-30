@@ -83,6 +83,38 @@ pub(super) fn proto_to_defined_set_config(
     Ok(config)
 }
 
+pub(super) fn proto_to_actions_config(actions: ProtoActionsConfig) -> ActionsConfig {
+    ActionsConfig {
+        local_pref: actions.local_pref,
+        med: actions.med.map(MedActionConfig::Set),
+        next_hop: None,
+        community: [
+            ("remove", actions.remove_communities),
+            ("add", actions.add_communities),
+        ]
+        .into_iter()
+        .filter(|(_, comms)| !comms.is_empty())
+        .map(|(operation, comms)| CommunityActionConfig {
+            operation: operation.to_string(),
+            communities: comms,
+        })
+        .collect(),
+        ext_community: Vec::new(),
+        large_community: Vec::new(),
+        tunnel_encap: None,
+        set_rpki_state: actions.set_rpki_state.and_then(|v| {
+            match ProtoRpkiValidation::try_from(v) {
+                Ok(ProtoRpkiValidation::RpkiValid) => Some(RpkiValidationConfig::Valid),
+                Ok(ProtoRpkiValidation::RpkiInvalid) => Some(RpkiValidationConfig::Invalid),
+                Ok(ProtoRpkiValidation::RpkiNotFound) => Some(RpkiValidationConfig::NotFound),
+                Err(_) => None,
+            }
+        }),
+        accept: actions.accept,
+        reject: actions.reject,
+    }
+}
+
 pub(super) fn proto_to_statement_config(
     proto: super::proto::StatementConfig,
 ) -> Result<StatementConfig, String> {
@@ -146,37 +178,13 @@ pub(super) fn proto_to_statement_config(
         }
     });
 
-    let actions = proto.actions.map(|a| ActionsConfig {
-        local_pref: a.local_pref,
-        med: a.med.map(MedActionConfig::Set),
-        next_hop: None,
-        community: [("remove", a.remove_communities), ("add", a.add_communities)]
-            .into_iter()
-            .filter(|(_, comms)| !comms.is_empty())
-            .map(|(operation, comms)| CommunityActionConfig {
-                operation: operation.to_string(),
-                communities: comms,
-            })
-            .collect(),
-        ext_community: Vec::new(),
-        large_community: Vec::new(),
-        tunnel_encap: None,
-        set_rpki_state: a
-            .set_rpki_state
-            .and_then(|v| match ProtoRpkiValidation::try_from(v) {
-                Ok(ProtoRpkiValidation::RpkiValid) => Some(RpkiValidationConfig::Valid),
-                Ok(ProtoRpkiValidation::RpkiInvalid) => Some(RpkiValidationConfig::Invalid),
-                Ok(ProtoRpkiValidation::RpkiNotFound) => Some(RpkiValidationConfig::NotFound),
-                Err(_) => None,
-            }),
-        accept: a.accept,
-        reject: a.reject,
-    });
-
     Ok(StatementConfig {
         name: None,
         conditions: conditions.unwrap_or_default(),
-        actions: actions.unwrap_or_default(),
+        actions: proto
+            .actions
+            .map(proto_to_actions_config)
+            .unwrap_or_default(),
     })
 }
 

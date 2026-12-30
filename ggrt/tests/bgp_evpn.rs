@@ -537,7 +537,7 @@ async fn test_evpn_policy_match() {
         ];
         server
             .client
-            .add_policy("matching".to_string(), statements)
+            .add_policy("matching".to_string(), statements, None)
             .await
             .unwrap();
         server
