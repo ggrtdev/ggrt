@@ -751,7 +751,6 @@ fn policy_or_set_name(stmt: &BgpStmt) -> Option<&str> {
         BgpStmt::CommunitySet(block) => Some(&block.name),
         BgpStmt::ExtCommunitySet(block) => Some(&block.name),
         BgpStmt::LargeCommunitySet(block) => Some(&block.name),
-        BgpStmt::TunnelSet(block) => Some(&block.name),
         _ => None,
     }
 }
@@ -1841,7 +1840,10 @@ service bgp {
                 "large-community-set x { }\nlarge-community-set x { }",
                 Some("large-community-set x"),
             ),
-            ("tunnel-set x { }\ntunnel-set x { }", Some("tunnel-set x")),
+            (
+                "tunnel x { type gre }\ntunnel x { type gre }",
+                Some("tunnel x"),
+            ),
             ("hold-time 90\nhold-time 30", Some("hold-time")),
             (
                 "peer p { admin-down true\nadmin-down false }",
