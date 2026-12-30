@@ -22,8 +22,8 @@ use rustyline::validate::Validator;
 use rustyline::Helper;
 
 use ggrt::conf::lang_bgp::{
-    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, RpkiCacheKey,
-    ServerGracefulRestartKey,
+    BgpKey, BgpLsKey, BmpServerKey, FamilyDirectiveKey, PeerKey, PreferCurrentPathKey,
+    RpkiCacheKey, ServerGracefulRestartKey,
 };
 use ggrt::conf::lang_krib::KribKey;
 use ggrt::krib::grpc::proto::RouteState;
@@ -101,7 +101,8 @@ pub enum Command {
     SetTelemetryPrometheusListen,      // args: [addr]
     /// args: [value]
     SetGracefulRestart(ServerGracefulRestartKey),
-    SetKrib(KribKey), // args: [value]
+    SetPreferCurrentPath(PreferCurrentPathKey), // args: [value]
+    SetKrib(KribKey),                           // args: [value]
 
     UnsetTop(BgpKey),                             // args: []
     UnsetTopOriginate,                            // args: [prefix]
@@ -126,7 +127,9 @@ pub enum Command {
     UnsetGracefulRestart,                         // args: []
     /// args: []
     UnsetGracefulRestartSetting(ServerGracefulRestartKey),
-    UnsetKrib(KribKey), // args: []
+    UnsetPreferCurrentPath,                              // args: []
+    UnsetPreferCurrentPathSetting(PreferCurrentPathKey), // args: []
+    UnsetKrib(KribKey),                                  // args: []
 }
 
 pub struct HelpEntry {

@@ -17,12 +17,12 @@
 // the Loc-RIB must hold exactly the model's paths, pick a best path that an
 // RFC 4271 Section 9.1.2.2 model picks too, and report every change, or peers
 // aren't told. Each Loc-RIB path must have an entry in its peer's Adj-RIB-In.
-// At the end the best paths must not depend on the order routes
-// arrived in.
+// At the end, without `prefer-current-path`, the best paths must not depend on
+// the order routes arrived in.
 #![no_main]
 
 use arbitrary::Arbitrary;
-use ggrt::bgp::table::rib_loc::LocRib;
+use ggrt::bgp::table::rib_loc::{LocRib, LocRibConfig};
 use ggrt::bgp::table::RouteDelta;
 use ggrt::bgp::table::{
     ImportDecision, Path, PathAttrs, PendingRoute, Rib, RouteKey, RoutePath, RouteSource,
@@ -32,7 +32,7 @@ use ggrt::bgp::wire::comm::{Community, LLGR_STALE};
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
 };
-use ggrt::conf::bgp::Asn;
+use ggrt::conf::bgp::{Asn, PreferCurrentPathConfig};
 use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use ggrt_fuzz::check;
 use libfuzzer_sys::fuzz_target;
@@ -76,6 +76,9 @@ struct Attrs {
 /// (prefix index, peer index, remote path ID)
 type Slot = (u8, u8, Option<PathId>);
 
+/// A path that can still be best: peer index, remote path ID, path.
+type Candidate<'a> = (u8, Option<PathId>, &'a Path);
+
 /// Who sent a path (peer index, remote path ID) and what.
 type Identity = (Option<u8>, Option<PathId>, PathAttrs);
 
@@ -106,10 +109,15 @@ fn peer_ip(peer: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer + 1))
 }
 
-/// Peers 0-2 are eBGP, 3-5 iBGP. Every peer has its own BGP ID.
+/// Peers 0-2 are eBGP, 3-5 iBGP.
+fn is_ebgp(peer: u8) -> bool {
+    peer < 3
+}
+
+/// Every peer has its own BGP ID.
 fn source(peer: u8) -> RouteSource {
     let bgp_id = Ipv4Addr::new(1, 1, 1, peer + 1);
-    if peer < 3 {
+    if is_ebgp(peer) {
         RouteSource::Ebgp {
             peer_ip: peer_ip(peer),
             bgp_id,
@@ -229,7 +237,7 @@ fn bgp_id(path: &Path) -> Ipv4Addr {
 }
 
 /// Keep the paths with the lowest `key`.
-fn keep_min<K: Ord>(paths: &mut Vec<(u8, Option<PathId>, &Path)>, key: impl Fn(&Path) -> K) {
+fn keep_min<K: Ord>(paths: &mut Vec<Candidate>, key: impl Fn(&Path) -> K) {
     if let Some(min) = paths.iter().map(|(_, _, path)| key(path)).min() {
         paths.retain(|(_, _, path)| key(path) == min);
     }
@@ -252,9 +260,9 @@ impl Model {
         });
     }
 
-    /// RFC 4271 Section 9.1.2.2 as elimination, plus RFC 9494 (LLGR_STALE
-    /// last) and RFC 4456 Section 9. Returns every equally good best path.
-    fn best_slots(&self, prefix: u8) -> BTreeSet<(u8, Option<PathId>)> {
+    /// RFC 4271 Section 9.1.2.2 as elimination up to the BGP Identifier, plus
+    /// RFC 9494 (LLGR_STALE last).
+    fn tied_before_bgp_id(&self, prefix: u8) -> Vec<Candidate<'_>> {
         let mut paths: Vec<_> = self
             .paths
             .iter()
@@ -277,6 +285,13 @@ impl Model {
         keep_min(&mut paths, |path| {
             matches!(path.source(), RouteSource::Ibgp { .. })
         });
+        paths
+    }
+
+    /// The rest of RFC 4271 Section 9.1.2.2, plus RFC 4456 Section 9. Returns
+    /// every equally good best path, all from one peer.
+    fn best_slots(&self, prefix: u8) -> BTreeSet<(u8, Option<PathId>)> {
+        let mut paths = self.tied_before_bgp_id(prefix);
         keep_min(&mut paths, |path| match path.source() {
             RouteSource::Ibgp { bgp_id, .. } => path.originator_id().unwrap_or(bgp_id),
             _ => Ipv4Addr::UNSPECIFIED,
@@ -284,6 +299,28 @@ impl Model {
         keep_min(&mut paths, |path| path.cluster_list().len());
         keep_min(&mut paths, bgp_id);
         paths.into_iter().map(|(peer, id, _)| (peer, id)).collect()
+    }
+
+    /// The best path when `current` was best before, with the default
+    /// `prefer-current-path`.
+    fn best_slot(
+        &self,
+        prefix: u8,
+        current: Option<(u8, Option<PathId>)>,
+    ) -> Option<(u8, Option<PathId>)> {
+        let best = self.best_slots(prefix);
+        let lowest_path_id = *best.first()?;
+        let kept = current.filter(|slot| {
+            // RFC 5004 Section 3
+            let tied_with_other_peer = is_ebgp(slot.0)
+                && slot.0 != lowest_path_id.0
+                && self
+                    .tied_before_bgp_id(prefix)
+                    .iter()
+                    .any(|(peer, id, _)| (*peer, *id) == *slot);
+            tied_with_other_peer || best.contains(slot)
+        });
+        Some(kept.unwrap_or(lowest_path_id))
     }
 
     fn slots(&self, prefix: u8) -> BTreeSet<(u8, Option<PathId>)> {
@@ -352,11 +389,14 @@ fn check_rib(
             want.len()
         );
         if let Some(best) = best {
-            let winners = model.best_slots(index);
+            let current = before[index as usize]
+                .as_ref()
+                .map(|(peer, id, _)| (peer.unwrap_or(u8::MAX), *id));
+            let want = model.best_slot(index, current);
             check!(
                 "rib-best",
-                winners.contains(&slot_of(best)),
-                "step {step}, {key:?}: best path {:?} is not one of the RFC best {winners:?}",
+                want == Some(slot_of(best)),
+                "step {step}, {key:?}: best path {:?} is not the expected {want:?}, best before: {current:?}",
                 identity(best)
             );
         }
@@ -396,7 +436,13 @@ fn check_rib(
 }
 
 fn check_order(model: &Model) {
-    let mut reversed = Rib::default();
+    let mut reversed = Rib::new(LocRibConfig {
+        prefer_current_path: PreferCurrentPathConfig {
+            ebgp: false,
+            ibgp: false,
+        },
+        ..Default::default()
+    });
     for (&(index, peer, _), path) in model.paths.iter().rev() {
         let route = PendingRoute::Announce(RoutePath {
             key: prefix(index),

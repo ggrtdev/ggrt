@@ -240,5 +240,25 @@ flowchart TD
 - Two sessions to the same router over two links have the same BGP ID. If the
   router is 10.0.1.1 on one link and 10.0.2.1 on the other, the path from
   10.0.1.1 wins.
+- If the current best path ties with the new winner, it can stay best, so that
+  traffic doesn't move for nothing. Say A and B are eBGP peers with equally good
+  paths, and A has the lower BGP ID. When A goes down, B's path becomes best. When
+  A comes back, B's path stays best.
+
+  | Tied paths from | The current best stays best |
+  |---|---|
+  | two eBGP peers | with `prefer-current-path { ebgp true }`, the default (RFC 5004) |
+  | two iBGP peers | with `prefer-current-path { ibgp true }` |
+  | one peer, with ADD-PATH | always |
+
+  - Paths from two peers tie if neither lost before the BGP ID comparison. Paths
+    from one peer tie if they are equal on every rule.
+  - Between two sessions, the tie breakers still decide if one is to a
+    confederation eBGP peer, or if both are to a router with the same BGP ID
+    (RFC 5004 Section 3). With two links to one router, the peer addresses can be
+    chosen to prefer a link. Two paths from one peer come over the same session,
+    so that reason doesn't apply and we keep the current best.
+  - If the current best was withdrawn, the tie breakers decide. For several
+    paths from one peer, the lowest path ID wins last.
 - krib tells BGP the IGP metric of each next hop. Without `service krib` we don't
   know it, so that rule is skipped.

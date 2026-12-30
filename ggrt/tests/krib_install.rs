@@ -929,7 +929,9 @@ async fn test_best_path_follows_direct_nh() {
         false,
     );
 
-    let config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    // 65002 has the lowest BGP ID, so it wins again when its next hop is back.
+    config.prefer_current_path.ebgp = false;
     let server = start_test_server_with_krib(config, kernel.clone()).await;
     let mut sessions = Vec::new();
     for (addr, asn) in [

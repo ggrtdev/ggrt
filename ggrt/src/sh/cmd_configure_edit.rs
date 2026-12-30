@@ -22,10 +22,10 @@ use ggrt::conf::lang_bgp::{
     BgpKey, BgpLsBlock, BgpLsKey, BgpLsStmt, BgpServiceBody, BgpStmt, BmpServerBlock, BmpServerKey,
     BmpServerStmt, CloudwatchEmfBlock, CloudwatchEmfStmt, FamilyDirective, FamilyDirectiveKey,
     FilterAction, JsonBlock, MasklengthRange, OriginateRoute, PeerBlock, PeerKey, PeerStmt,
-    PolicyBlock, PolicyRule, PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt,
-    RpkiCacheBlock, RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock,
-    ServerGracefulRestartKey, ServerGracefulRestartStmt, Setting, StatementBlock, TelemetryBlock,
-    TelemetryStmt,
+    PolicyBlock, PolicyRule, PreferCurrentPathBlock, PreferCurrentPathKey, PreferCurrentPathStmt,
+    PrefixListBlock, PrefixListEntry, PrometheusBlock, PrometheusStmt, RpkiCacheBlock,
+    RpkiCacheKey, RpkiCacheStmt, ServerGracefulRestartBlock, ServerGracefulRestartKey,
+    ServerGracefulRestartStmt, Setting, StatementBlock, TelemetryBlock, TelemetryStmt,
 };
 use ggrt::conf::lang_krib::{KribKey, KribServiceBody, KribStmt};
 use std::str::FromStr;
@@ -48,6 +48,7 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::SetRpkiCache(key) => apply_set_rpki_cache(shell, key, &args[0], &args[1])?,
         Command::SetBgpLs(key) => apply_set_bgp_ls(shell, key, &args[0])?,
         Command::SetGracefulRestart(key) => apply_set_graceful_restart(shell, key, &args[0])?,
+        Command::SetPreferCurrentPath(key) => apply_set_prefer_current_path(shell, key, &args[0])?,
         Command::SetTelemetryJson => apply_set_telemetry_json(shell)?,
         Command::SetTelemetryCloudwatchEmf => apply_set_telemetry_cloudwatch_emf(shell, &args[0])?,
         Command::SetTelemetryPrometheus => apply_set_telemetry_prometheus(shell)?,
@@ -82,6 +83,10 @@ pub fn apply_edit(shell: &mut Shell, cmd: Command, args: &[String]) -> Result<()
         Command::UnsetGracefulRestart => apply_unset_graceful_restart(shell)?,
         Command::UnsetGracefulRestartSetting(key) => {
             apply_unset_graceful_restart_setting(shell, key)?
+        }
+        Command::UnsetPreferCurrentPath => apply_unset_prefer_current_path(shell)?,
+        Command::UnsetPreferCurrentPathSetting(key) => {
+            apply_unset_prefer_current_path_setting(shell, key)?
         }
         Command::UnsetTelemetry => apply_unset_telemetry(shell)?,
         Command::UnsetTelemetryJson => apply_unset_telemetry_json(shell)?,
@@ -266,6 +271,30 @@ pub fn apply_set_graceful_restart(
     let block = body
         .graceful_restart_mut()
         .ok_or_else(|| "graceful-restart not found".to_string())?;
+    set_stmt(&mut block.items, stmt, |old| old.key() == key);
+    Ok(())
+}
+
+pub fn apply_set_prefer_current_path(
+    shell: &mut Shell,
+    key: PreferCurrentPathKey,
+    value: &str,
+) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    let value = parse_value(key.as_str(), value)?;
+    let stmt = match key {
+        PreferCurrentPathKey::Ebgp => PreferCurrentPathStmt::Ebgp(value),
+        PreferCurrentPathKey::Ibgp => PreferCurrentPathStmt::Ibgp(value),
+    };
+    if body.prefer_current_path().is_none() {
+        push_block(
+            &mut body.items,
+            BgpStmt::PreferCurrentPath(PreferCurrentPathBlock::default()),
+        );
+    }
+    let block = body
+        .prefer_current_path_mut()
+        .ok_or_else(|| "prefer-current-path not found".to_string())?;
     set_stmt(&mut block.items, stmt, |old| old.key() == key);
     Ok(())
 }
@@ -590,6 +619,30 @@ pub fn apply_unset_graceful_restart_setting(
         .ok_or_else(|| "graceful-restart not set".to_string())?;
     if !remove_stmts(&mut block.items, |stmt| stmt.key() == key) {
         return Err(format!("graceful-restart {} not set", key.as_str()));
+    }
+    Ok(())
+}
+
+pub fn apply_unset_prefer_current_path(shell: &mut Shell) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    if !remove_stmts(&mut body.items, |stmt| {
+        matches!(stmt, BgpStmt::PreferCurrentPath(_))
+    }) {
+        return Err("prefer-current-path not set".into());
+    }
+    Ok(())
+}
+
+pub fn apply_unset_prefer_current_path_setting(
+    shell: &mut Shell,
+    key: PreferCurrentPathKey,
+) -> Result<(), String> {
+    let body = bgp_body_mut(shell)?;
+    let block = body
+        .prefer_current_path_mut()
+        .ok_or_else(|| "prefer-current-path not set".to_string())?;
+    if !remove_stmts(&mut block.items, |stmt| stmt.key() == key) {
+        return Err(format!("prefer-current-path {} not set", key.as_str()));
     }
     Ok(())
 }
@@ -1303,6 +1356,30 @@ mod tests {
         apply_unset_graceful_restart(&mut shell).unwrap();
         assert_eq!(deferral_time(&mut shell), None);
         assert!(apply_unset_graceful_restart(&mut shell).is_err());
+    }
+
+    #[test]
+    fn test_apply_prefer_current_path() {
+        let mut shell = setup_bgp();
+        let settings = |shell: &mut Shell| {
+            let block = bgp_body_mut(shell).unwrap().prefer_current_path().cloned();
+            block.map(|block| (block.ebgp(), block.ibgp()))
+        };
+        let (ebgp, ibgp) = (PreferCurrentPathKey::Ebgp, PreferCurrentPathKey::Ibgp);
+
+        assert!(apply_set_prefer_current_path(&mut shell, ebgp, "maybe").is_err());
+        assert_eq!(settings(&mut shell), None);
+        apply_set_prefer_current_path(&mut shell, ebgp, "false").unwrap();
+        assert_eq!(settings(&mut shell), Some((Some(false), None)));
+        apply_set_prefer_current_path(&mut shell, ibgp, "true").unwrap();
+        assert_eq!(settings(&mut shell), Some((Some(false), Some(true))));
+
+        apply_unset_prefer_current_path_setting(&mut shell, ebgp).unwrap();
+        assert_eq!(settings(&mut shell), Some((None, Some(true))));
+        assert!(apply_unset_prefer_current_path_setting(&mut shell, ebgp).is_err());
+        apply_unset_prefer_current_path(&mut shell).unwrap();
+        assert_eq!(settings(&mut shell), None);
+        assert!(apply_unset_prefer_current_path(&mut shell).is_err());
     }
 
     #[test]

@@ -335,6 +335,11 @@ async fn apply_config(server: &mut BgpServer, validated: ValidatedConfig, body: 
     if !refresh_peer_ips.is_empty() {
         refresh_peers(server, &refresh_peer_ips).await;
     }
+    let prefer_current = server.config.prefer_current_path;
+    if prefer_current != old_config.prefer_current_path {
+        let delta = server.rib.set_prefer_current_path(prefer_current);
+        server.apply_delta(delta).await;
+    }
 }
 
 /// Whether a policy of `peer`, or a defined set in it, differs between

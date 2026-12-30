@@ -41,7 +41,9 @@ pub use server::{
     AdminState, ConfigChange, ConfigSnapshot, Error, GetPeerResponse, GetPeersResponse,
     PolicyDirection, ResetType, Server, ServerInfo, Table,
 };
-pub use table::{rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource};
+pub use table::{
+    rank_paths, AcceptedPath, Path, PathAttrs, Route, RouteKey, RouteSource, TieBreak,
+};
 pub use wire::comm_large::LargeCommunity;
 pub use wire::ls_attr::LsAttr;
 pub use wire::ls_nlri::LsNlri;

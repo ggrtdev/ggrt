@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ggrt::bgp::table::{rank_paths, AcceptedPath, Path, PathAttrs, RouteSource};
+use ggrt::bgp::table::{rank_paths, AcceptedPath, Path, PathAttrs, RouteSource, TieBreak};
 use ggrt::bgp::wire::comm::Community;
 use ggrt::bgp::wire::msg_update::{AsPathSegment, AsPathSegmentType, NextHopAddr, Origin};
-use ggrt::conf::bgp::Asn;
+use ggrt::conf::bgp::{Asn, PreferCurrentPathConfig};
 use ggrt::net::{IpNetwork, Ipv4Net};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -227,7 +227,11 @@ pub fn calculate_expected_best_paths(peer_route_sets: &[PeerRouteSet]) -> HashMa
             .collect();
 
         // Select best path using BGP best path selection
-        rank_paths(&mut paths);
+        let tie_break = TieBreak {
+            current_best: None,
+            prefer_current: PreferCurrentPathConfig::default(),
+        };
+        rank_paths(&mut paths, tie_break);
         if let Some(best) = paths.into_iter().next() {
             best_paths.insert(prefix, Arc::unwrap_or_clone(best.path));
         }

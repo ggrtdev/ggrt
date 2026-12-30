@@ -243,6 +243,7 @@ impl BgpServer {
             peers: HashMap::new(),
             rib: Rib::new(LocRibConfig {
                 max_ls_entries: config.bgp_ls.max_ls_entries,
+                prefer_current_path: config.prefer_current_path,
             }),
             config,
             policy_ctx,

@@ -409,6 +409,26 @@ async fn configure_prefix_list_entry_range() {
 }
 
 #[tokio::test]
+async fn configure_prefer_current_path() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    // (commands, expected (ebgp, ibgp))
+    let cases = [
+        (
+            "prefer-current-path ebgp false\nprefer-current-path ibgp true",
+            (false, true),
+        ),
+        ("unset prefer-current-path ebgp", (true, true)),
+        ("unset prefer-current-path", (true, false)),
+    ];
+    for (commands, expected) in cases {
+        ggrt.ggsh(&format!("configure\nservice bgp\n{commands}\ncommit\n"));
+        let prefer = ggrt.running_config().await.prefer_current_path;
+        assert_eq!((prefer.ebgp, prefer.ibgp), expected, "{commands}");
+        assert_eq!(ggrt.read_ggrt_conf().prefer_current_path, prefer);
+    }
+}
+
+#[tokio::test]
 async fn configure_exit_discards() {
     let ggrt = Ggrt::new(SEED_EMPTY).await;
     let before = fs::read_to_string(ggrt.config_path()).unwrap();

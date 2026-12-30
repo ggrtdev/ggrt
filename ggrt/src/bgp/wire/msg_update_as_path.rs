@@ -146,7 +146,7 @@ pub(super) fn read_attr_as4_aggregator(bytes: &[u8]) -> Result<Aggregator, Parse
 }
 
 /// Check if a segment type is a confederation segment
-fn is_confed_segment(segment_type: AsPathSegmentType) -> bool {
+pub(crate) fn is_confed_segment(segment_type: AsPathSegmentType) -> bool {
     matches!(
         segment_type,
         AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet

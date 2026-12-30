@@ -91,6 +91,7 @@ pub enum BgpStmt {
     Telemetry(TelemetryBlock),
     OriginateLs(OriginateLsBlock),
     GracefulRestart(ServerGracefulRestartBlock),
+    PreferCurrentPath(PreferCurrentPathBlock),
     Llgr(LlgrBlock),
 }
 
@@ -269,6 +270,21 @@ impl BgpServiceBody {
         })
     }
 
+    /// The `prefer-current-path` block.
+    pub fn prefer_current_path(&self) -> Option<&PreferCurrentPathBlock> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            BgpStmt::PreferCurrentPath(value) => Some(value),
+            _ => None,
+        })
+    }
+
+    pub fn prefer_current_path_mut(&mut self) -> Option<&mut PreferCurrentPathBlock> {
+        stmts_mut(&mut self.items).find_map(|stmt| match stmt {
+            BgpStmt::PreferCurrentPath(value) => Some(value),
+            _ => None,
+        })
+    }
+
     /// The `llgr` block.
     pub fn llgr(&self) -> Option<&LlgrBlock> {
         stmts(&self.items).find_map(|stmt| match stmt {
@@ -394,6 +410,45 @@ impl ServerGracefulRestartBlock {
     }
 }
 
+/// `prefer-current-path { ... }` block (RFC 5004).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PreferCurrentPathBlock {
+    pub items: Vec<Item<PreferCurrentPathStmt>>,
+}
+
+/// A statement of a `prefer-current-path` block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreferCurrentPathStmt {
+    Ebgp(bool),
+    Ibgp(bool),
+}
+
+impl PreferCurrentPathStmt {
+    /// The key this statement sets.
+    pub fn key(&self) -> PreferCurrentPathKey {
+        match self {
+            PreferCurrentPathStmt::Ebgp(_) => PreferCurrentPathKey::Ebgp,
+            PreferCurrentPathStmt::Ibgp(_) => PreferCurrentPathKey::Ibgp,
+        }
+    }
+}
+
+impl PreferCurrentPathBlock {
+    pub fn ebgp(&self) -> Option<bool> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PreferCurrentPathStmt::Ebgp(value) => Some(*value),
+            _ => None,
+        })
+    }
+
+    pub fn ibgp(&self) -> Option<bool> {
+        stmts(&self.items).find_map(|stmt| match stmt {
+            PreferCurrentPathStmt::Ibgp(value) => Some(*value),
+            _ => None,
+        })
+    }
+}
+
 /// `bgp-ls { ... }` block. Mirrors operational fields of `conf::bgp::BgpLsConfig`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BgpLsBlock {
@@ -498,6 +553,21 @@ impl fmt::Display for ServerGracefulRestartStmt {
     }
 }
 
+impl fmt::Display for PreferCurrentPathBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_block(f, "prefer-current-path", &self.items)
+    }
+}
+
+impl fmt::Display for PreferCurrentPathStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PreferCurrentPathStmt::Ebgp(value) => write!(f, "ebgp {}", value),
+            PreferCurrentPathStmt::Ibgp(value) => write!(f, "ibgp {}", value),
+        }
+    }
+}
+
 impl fmt::Display for BgpLsBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_block(f, "bgp-ls", &self.items)
@@ -536,6 +606,7 @@ impl fmt::Display for BgpStmt {
             BgpStmt::RpkiCache(stmt) => write!(f, "{}", stmt),
             BgpStmt::BgpLs(stmt) => write!(f, "{}", stmt),
             BgpStmt::GracefulRestart(stmt) => write!(f, "{}", stmt),
+            BgpStmt::PreferCurrentPath(stmt) => write!(f, "{}", stmt),
             BgpStmt::Llgr(stmt) => write!(f, "{}", stmt),
             BgpStmt::Telemetry(stmt) => write!(f, "{}", stmt),
             BgpStmt::OriginateLs(stmt) => write!(f, "{}", stmt),
@@ -699,6 +770,11 @@ pub(crate) fn parse_bgp_body(
                 open_block(tokens, pos)?;
                 BgpStmt::GracefulRestart(parse_server_graceful_restart_block(tokens, pos)?)
             }
+            "prefer-current-path" => {
+                check_once_block(&mut seen, key, line)?;
+                open_block(tokens, pos)?;
+                BgpStmt::PreferCurrentPath(parse_prefer_current_path_block(tokens, pos)?)
+            }
             "llgr" => {
                 check_once_block(&mut seen, key, line)?;
                 open_block(tokens, pos)?;
@@ -775,6 +851,34 @@ fn parse_server_graceful_restart_block(
         }
     })?;
     Ok(ServerGracefulRestartBlock { items })
+}
+
+fn parse_prefer_current_path_block(
+    tokens: &[Token],
+    pos: &mut usize,
+) -> Result<PreferCurrentPathBlock, ParseError> {
+    let mut seen = Vec::new();
+    let items = parse_items(
+        tokens,
+        pos,
+        "prefer-current-path",
+        |key, line, tokens, pos| {
+            check_once(&mut seen, key, line)?;
+            match key {
+                "ebgp" => Ok(PreferCurrentPathStmt::Ebgp(parse_scalar(
+                    key, line, tokens, pos,
+                )?)),
+                "ibgp" => Ok(PreferCurrentPathStmt::Ibgp(parse_scalar(
+                    key, line, tokens, pos,
+                )?)),
+                other => Err(parse_err(
+                    line,
+                    format!("unknown prefer-current-path directive '{}'", other),
+                )),
+            }
+        },
+    )?;
+    Ok(PreferCurrentPathBlock { items })
 }
 
 /// The rest of a `<key> <value>` line, parsed with `parse`.
@@ -1041,6 +1145,39 @@ impl ServerGracefulRestartKey {
             ServerGracefulRestartKey::SelectionDeferralTime => {
                 "Longest wait for peers' routes after a restart (seconds)"
             }
+        }
+    }
+}
+
+/// Directive keyword inside `prefer-current-path { ... }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PreferCurrentPathKey {
+    Ebgp,
+    Ibgp,
+}
+
+impl PreferCurrentPathKey {
+    pub fn all() -> &'static [PreferCurrentPathKey] {
+        &[PreferCurrentPathKey::Ebgp, PreferCurrentPathKey::Ibgp]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PreferCurrentPathKey::Ebgp => "ebgp",
+            PreferCurrentPathKey::Ibgp => "ibgp",
+        }
+    }
+
+    pub fn value_kind(&self) -> ValueKind {
+        match self {
+            PreferCurrentPathKey::Ebgp | PreferCurrentPathKey::Ibgp => ValueKind::Bool,
+        }
+    }
+
+    pub fn help(&self) -> &'static str {
+        match self {
+            PreferCurrentPathKey::Ebgp => "Keep it when paths from two eBGP peers tie",
+            PreferCurrentPathKey::Ibgp => "Keep it when paths from two iBGP peers tie",
         }
     }
 }
@@ -1692,6 +1829,18 @@ service bgp {
             (
                 "service bgp { llgr { }\n llgr { } }",
                 "duplicate 'llgr' block",
+            ),
+            (
+                "service bgp { prefer-current-path { ebgp maybe } }",
+                "invalid ebgp 'maybe'",
+            ),
+            (
+                "service bgp { prefer-current-path { ibgp true\n ibgp false } }",
+                "duplicate 'ibgp'",
+            ),
+            (
+                "service bgp { prefer-current-path { rtr true } }",
+                "unknown prefer-current-path directive 'rtr'",
             ),
             (
                 "service bgp { llgr { stale-time x } }",

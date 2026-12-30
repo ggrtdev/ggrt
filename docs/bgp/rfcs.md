@@ -12,6 +12,7 @@ weight: 14
 - **RFC 4486** - Subcodes for BGP Cease Notification Message
 - **RFC 4724** - Graceful Restart Mechanism for BGP ([details](graceful-restart.md))
 - **RFC 4760** - Multiprotocol Extensions for BGP-4
+- **RFC 5004** - Avoid BGP Best Path Transitions from One External to Another
 - **RFC 5082** - The Generalized TTL Security Mechanism (GTSM)
 - **RFC 6286** - Autonomous-System-Wide Unique BGP Identifier for BGP-4
 - **RFC 6793** - BGP Support for Four-Octet Autonomous System (AS) Number Space

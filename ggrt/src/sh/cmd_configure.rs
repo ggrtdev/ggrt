@@ -325,6 +325,11 @@ fn flatten(root: &Root) -> Vec<String> {
                     lines.push(format!("graceful-restart {}", stmt));
                 }
             }
+            BgpStmt::PreferCurrentPath(block) => {
+                for stmt in stmts(&block.items) {
+                    lines.push(format!("prefer-current-path {}", stmt));
+                }
+            }
             BgpStmt::Llgr(llgr) => {
                 for stmt in stmts(&llgr.items) {
                     lines.push(format!("llgr {}", stmt));
