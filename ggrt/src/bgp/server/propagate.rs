@@ -379,6 +379,7 @@ mod tests {
                 })
             }))
         };
+        let in_both = NextHopAddr::Ipv6WithLinkLocal(link_local, link_local);
         let set = |nh| {
             Some(KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
@@ -447,7 +448,7 @@ mod tests {
                 "only link-local without an interface",
                 path(NextHopAddr::Ipv6(link_local), false),
                 None,
-                remove,
+                remove.clone(),
             ),
             (
                 "ipv4 from a multihop peer",
@@ -481,6 +482,30 @@ mod tests {
                 ),
                 eth1(),
                 set(on_eth1),
+            ),
+            (
+                "link-local in both fields",
+                path(in_both, false),
+                eth1(),
+                set(on_eth1),
+            ),
+            (
+                "link-local in both fields without an interface",
+                path(in_both, false),
+                None,
+                remove.clone(),
+            ),
+            (
+                "link-local in both fields from a multihop peer",
+                path(in_both, true),
+                eth1(),
+                set(on_eth1),
+            ),
+            (
+                "link-local in both fields from a multihop peer without an interface",
+                path(in_both, true),
+                None,
+                remove,
             ),
         ];
         for (name, best, iface, expected) in cases {
