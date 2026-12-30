@@ -1045,7 +1045,7 @@ async fn test_med_comparison_restricted_to_same_as() {
     // - From S2 (AS65001): MED=50  <- wins among AS65001 routes
     // - From S3 (AS65002): MED=10  <- lowest MED but different AS
     //
-    // Expected winner: S2 (AS65001, MED=50)
+    // Expected winner without prefer-current-path: S2 (AS65001, MED=50)
     // - S1 vs S2: same AS, MED compared -> S2 wins (50 < 100)
     // - S2 vs S3: different AS, MED NOT compared -> falls to peer address -> S2 wins (127.0.0.2 < 127.0.0.3)
     let server1 = start_test_server(bgp_config(
@@ -1069,13 +1069,9 @@ async fn test_med_comparison_restricted_to_same_as() {
         90,
     ))
     .await;
-    let server4 = start_test_server(bgp_config(
-        65004,
-        "127.0.0.4:0",
-        Ipv4Addr::new(4, 4, 4, 4),
-        90,
-    ))
-    .await;
+    let mut config = bgp_config(65004, "127.0.0.4:0", Ipv4Addr::new(4, 4, 4, 4), 90);
+    config.prefer_current_path.ebgp = false;
+    let server4 = start_test_server(config).await;
 
     // Connect S1, S2, S3 to S4 (star topology)
     // Active-active peering - both sides call add_peer()
