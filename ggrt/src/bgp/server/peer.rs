@@ -33,11 +33,12 @@ use crate::net::remove_tcp_md5;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::set_outgoing_ttl;
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 impl BgpServer {
@@ -66,8 +67,7 @@ impl BgpServer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub(super) fn setup_listener_tcp_md5(&mut self, listener: &TcpListener) {
-        let fd = listener.as_raw_fd();
+    pub(super) fn setup_listener_tcp_md5(&mut self, fd: RawFd) {
         self.listener_fd = Some(fd);
         for config in self.config.peers.clone() {
             if let Some(peer_ip) = config.ip() {
@@ -340,6 +340,33 @@ impl BgpServer {
         self.apply_delta(delta).await;
 
         info!(%peer_ip, "peer removed");
+    }
+
+    /// Empty the accept queue: close the connections from `drop_ips` and
+    /// accept the others.
+    pub(crate) async fn drain_accept_queue(&mut self, drop_ips: &HashSet<IpAddr>) {
+        while let Some(accepted) = self.listener.as_ref().map(|listener| listener.accept()) {
+            let (stream, remote) = match accepted {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    warn!(error = %e, "failed to empty the accept queue");
+                    return;
+                }
+            };
+            let peer_ip = remote.ip().to_canonical();
+            if drop_ips.contains(&peer_ip) {
+                info!(%peer_ip, "dropping connection made before the TCP MD5 key was set");
+                continue;
+            }
+            let stream = stream
+                .set_nonblocking(true)
+                .and_then(|()| TcpStream::from_std(stream));
+            match stream {
+                Ok(stream) => self.accept_peer(stream).await,
+                Err(e) => warn!(%peer_ip, error = %e, "failed to accept queued connection"),
+            }
+        }
     }
 
     pub(super) async fn accept_peer(&mut self, stream: TcpStream) {
