@@ -21,14 +21,68 @@ use crate::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::fmt;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
-/// EVPN route type codes.
-pub mod route_type {
-    pub const ETHERNET_AD: u8 = 1;
-    pub const MAC_IP: u8 = 2;
-    pub const INCLUSIVE_MULTICAST: u8 = 3;
-    pub const ETHERNET_SEGMENT: u8 = 4;
-    pub const IP_PREFIX: u8 = 5;
+/// EVPN route type (RFC 7432 Section 7, RFC 9136 Section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvpnRouteType {
+    EthernetAd = 1,
+    MacIp = 2,
+    InclusiveMulticast = 3,
+    EthernetSegment = 4,
+    IpPrefix = 5,
+}
+
+impl EvpnRouteType {
+    pub const ALL: [EvpnRouteType; 5] = [
+        EvpnRouteType::EthernetAd,
+        EvpnRouteType::MacIp,
+        EvpnRouteType::InclusiveMulticast,
+        EvpnRouteType::EthernetSegment,
+        EvpnRouteType::IpPrefix,
+    ];
+
+    /// Route Type on the wire.
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|route_type| route_type.code() == code)
+    }
+
+    /// Config name.
+    pub fn name(self) -> &'static str {
+        match self {
+            EvpnRouteType::EthernetAd => "ethernet-ad",
+            EvpnRouteType::MacIp => "mac-ip",
+            EvpnRouteType::InclusiveMulticast => "inclusive-multicast",
+            EvpnRouteType::EthernetSegment => "ethernet-segment",
+            EvpnRouteType::IpPrefix => "ip-prefix",
+        }
+    }
+}
+
+impl fmt::Display for EvpnRouteType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+impl FromStr for EvpnRouteType {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|route_type| route_type.name() == name)
+            .ok_or_else(|| {
+                let names = Self::ALL.map(Self::name).join(", ");
+                format!("invalid evpn-route-type '{name}' (must be one of: {names})")
+            })
+    }
 }
 
 const MAC_LEN_BITS: u8 = 48;
@@ -67,6 +121,17 @@ fn fmt_hex_octets(f: &mut fmt::Formatter<'_>, octets: &[u8]) -> fmt::Result {
 /// (RFC 8365 Section 5.1.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct LabelField(pub u32);
+
+impl TryFrom<u32> for LabelField {
+    type Error = String;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if value > 0xff_ffff {
+            return Err(format!("{value} doesn't fit in 24 bits"));
+        }
+        Ok(LabelField(value))
+    }
+}
 
 impl LabelField {
     fn read(reader: &mut ByteReader) -> Result<Self, Truncated> {
@@ -123,23 +188,24 @@ pub enum EvpnRoute {
 }
 
 impl EvpnRoute {
-    pub fn route_type(&self) -> u8 {
+    pub fn route_type(&self) -> EvpnRouteType {
         match self {
-            EvpnRoute::EthernetAd { .. } => route_type::ETHERNET_AD,
-            EvpnRoute::MacIp { .. } => route_type::MAC_IP,
-            EvpnRoute::InclusiveMulticast { .. } => route_type::INCLUSIVE_MULTICAST,
-            EvpnRoute::EthernetSegment { .. } => route_type::ETHERNET_SEGMENT,
-            EvpnRoute::IpPrefix { .. } => route_type::IP_PREFIX,
+            EvpnRoute::EthernetAd { .. } => EvpnRouteType::EthernetAd,
+            EvpnRoute::MacIp { .. } => EvpnRouteType::MacIp,
+            EvpnRoute::InclusiveMulticast { .. } => EvpnRouteType::InclusiveMulticast,
+            EvpnRoute::EthernetSegment { .. } => EvpnRouteType::EthernetSegment,
+            EvpnRoute::IpPrefix { .. } => EvpnRouteType::IpPrefix,
         }
     }
 }
 
 /// The fields of an EVPN route that aren't part of its route key, kept with
-/// each path (RFC 7432 Sections 7.1 and 7.2, RFC 9136 Section 3.1).
+/// each path (RFC 7432 Sections 7.1 and 7.2, RFC 9136 Section 3.1). None if the
+/// route type doesn't have the field, or has it in the key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct EvpnAttrs {
-    pub esi: Esi,
-    pub label: LabelField,
+    pub esi: Option<Esi>,
+    pub label: Option<LabelField>,
     pub label2: Option<LabelField>,
     pub gateway: Option<IpAddr>,
 }
@@ -220,18 +286,18 @@ fn parse_route(route_type: u8, body: &[u8]) -> Result<Option<EvpnNlri>, EvpnNlri
         field,
         bits,
     };
-    if !(route_type::ETHERNET_AD..=route_type::IP_PREFIX).contains(&route_type) {
+    let Some(known_type) = EvpnRouteType::from_code(route_type) else {
         return Ok(None);
-    }
+    };
     let mut reader = ByteReader::new(body);
     let rd = RouteDistinguisher(reader.array()?);
-    let route = match (route_type, body.len()) {
-        (route_type::ETHERNET_AD, 25) => EvpnRoute::EthernetAd {
+    let route = match (known_type, body.len()) {
+        (EvpnRouteType::EthernetAd, 25) => EvpnRoute::EthernetAd {
             esi: Esi(reader.array()?),
             ethernet_tag: reader.u32()?,
             label: LabelField::read(&mut reader)?,
         },
-        (route_type::MAC_IP, 33..) => {
+        (EvpnRouteType::MacIp, 33..) => {
             let esi = Esi(reader.array()?);
             let ethernet_tag = reader.u32()?;
             let mac_bits = reader.u8()?;
@@ -260,7 +326,7 @@ fn parse_route(route_type: u8, body: &[u8]) -> Result<Option<EvpnNlri>, EvpnNlri
                 label2,
             }
         }
-        (route_type::INCLUSIVE_MULTICAST, 17 | 29) => {
+        (EvpnRouteType::InclusiveMulticast, 17 | 29) => {
             let ethernet_tag = reader.u32()?;
             let originator = read_originator(&mut reader, route_type)?;
             EvpnRoute::InclusiveMulticast {
@@ -268,12 +334,12 @@ fn parse_route(route_type: u8, body: &[u8]) -> Result<Option<EvpnNlri>, EvpnNlri
                 originator,
             }
         }
-        (route_type::ETHERNET_SEGMENT, 23 | 35) => {
+        (EvpnRouteType::EthernetSegment, 23 | 35) => {
             let esi = Esi(reader.array()?);
             let originator = read_originator(&mut reader, route_type)?;
             EvpnRoute::EthernetSegment { esi, originator }
         }
-        (route_type::IP_PREFIX, len @ (34 | 58)) => {
+        (EvpnRouteType::IpPrefix, len @ (34 | 58)) => {
             let esi = Esi(reader.array()?);
             let ethernet_tag = reader.u32()?;
             let prefix_len = reader.u8()?;
@@ -366,7 +432,7 @@ impl EvpnNlri {
         let mut attrs = EvpnAttrs::default();
         match &mut self.route {
             EvpnRoute::EthernetAd { label, .. } => {
-                attrs.label = mem::take(label);
+                attrs.label = Some(mem::take(label));
             }
             EvpnRoute::MacIp {
                 esi,
@@ -374,8 +440,8 @@ impl EvpnNlri {
                 label2,
                 ..
             } => {
-                attrs.esi = mem::take(esi);
-                attrs.label = mem::take(label1);
+                attrs.esi = Some(mem::take(esi));
+                attrs.label = Some(mem::take(label1));
                 attrs.label2 = label2.take();
             }
             EvpnRoute::InclusiveMulticast { .. } | EvpnRoute::EthernetSegment { .. } => {}
@@ -386,8 +452,8 @@ impl EvpnNlri {
                 label,
                 ..
             } => {
-                attrs.esi = mem::take(esi);
-                attrs.label = mem::take(label);
+                attrs.esi = Some(mem::take(esi));
+                attrs.label = Some(mem::take(label));
                 let unspecified = match prefix {
                     IpNetwork::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                     IpNetwork::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -402,15 +468,15 @@ impl EvpnNlri {
     pub fn with_attrs(&self, attrs: &EvpnAttrs) -> EvpnNlri {
         let mut nlri = self.clone();
         match &mut nlri.route {
-            EvpnRoute::EthernetAd { label, .. } => *label = attrs.label,
+            EvpnRoute::EthernetAd { label, .. } => *label = attrs.label.unwrap_or_default(),
             EvpnRoute::MacIp {
                 esi,
                 label1,
                 label2,
                 ..
             } => {
-                *esi = attrs.esi;
-                *label1 = attrs.label;
+                *esi = attrs.esi.unwrap_or_default();
+                *label1 = attrs.label.unwrap_or_default();
                 *label2 = attrs.label2;
             }
             EvpnRoute::InclusiveMulticast { .. } | EvpnRoute::EthernetSegment { .. } => {}
@@ -420,8 +486,8 @@ impl EvpnNlri {
                 label,
                 ..
             } => {
-                *esi = attrs.esi;
-                *label = attrs.label;
+                *esi = attrs.esi.unwrap_or_default();
+                *label = attrs.label.unwrap_or_default();
                 if let Some(addr) = attrs.gateway {
                     *gateway = addr;
                 }
@@ -498,7 +564,7 @@ impl EvpnNlri {
                 label.write(&mut body);
             }
         }
-        buf.push(self.route.route_type());
+        buf.push(self.route.route_type().code());
         // At most 8 + 10 + 4 + 1 + 6 + 1 + 16 + 3 + 3 = 52 octets
         buf.push(body.len() as u8);
         buf.extend_from_slice(&body);
@@ -508,7 +574,7 @@ impl EvpnNlri {
 impl fmt::Display for EvpnNlri {
     /// `[type]:[rd]:` then the route's fields in brackets, lengths in bits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}]:[{}]", self.route.route_type(), self.rd)?;
+        write!(f, "[{}]:[{}]", self.route.route_type().code(), self.rd)?;
         match &self.route {
             EvpnRoute::EthernetAd {
                 esi, ethernet_tag, ..

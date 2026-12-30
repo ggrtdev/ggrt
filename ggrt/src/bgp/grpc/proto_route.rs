@@ -19,6 +19,7 @@ use super::proto_comm::{
     internal_to_proto_large_comm, proto_extcomm_to_u64, proto_large_comm_to_internal,
     u64_to_proto_extcomm,
 };
+use super::proto_evpn::{evpn_attrs_to_proto, evpn_nlri_to_proto};
 use super::proto_ls;
 use super::proto_tunnel::tunnel_to_proto;
 use crate::bgp::rpki::vrp::RpkiValidation;
@@ -49,7 +50,9 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
         RouteKey::LinkState(nlri) => Some(proto::route::Key::LsNlri(Box::new(
             proto_ls::ls_nlri_to_proto(nlri),
         ))),
-        RouteKey::Evpn(_) => None,
+        RouteKey::Evpn(nlri) => Some(proto::route::Key::EvpnNlri(Box::new(evpn_nlri_to_proto(
+            nlri,
+        )))),
     };
 
     let proto_paths: Vec<ProtoPath> = route
@@ -151,6 +154,7 @@ pub(super) fn route_to_proto(route: Route) -> ProtoRoute {
                 .as_ref()
                 .map(|encap| encap.tunnels.iter().map(tunnel_to_proto).collect())
                 .unwrap_or_default(),
+            evpn_attributes: path.attrs.evpn_attrs.as_deref().map(evpn_attrs_to_proto),
         })
         .collect();
 

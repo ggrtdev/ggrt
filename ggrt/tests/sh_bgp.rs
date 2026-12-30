@@ -18,12 +18,17 @@ pub use utils::*;
 use ggrt::conf::bgp::{Afi, Asn, Safi};
 use std::fs;
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 
 use ggrt::bgp::grpc::proto::{
-    add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, ExtendedCommunity,
-    LargeCommunity, Origin, SessionConfig,
+    add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, AfiSafiConfig,
+    ExtendedCommunity, LargeCommunity, Origin, SessionConfig,
 };
+use ggrt::bgp::wire::evpn_nlri::{
+    write_evpn_nlri_list, Esi, EvpnNlri, EvpnRoute, LabelField, MacAddr,
+};
+use ggrt::bgp::wire::rd::RouteDistinguisher;
 use ggrt::conf::fs::ConfigChange;
 use sh::{poll_until_ok, Ggrt};
 use tonic::Code;
@@ -242,6 +247,67 @@ async fn show_bgp_routes_encapsulation() {
             "communities: encap:19",
         ],
     );
+}
+
+#[tokio::test]
+async fn show_bgp_routes_evpn() {
+    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let mut peer = FakePeer::new("127.0.0.2:0", 65000).await;
+    ggrt.client
+        .add_peer(
+            "127.0.0.2".to_string(),
+            Some(SessionConfig {
+                port: Some(peer.port() as u32),
+                afi_safis: vec![AfiSafiConfig {
+                    afi: Afi::L2vpn as u32,
+                    safi: Safi::Evpn as u32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let mp_evpn = vec![1, 4, 0, Afi::L2vpn as u8, 0, Safi::Evpn as u8];
+    peer.accept_and_handshake(65000, Ipv4Addr::new(2, 2, 2, 2), Some(vec![mp_evpn]))
+        .await;
+
+    let rd: RouteDistinguisher = "65000:100".parse().unwrap();
+    let mac_ip = EvpnRoute::MacIp {
+        esi: Esi::default(),
+        ethernet_tag: 0,
+        mac: MacAddr([2, 0, 0, 0, 0, 1]),
+        ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        label1: LabelField(100),
+        label2: Some(LabelField(5000)),
+    };
+    let inclusive_multicast = EvpnRoute::InclusiveMulticast {
+        ethernet_tag: 0,
+        originator: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+    };
+    let routes = [mac_ip, inclusive_multicast].map(|route| EvpnNlri { rd, route });
+    let mp_reach = mp_reach(Afi::L2vpn, Safi::Evpn, &write_evpn_nlri_list(&routes));
+    let attrs: [&[u8]; 3] = [&attr_origin_igp(), &attr_as_path_empty(), &mp_reach];
+    peer.send_raw(&build_raw_update(&[], &attrs, &[], None))
+        .await;
+
+    let args = ["show", "bgp", "routes", "l2vpn", "evpn"];
+    poll_until(
+        || async { ggrt.ggsh_cmd(&args).contains("Total routes: 2") },
+        "Timeout waiting for the EVPN routes",
+    )
+    .await;
+    assert_all_modes(
+        &ggrt,
+        &args.join(" "),
+        &[
+            "mac-ip(2)  rd 65000:100  tag 0  mac 02:00:00:00:00:01  ip 192.168.1.1",
+            "evpn: vni 100  l3-vni 5000",
+            "inclusive-multicast(3)  rd 65000:100  tag 0  originator 10.0.0.1",
+        ],
+    );
+    // Only the type 2 route has fields outside its key.
+    assert_eq!(ggrt.ggsh_cmd(&args).matches("evpn:").count(), 1);
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@
 #[allow(clippy::result_large_err)]
 pub mod client;
 pub mod proto_comm;
+mod proto_evpn;
 pub(crate) mod proto_ls;
 mod proto_peer;
 mod proto_policy;

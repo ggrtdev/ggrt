@@ -17,7 +17,7 @@
 mod utils;
 pub use utils::*;
 
-use ggrt::bgp::grpc::proto::{AdminState, BgpState, Origin, SessionConfig};
+use ggrt::bgp::grpc::proto::{AdminState, BgpState, Route, SessionConfig};
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use std::net::Ipv4Addr;
 
@@ -126,6 +126,25 @@ async fn test_remove_peer_four_node_mesh() {
     )
     .await;
 
+    let path_via = |server: &TestServer| PathParams {
+        as_path: vec![as_sequence(vec![server.asn.get(), 65004])],
+        ..PathParams::from_peer(server)
+    };
+
+    // Server1 also has the paths via Server2 and Server3
+    poll_rib_addpath(&[(
+        &server1,
+        vec![Route {
+            paths: vec![
+                build_path(PathParams::from_peer(&server4)),
+                build_path(path_via(&server2)),
+                build_path(path_via(&server3)),
+            ],
+            ..expected_route("10.4.0.0/24", PathParams::from_peer(&server4))
+        }],
+    )])
+    .await;
+
     // Remove Server4's peer from Server1 via API call
     server1
         .client
@@ -134,25 +153,14 @@ async fn test_remove_peer_four_node_mesh() {
         .expect("Failed to remove peer");
 
     // Verify all servers still have the route
-    // Server1 now learns via server2 (deterministically chosen due to lower peer IP)
+    // Server1 now uses the path via Server2, which has the lower BGP ID
     // Server2 and Server3 still learn directly from Server4
-    // eBGP: NEXT_HOP rewritten to router IDs
     // Use longer timeout for re-convergence after peer removal
     poll_rib_with_timeout(
         &[
             (
                 &server1,
-                vec![expected_route(
-                    "10.4.0.0/24",
-                    PathParams {
-                        as_path: vec![as_sequence(vec![65002, 65004])],
-                        next_hop: server2.addr.to_string(), // eBGP: NEXT_HOP rewritten to sender's local address
-                        peer_addr: server2.addr.to_string(),
-                        origin: Some(Origin::Igp),
-                        local_pref: Some(100),
-                        ..Default::default()
-                    },
-                )], // Via server2 (127.0.0.2 < 127.0.0.3)
+                vec![expected_route("10.4.0.0/24", path_via(&server2))],
             ),
             (
                 &server2,

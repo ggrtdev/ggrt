@@ -20,6 +20,7 @@ use crate::bgp::wire::msg::MessageFormat;
 use crate::bgp::wire::msg_update::UpdateMessage;
 use crate::bgp::wire::msg_update_types::Nlri;
 use crate::bgp::wire::msg_update_types::PathId;
+use crate::bgp::wire::rd::RouteDistinguisher;
 use crate::conf::bgp::Asn;
 use crate::net::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr};
@@ -42,6 +43,15 @@ impl RouteKey {
             RouteKey::Prefix(IpNetwork::V6(_)) => AfiSafi::new(Afi::Ipv6, Safi::Unicast),
             RouteKey::LinkState(nlri) => AfiSafi::new(Afi::LinkState, nlri.safi()),
             RouteKey::Evpn(_) => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
+        }
+    }
+
+    /// Route Distinguisher of an EVPN or BGP-LS-VPN route.
+    pub fn rd(&self) -> Option<RouteDistinguisher> {
+        match self {
+            RouteKey::Prefix(_) => None,
+            RouteKey::LinkState(nlri) => nlri.route_distinguisher,
+            RouteKey::Evpn(nlri) => Some(nlri.rd),
         }
     }
 }

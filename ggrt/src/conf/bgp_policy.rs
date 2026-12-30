@@ -298,6 +298,15 @@ pub struct ConditionsConfig {
     #[serde(default)]
     pub ls_node_router_id: Option<String>,
 
+    /// Of an EVPN or BGP-LS-VPN route, e.g. `65000:100`.
+    #[serde(default)]
+    pub route_distinguisher: Option<String>,
+    /// EVPN route type name, e.g. `mac-ip`.
+    #[serde(default)]
+    pub evpn_route_type: Option<String>,
+    #[serde(default)]
+    pub evpn_vni: Option<u32>,
+
     /// Has a tunnel: the attribute or an Encapsulation extended community.
     #[serde(default)]
     pub match_tunnel_encap: Option<bool>,
@@ -508,6 +517,9 @@ fn apply_match_clause(
         MatchClause::LsInstanceId(v) => conditions.ls_instance_id = Some(*v),
         MatchClause::LsNodeAs(v) => conditions.ls_node_as = Some(*v),
         MatchClause::LsNodeRouterId(s) => conditions.ls_node_router_id = Some(s.clone()),
+        MatchClause::RouteDistinguisher(rd) => conditions.route_distinguisher = Some(rd.clone()),
+        MatchClause::EvpnRouteType(name) => conditions.evpn_route_type = Some(name.clone()),
+        MatchClause::EvpnVni(vni) => conditions.evpn_vni = Some(*vni),
         MatchClause::TunnelEncap => conditions.match_tunnel_encap = Some(true),
         MatchClause::TunnelType(s) => conditions.match_tunnel_type = Some(s.clone()),
         MatchClause::TunnelColor(v) => conditions.match_tunnel_color = Some(*v),
@@ -694,6 +706,9 @@ fn shorthand_for(stmt: &StatementConfig) -> Option<PolicyRule> {
         || conds.ls_instance_id.is_some()
         || conds.ls_node_as.is_some()
         || conds.ls_node_router_id.is_some()
+        || conds.route_distinguisher.is_some()
+        || conds.evpn_route_type.is_some()
+        || conds.evpn_vni.is_some()
         || conds.match_tunnel_encap.is_some()
         || conds.match_tunnel_type.is_some()
         || conds.match_tunnel_color.is_some();
@@ -770,6 +785,15 @@ fn statement_config_to_block(stmt: &StatementConfig) -> Result<StatementBlock, S
     }
     if let Some(s) = &conds.ls_node_router_id {
         matches.push(MatchClause::LsNodeRouterId(s.clone()));
+    }
+    if let Some(rd) = &conds.route_distinguisher {
+        matches.push(MatchClause::RouteDistinguisher(rd.clone()));
+    }
+    if let Some(name) = &conds.evpn_route_type {
+        matches.push(MatchClause::EvpnRouteType(name.clone()));
+    }
+    if let Some(vni) = conds.evpn_vni {
+        matches.push(MatchClause::EvpnVni(vni));
     }
     if conds.match_tunnel_encap == Some(true) {
         matches.push(MatchClause::TunnelEncap);
@@ -1457,6 +1481,9 @@ service bgp {
                     ls_instance_id: Some(7),
                     ls_node_as: Some(65001),
                     ls_node_router_id: Some("1.1.1.1".to_string()),
+                    route_distinguisher: Some("65000:100".to_string()),
+                    evpn_route_type: Some("mac-ip".to_string()),
+                    evpn_vni: Some(5000),
                     match_tunnel_encap: Some(true),
                     match_tunnel_type: Some("ip-in-ip".to_string()),
                     match_tunnel_color: Some(10),
@@ -1522,6 +1549,9 @@ service bgp {
         assert_eq!(conds.ls_instance_id, Some(7));
         assert_eq!(conds.ls_node_as, Some(65001));
         assert_eq!(conds.ls_node_router_id.as_deref(), Some("1.1.1.1"));
+        assert_eq!(conds.route_distinguisher.as_deref(), Some("65000:100"));
+        assert_eq!(conds.evpn_route_type.as_deref(), Some("mac-ip"));
+        assert_eq!(conds.evpn_vni, Some(5000));
         assert_eq!(conds.match_tunnel_encap, Some(true));
         assert_eq!(conds.match_tunnel_type.as_deref(), Some("ip-in-ip"));
         assert_eq!(conds.match_tunnel_color, Some(10));

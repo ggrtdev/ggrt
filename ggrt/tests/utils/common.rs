@@ -20,10 +20,10 @@ use ggrt::bgp::grpc::proto::bgp_service_server::BgpServiceServer;
 use ggrt::bgp::grpc::proto::{
     add_route_request, defined_set_config, route, ActionsConfig, AddIpRouteRequest,
     AddLsRouteRequest, AddRouteRequest, AdminState, AfiSafiConfig, Aggregator, AsPathSegment,
-    AsPathSegmentType, BgpState, ConditionsConfig, DefinedSetConfig, ExtendedCommunity,
-    GracefulRestartConfig, LargeCommunity, ListRoutesRequest, LsAttribute, LsNlri, Origin, Path,
-    Peer, PeerStatistics, PrefixMatch, PrefixSetData, RibType, Route, SessionConfig,
-    StatementConfig, UnknownAttribute,
+    AsPathSegmentType, BgpState, ConditionsConfig, DefinedSetConfig, EvpnAttributes,
+    ExtendedCommunity, GracefulRestartConfig, LargeCommunity, ListRoutesRequest, LsAttribute,
+    LsNlri, Origin, Path, Peer, PeerStatistics, PrefixMatch, PrefixSetData, RibType, Route,
+    SessionConfig, StatementConfig, UnknownAttribute,
 };
 use ggrt::bgp::grpc::proto_comm::{internal_to_proto_large_comm, u64_to_proto_extcomm};
 use ggrt::bgp::grpc::{BgpClient, BgpGrpcService};
@@ -75,11 +75,12 @@ pub fn route_prefix(route: &Route) -> &str {
     }
 }
 
-/// Returns a hashable string key for any route (IP prefix or LS NLRI debug repr).
+/// Returns a hashable string key for any route (IP prefix, or NLRI debug repr).
 fn route_key_string(route: &Route) -> String {
     match &route.key {
         Some(route::Key::Prefix(p)) => p.clone(),
         Some(route::Key::LsNlri(n)) => format!("ls:{:?}", n),
+        Some(route::Key::EvpnNlri(nlri)) => format!("evpn:{:?}", nlri),
         None => "none".to_string(),
     }
 }
@@ -297,6 +298,8 @@ pub struct PathParams {
     pub ls_attribute: Option<LsAttribute>,
     /// RFC 2545: link-local IPv6 next-hop
     pub link_local_next_hop: Option<String>,
+    /// EVPN fields outside the route key
+    pub evpn_attributes: Option<EvpnAttributes>,
 }
 
 impl PathParams {
@@ -378,6 +381,7 @@ pub fn build_path(params: PathParams) -> Path {
         ls_attribute: params.ls_attribute,
         link_local_next_hop: params.link_local_next_hop,
         tunnel_encap: vec![],
+        evpn_attributes: params.evpn_attributes,
     }
 }
 

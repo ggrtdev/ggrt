@@ -21,8 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
-        // Box large oneof variants: LsNlri vs String.
+        // Box large oneof variants: LsNlri and EvpnNlri vs String.
         .boxed(".ggrt.bgp.Route.key.ls_nlri")
+        .boxed(".ggrt.bgp.Route.key.evpn_nlri")
         .boxed(".ggrt.bgp.RemoveRouteRequest.key.ls_nlri")
         .boxed(".ggrt.bgp.AddRouteRequest.route.ls")
         .boxed(".ggrt.bgp.AddRouteRequest.route.ip")

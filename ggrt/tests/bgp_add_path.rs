@@ -43,6 +43,7 @@ fn addpath_config() -> SessionConfig {
 ///
 /// S1 and S2 originate routes. S3 collects and forwards to S4 (ADD-PATH) and S5 (normal).
 /// When hub_asn == addpath_peer_asn, S3->S4 is iBGP; otherwise eBGP.
+/// S3 has no prefer-current-path, so its best path doesn't depend on arrival order.
 /// Returns (s1, s2, s3, s4, s5) with all sessions Established.
 async fn setup_addpath_topology(
     hub_asn: u32,
@@ -50,7 +51,9 @@ async fn setup_addpath_topology(
 ) -> (TestServer, TestServer, TestServer, TestServer, TestServer) {
     let server1 = start_test_server(test_config(65001, 1)).await;
     let server2 = start_test_server(test_config(65002, 2)).await;
-    let server3 = start_test_server(test_config(hub_asn, 3)).await;
+    let mut config = test_config(hub_asn, 3);
+    config.prefer_current_path.ebgp = false;
+    let server3 = start_test_server(config).await;
     let server4 = start_test_server(test_config(addpath_peer_asn, 4)).await;
     let server5 = start_test_server(test_config(65005, 5)).await;
 

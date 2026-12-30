@@ -122,18 +122,63 @@ Each kind of `match` clause can appear once per statement. To require several co
 | `match tunnel-encap` | Route has a tunnel (Tunnel Encapsulation attribute or Encapsulation extended community). |
 | `match tunnel-type <type>` | Route has a tunnel of this type: `ip-in-ip`, `vxlan`, `nvgre`, `gre`, `mpls-in-gre`, `l2tpv3` or `mpls-in-udp`. |
 | `match tunnel-color <N>` | Route has a tunnel with this color. |
-| `match afi-safi <afi-safi>` | |
+| `match afi-safi <afi-safi>` | `ipv4-unicast`, `ipv6-unicast`, `bgp-ls` or `l2vpn-evpn`. |
 | `match ls-nlri-type <type>` | BGP-LS NLRI type. |
 | `match ls-protocol-id <id>` | |
 | `match ls-instance-id <N>` | |
 | `match ls-node-as <ASN>` | |
 | `match ls-node-router-id <addr>` | |
+| `match route-distinguisher <RD>` | Route Distinguisher of an EVPN or BGP-LS-VPN route: `65000:100`, `192.0.2.1:100` or `4200000000:100`. Write any other as `0x` and 16 hex digits, also one of type 2 with an AS below 65536. ggsh shows the Route Distinguisher of EVPN routes in the same form. |
+| `match evpn-route-type <type>` | EVPN route type, see [EVPN Routes](#evpn-routes). |
+| `match evpn-vni <N>` | EVPN route with this VNI, see [EVPN Routes](#evpn-routes). |
 
 The `any` / `all` / `invert` modifier on set matches:
 
 - `any` (default) - at least one element matches.
 - `all` - every element matches.
 - `invert` - no element matches.
+
+### EVPN Routes
+
+| `evpn-route-type` | Route type | Has a VNI |
+|---|---|---|
+| `ethernet-ad` | 1 | yes |
+| `mac-ip` | 2 | yes, and also an L3 VNI if the route has one |
+| `inclusive-multicast` | 3 | no |
+| `ethernet-segment` | 4 | no |
+| `ip-prefix` | 5 | yes |
+
+For example, this accepts the routes of VNI 100, and what a VTEP needs to send broadcast
+traffic to it:
+
+```
+policy vni-100 {
+  statement macs {
+    match evpn-vni 100
+    accept
+  }
+  statement flooding {
+    match evpn-route-type inclusive-multicast
+    match route-distinguisher 65000:100
+    accept
+  }
+  default reject
+}
+```
+
+- `match evpn-vni` never matches a type 3 route, because its VNI isn't in the route but in
+  the PMSI Tunnel attribute, which we don't read. Match its Route Distinguisher or Route
+  Target instead.
+- `match evpn-vni` compares the whole 24-bit label field, also if the route doesn't say that
+  it uses VXLAN. We remove the Encapsulation community, which says so, by
+  [default](tunnel-encapsulation.md#filtering). To match only routes that say so, add
+  `match tunnel-type vxlan`, and set `tunnel-encap-accept true` on the peer.
+- An MPLS label is only the first 20 bits of the field, so `match evpn-vni 100` doesn't match
+  MPLS label 100. It can match another MPLS route by chance: label 100 with the
+  bottom-of-stack bit set is 1601 as a 24-bit number, so `match evpn-vni 1601` matches it.
+  Add `match tunnel-type vxlan` to rule that out.
+- `match prefix` and `match prefix-set` match only IPv4 and IPv6 routes, not the prefix of a
+  type 5 route.
 
 ### Set Clauses
 
