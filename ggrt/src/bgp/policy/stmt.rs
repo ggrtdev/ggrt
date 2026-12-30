@@ -676,7 +676,7 @@ impl Condition {
             Condition::Community(comm) => path.comms().contains(comm),
             Condition::CommunitySet(set, match_opt) => match match_opt {
                 MatchOptionConfig::Any => path.comms().iter().any(|c| set.communities.contains(c)),
-                MatchOptionConfig::All => path.comms().iter().all(|c| set.communities.contains(c)),
+                MatchOptionConfig::All => set.communities.iter().all(|c| path.comms().contains(c)),
                 MatchOptionConfig::Invert => {
                     !path.comms().iter().any(|c| set.communities.contains(c))
                 }
@@ -686,10 +686,10 @@ impl Condition {
                     .ext_comms()
                     .iter()
                     .any(|ec| set.ext_communities.contains(ec)),
-                MatchOptionConfig::All => path
-                    .ext_comms()
+                MatchOptionConfig::All => set
+                    .ext_communities
                     .iter()
-                    .all(|ec| set.ext_communities.contains(ec)),
+                    .all(|ec| path.ext_comms().contains(ec)),
                 MatchOptionConfig::Invert => !path
                     .ext_comms()
                     .iter()
@@ -700,10 +700,10 @@ impl Condition {
                     .large_comms()
                     .iter()
                     .any(|lc| set.large_communities.contains(lc)),
-                MatchOptionConfig::All => path
-                    .large_comms()
+                MatchOptionConfig::All => set
+                    .large_communities
                     .iter()
-                    .all(|lc| set.large_communities.contains(lc)),
+                    .all(|lc| path.large_comms().contains(lc)),
                 MatchOptionConfig::Invert => !path
                     .large_comms()
                     .iter()
@@ -1192,6 +1192,7 @@ mod tests {
     use crate::bgp::table::RouteSource;
     use crate::bgp::test_helpers::ebgp_source;
     use crate::bgp::wire::comm_ext::{from_encapsulation, from_two_octet_as, SUBTYPE_ROUTE_TARGET};
+    use crate::bgp::wire::comm_large::LargeCommunity;
     use crate::bgp::wire::evpn_nlri::{Esi, EvpnNlri, EvpnRoute, MacAddr};
     use crate::bgp::wire::ls_nlri::{
         LsDescriptors, LsNlri, LsNlriBody, LsNlriType, NodeDescriptor,
@@ -2225,6 +2226,55 @@ mod tests {
             };
             let err = build_statement(&config, &defined_sets).unwrap_err();
             assert!(err.contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_community_sets_match_all() {
+        let lc1 = LargeCommunity::new(65000, 1, 1);
+        let lc2 = LargeCommunity::new(65000, 1, 2);
+        let lc3 = LargeCommunity::new(65000, 1, 3);
+        let comm_set = Arc::new(CommunitySet {
+            name: "c".to_string(),
+            communities: vec![Community(1), Community(2)],
+        });
+        let ext_set = Arc::new(ExtCommunitySet {
+            name: "e".to_string(),
+            ext_communities: vec![1, 2],
+        });
+        let large_set = Arc::new(LargeCommunitySet {
+            name: "l".to_string(),
+            large_communities: vec![lc1, lc2],
+        });
+
+        // The route must carry every member of the set; extra ones don't matter.
+        let cases: Vec<(&str, usize, PolicyResult)> = vec![
+            ("none", 0, PolicyResult::Continue),
+            ("some members", 1, PolicyResult::Continue),
+            ("all members", 2, PolicyResult::Reject),
+            ("all members plus other", 3, PolicyResult::Reject),
+        ];
+        for (name, count, expected) in cases {
+            let conditions = [
+                Condition::CommunitySet(comm_set.clone(), MatchOptionConfig::All),
+                Condition::ExtCommunitySet(ext_set.clone(), MatchOptionConfig::All),
+                Condition::LargeCommunitySet(large_set.clone(), MatchOptionConfig::All),
+            ];
+            for condition in conditions {
+                let kind = format!("{condition:?}");
+                let mut path = create_path(RouteSource::Local);
+                path.update_attrs(|attrs| {
+                    attrs.communities = [Community(1), Community(2), Community(3)][..count].into();
+                    attrs.extended_communities = [1, 2, 3][..count].into();
+                    attrs.large_communities = [lc1, lc2, lc3][..count].into();
+                });
+                let stmt = Statement::new().when(condition).reject();
+                assert_eq!(
+                    stmt.apply(&test_prefix_key(), &mut path),
+                    expected,
+                    "{name}: {kind}"
+                );
+            }
         }
     }
 }
