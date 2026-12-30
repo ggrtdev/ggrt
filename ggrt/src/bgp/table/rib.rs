@@ -22,7 +22,7 @@ use crate::bgp::table::{
     rank_paths, AcceptedPath, Path, PathAttrs, PendingRoute, PerFamily, RouteKey, RoutePath,
     RouteSource, RouteTable, TieBreak, DEFAULT_LOCAL_PREF,
 };
-use crate::bgp::wire::mp::{Afi, AfiSafi};
+use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_update_types::{NextHopAddr, PathId};
 use crate::conf::bgp::PreferCurrentPathConfig;
 use crate::net::IpNetwork;
@@ -248,7 +248,8 @@ impl PeerKeys {
         PerFamily {
             ipv4_unicast: self.ipv4_unicast.len(),
             ipv6_unicast: self.ipv6_unicast.len(),
-            link_state: self.link_state.len(),
+            ls: self.ls.len(),
+            ls_vpn: self.ls_vpn.len(),
             l2vpn_evpn: self.l2vpn_evpn.len(),
         }
     }
@@ -676,6 +677,17 @@ impl<A: PathIdAllocator> Rib<A> {
         }
     }
 
+    /// Loc-RIB route count of BGP-LS and BGP-LS-VPN together.
+    fn loc_ls_count(&self) -> usize {
+        [Safi::LinkState, Safi::LinkStateVpn]
+            .into_iter()
+            .map(|safi| {
+                let family = AfiSafi::new(Afi::LinkState, safi);
+                self.loc().routes(Some(family)).count()
+            })
+            .sum()
+    }
+
     /// Insert or update an accepted path. `current_best` is the best path
     /// before the change. Returns false if the Loc-RIB is at its BGP-LS limit.
     fn upsert_path(
@@ -684,13 +696,9 @@ impl<A: PathIdAllocator> Rib<A> {
         path: AcceptedPath,
         current_best: Option<&Arc<Path>>,
     ) -> bool {
-        if let RouteKey::LinkState(nlri) = key {
+        if let RouteKey::LinkState(_) = key {
             let limit = self.config.max_ls_entries as usize;
-            let family = AfiSafi::new(Afi::LinkState, nlri.safi());
-            if limit > 0
-                && !self.loc().contains_key(key)
-                && self.loc().routes(Some(family)).count() >= limit
-            {
+            if limit > 0 && !self.loc().contains_key(key) && self.loc_ls_count() >= limit {
                 return false;
             }
         }
