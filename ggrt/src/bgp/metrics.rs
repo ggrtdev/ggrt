@@ -28,11 +28,11 @@ pub const CONNECT_RETRY_COUNT: &str = "ConnectRetryCount";
 /// is starting. Dimension Direction: Dialed | Accepted.
 pub const TCP_CONNECTION_COUNT: &str = "TcpConnectionCount";
 // Connection collision handling (RFC 4271 6.8), one metric per event:
-/// Inbound connection held as the collision candidate.
+/// Second connection held as the collision candidate.
 pub const COLLISION_DETECTED_COUNT: &str = "CollisionDetectedCount";
-/// Resolution: the connection we dialed won; candidate dropped.
+/// Resolution: the connection we dialed won; the accepted one closed.
 pub const COLLISION_DIALED_WINS_COUNT: &str = "CollisionDialedWinsCount";
-/// Resolution: the accepted connection won; dialed connection closed.
+/// Resolution: the accepted connection won; the one we dialed closed.
 pub const COLLISION_ACCEPTED_WINS_COUNT: &str = "CollisionAcceptedWinsCount";
 /// A held candidate was dropped without resolving (closed, sent junk before
 /// OPEN, or replaced by a newer connection).

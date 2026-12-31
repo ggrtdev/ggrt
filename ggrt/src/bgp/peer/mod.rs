@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use crate::bgp::metrics;
 use crate::telemetry::{MetricRecord, Unit, Value};
 use collision::PendingConn;
+use state_connect::Dial;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -301,6 +302,8 @@ pub struct Peer {
     conn_pending: Option<PendingConn>,
     /// True if `conn` was initiated by us (dialed), false if accepted.
     conn_dialed: bool,
+    /// Our dial in flight.
+    dial: Option<Dial>,
     peer_op_rx: mpsc::UnboundedReceiver<PeerOp>,
     peer_event_tx: PeerEventSender,
     /// Local router configuration
@@ -367,6 +370,7 @@ impl Peer {
             conn: None,
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: None,
             bgp_id: None,
             session_type: None,
@@ -506,6 +510,7 @@ impl Peer {
         self.conn = None;
         self.conn_pending = None;
         self.conn_dialed = false;
+        self.dial = None;
         self.established_at = None;
         // MRAI state belongs to the session (RFC 4271 Section 8.2.2).
         self.send_queue.clear();
@@ -637,6 +642,9 @@ impl Peer {
                             self.process_delay_open(open).await;
                         }
                         BgpMessage::Notification(notif) => {
+                            if self.on_conn_lost().await {
+                                return;
+                            }
                             self.handle_notification_received(&notif).await;
                         }
                         // The FSM goes to Idle on these (RFC 4271 Section 8.2.2, Events
@@ -658,11 +666,17 @@ impl Peer {
                 }
             },
             Some(Err(e)) => {
-                if self.on_conn_lost().await {
-                    return;
-                }
                 // Header validation error from read task
                 debug!(peer_ip = %self.addr, error = %e, "connection error while waiting for DelayOpen");
+                if self.can_take_over() {
+                    if self.config.send_notification_without_open {
+                        if let Some(notif) = NotificationMessage::from_parser_error(&e) {
+                            let _ = self.send_notification(notif);
+                        }
+                    }
+                    self.on_conn_lost().await;
+                    return;
+                }
                 let event = Self::parse_error_to_fsm_event(&e);
                 self.try_process_event(&event).await;
             }
@@ -747,6 +761,7 @@ pub mod test_helpers {
             conn: Some(PeerConn::new(tcp_tx, tcp_rx)),
             conn_pending: None,
             conn_dialed: false,
+            dial: None,
             asn: Asn::new(65001),
             bgp_id: Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
             session_type: Some(SessionType::Ebgp),
