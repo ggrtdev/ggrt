@@ -70,7 +70,8 @@ static MALLOC_CONF: MallocConf =
 const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
-/// or SIGINT. With `need_bgp`, a config without `service bgp` is an error.
+/// or SIGINT. SIGHUP is ignored. With `need_bgp`, a config without
+/// `service bgp` is an error.
 pub fn run(config: PathBuf, grpc_socket: PathBuf, need_bgp: bool) -> Result<(), Box<dyn Error>> {
     let krib_body = read_krib_config(&config)?;
     let has_bgp = need_bgp
@@ -161,6 +162,8 @@ async fn serve(
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    let sighup = signal(SignalKind::hangup())?;
+    tokio::spawn(ignore_sighup(sighup));
 
     // Before BGP starts, so that a bad path fails before any session is up.
     let socket = bind_grpc_socket(&grpc_socket)?;
@@ -303,6 +306,13 @@ async fn wait_for_signal(sigterm: &mut Signal, sigint: &mut Signal) {
     tokio::select! {
         _ = sigterm.recv() => info!("received SIGTERM; shutting down"),
         _ = sigint.recv() => info!("received SIGINT; shutting down"),
+    }
+}
+
+/// Keeps SIGHUP from ending the daemon, e.g. when its terminal closes.
+async fn ignore_sighup(mut sighup: Signal) {
+    while sighup.recv().await.is_some() {
+        info!("received SIGHUP; ignoring it");
     }
 }
 
