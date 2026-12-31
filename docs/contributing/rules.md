@@ -42,6 +42,10 @@ write tests is in [Testing](testing.md).
     its session.
   - An `Event` is a fact: "this happened". `RpkiEvent::VrpUpdate` says that the
     VRPs changed.
+- A const that holds a time ends in its unit: `CONN_ACCEPT_RETRY_DELAY_MS`, not
+  `CONN_ACCEPT_RETRY_DELAY`.
+- A name is not ambiguous, within reason: `CONN_ACCEPT_RETRY_DELAY_MS`, not
+  `ACCEPT_RETRY_DELAY_MS`.
 - Name channel ends after the message: `peer_op_tx`, not `peer_tx`.
 - Don't repeat the directory in a file name: `bgp/wire/ls.rs`, not
   `bgp/wire/bgpls.rs`.

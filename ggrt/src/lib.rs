@@ -43,6 +43,7 @@ pub mod bgp;
 #[cfg(feature = "krib")]
 mod channel;
 pub mod conf;
+pub mod consts;
 #[cfg(feature = "krib")]
 pub mod krib;
 pub mod net;

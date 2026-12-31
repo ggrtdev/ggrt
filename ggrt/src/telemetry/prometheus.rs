@@ -16,6 +16,7 @@
 //! listener. Daemons supply a handler that returns the metric families for
 //! one scrape; identity labels (instance/job) are the scraper's job.
 
+use crate::consts::CONN_ACCEPT_RETRY_DELAY_MS;
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::future::Future;
@@ -126,9 +127,6 @@ pub struct ConnectionLimits {
 /// Time a connection past its max age gets to finish its request.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-/// Pause before accepting again after a failed accept.
-const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-
 /// Accept loop serving scrapes until the task is aborted. GET /metrics runs
 /// the handler: Some -> 200 with the rendered body, None -> 503. Any other
 /// request -> 404. Closes idle connections and caps open ones. Failed
@@ -155,7 +153,7 @@ where
                     failing = true;
                     warn!(error = %e, "failed to accept Prometheus scrape; retrying");
                 }
-                sleep(ACCEPT_RETRY).await;
+                sleep(CONN_ACCEPT_RETRY_DELAY_MS).await;
                 continue;
             }
         };
