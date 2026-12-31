@@ -27,7 +27,14 @@ use ggrt::bgp::wire::msg::BgpMessage;
 use ggrt::bgp::wire::msg_notification::{BgpError, OpenMessageError};
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code};
 use ggrt::bgp::wire::msg_update_types::AS_TRANS;
-use ggrt::conf::bgp::{Asn, RestartTime};
+use ggrt::conf::bgp::{
+    Asn, GracefulRestartConfig as ConfGracefulRestartConfig, PeerConfig as ConfPeerConfig,
+    RestartTime,
+};
+use ggrt::krib::{
+    Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute, MemoryKernel,
+    Weight,
+};
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::fs;
@@ -1875,6 +1882,78 @@ async fn test_eor_sent_for_each_session_family() {
         drop(peer.stream.take());
         poll_peer_not_established(&server, "127.0.0.1").await;
     }
+}
+
+/// After a restart, a peer that has graceful restart but is configured without
+/// it gets our routes and End-of-RIB as soon as its session is up, also if it
+/// never sends End-of-RIB.
+#[tokio::test]
+async fn test_restart_with_graceful_restart_disabled_for_peer() {
+    // Our route from before the restart, which makes us defer route selection.
+    let old_prefix: IpNetwork = "10.9.0.0/24".parse().unwrap();
+    let old_route = KernelRoute {
+        prefix: old_prefix,
+        nhs: KernelNextHops::Inline(vec![KernelNextHop {
+            gateway: Gateway {
+                addr: "192.0.2.9".parse().unwrap(),
+                ifindex: InterfaceIndex::new(1).unwrap(),
+                onlink: false,
+            },
+            weight: Weight::ONE,
+        }]),
+    };
+    let mut kernel = MemoryKernel::new();
+    assert_eq!(kernel.add_routes(20, &[old_route]).await, vec![Ok(())]);
+
+    let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+    config
+        .insert_peer(ConfPeerConfig {
+            addr: Some("127.0.0.1".parse().unwrap()),
+            passive_mode: true,
+            graceful_restart: ConfGracefulRestartConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let server = start_test_server_with_krib(config, kernel.clone()).await;
+    announce_route(
+        &server,
+        RouteParams::Ip(Box::new(IpRouteParams {
+            prefix: "10.0.0.0/24".to_string(),
+            next_hop: "1.1.1.1".to_string(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert!(kernel.routes().contains_key(&old_prefix), "not deferred");
+
+    let mut peer = FakePeer::connect_and_handshake(
+        None,
+        &server,
+        65001,
+        Ipv4Addr::new(2, 2, 2, 2),
+        Some(vec![
+            build_multiprotocol_capability_ipv4_unicast(),
+            build_gr_capability(120, false),
+        ]),
+    )
+    .await;
+    let update = peer.read_update().await;
+    assert_eq!(update.nlri_prefixes(), ["10.0.0.0/24".parse().unwrap()]);
+    let BgpMessage::Update(eor) = peer.read_message().await else {
+        panic!("expected End-of-RIB");
+    };
+    assert_eq!(
+        eor.eor_afi_safi(),
+        Some(AfiSafi::new(mp::Afi::Ipv4, mp::Safi::Unicast))
+    );
+    poll_until(
+        || async { !kernel.routes().contains_key(&old_prefix) },
+        "old route not removed after route selection",
+    )
+    .await;
 }
 
 /// RFC 4724 Section 4.2: stale routes are removed from Loc-RIB and Adj-RIB-In
