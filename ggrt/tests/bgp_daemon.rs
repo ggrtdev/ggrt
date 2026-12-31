@@ -21,6 +21,7 @@ use ggrt::bgp::grpc::BgpClient;
 use ggrt::conf::testutil::TempDir;
 #[cfg(target_os = "linux")]
 use ggrt::krib::grpc::proto::{krib_service_client::KribServiceClient, ListNextHopsRequest};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -114,12 +115,19 @@ async fn test_daemon_survives_fd_exhaustion() {
         "gRPC accept error never logged",
     )
     .await;
-    let mut bgp_conn = TcpStream::connect(("127.0.0.1", bgp_port)).await.unwrap();
+    // The daemon can still close an earlier gRPC client, and accept a BGP
+    // connection with its descriptor. Dial until one has to wait.
+    let waiting_conn = RefCell::new(None);
     poll_until(
-        logged("failed to accept BGP connection"),
+        || async {
+            let conn = TcpStream::connect(("127.0.0.1", bgp_port)).await.unwrap();
+            waiting_conn.replace(Some(conn));
+            logged("failed to accept BGP connection")().await
+        },
         "BGP accept error never logged",
     )
     .await;
+    let mut bgp_conn = waiting_conn.take().unwrap();
 
     // No gRPC request here: one would wake the server loop.
     drop(clients);
