@@ -56,6 +56,9 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
+                        Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
+                            self.deferred_afi_safis = afi_safis;
+                        }
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer
@@ -113,6 +116,9 @@ impl Peer {
                             return false;
                         }
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
+                        Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
+                            self.deferred_afi_safis = afi_safis;
+                        }
                         Some(PeerOp::ManualStop) => {
                             debug!(peer_ip = %self.addr, "ManualStop received");
                             // Re-enter Idle without the IdleHoldTimer

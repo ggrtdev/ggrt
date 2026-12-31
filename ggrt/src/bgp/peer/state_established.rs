@@ -312,6 +312,9 @@ impl Peer {
                             return false;
                         }
                         PeerOp::SetConfig(config) => self.config = *config,
+                        PeerOp::SetDeferredAfiSafis(afi_safis) => {
+                            self.deferred_afi_safis = afi_safis;
+                        }
                         PeerOp::ManualStop => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
                             self.try_process_event(&FsmEvent::ManualStop).await;

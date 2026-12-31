@@ -42,6 +42,8 @@ write tests is in [Testing](testing.md).
     its session.
   - An `Event` is a fact: "this happened". `RpkiEvent::VrpUpdate` says that the
     VRPs changed.
+  - A message says what it carries: `PeerOp::SetDeferredAfiSafis`, not
+    `PeerOp::SetDeferred`.
 - A const that holds a time ends in its unit: `CONN_ACCEPT_RETRY_DELAY_MS`, not
   `CONN_ACCEPT_RETRY_DELAY`.
 - A name is not ambiguous, within reason: `CONN_ACCEPT_RETRY_DELAY_MS`, not
@@ -87,6 +89,8 @@ For gRPC calls and the internal requests behind them:
   itself, not the one case you added it for. Write
   `// s4: router_id=1.1.1.1, peers only with s3`, not
   `// s4: router_id=1.1.1.1 like s1, peers only with s3, for the peer_addr case`.
+- Never mention other implementations, in code or in docs, with or without their
+  name. Don't write `some implementations do X`. Say what we do and why.
 - Don't refer to ggrt in the third person (`ggrt sends ...`). Write
   `we send ...`.
 
@@ -119,7 +123,7 @@ In comments and docs:
 - Say what happens, not only what doesn't. "We don't wait" leaves the reader
   asking what we do instead.
 - Document a design decision when we differ from what most implementations do:
-  what we chose and why, in a sentence or two. Don't name the others. Also
+  what we chose and why, in a sentence or two. Don't mention the others. Also
   document it when we go beyond what an RFC requires: we filter tunnel
   information on iBGP too, and RFC 9012 Section 11 requires that by default only
   on eBGP.

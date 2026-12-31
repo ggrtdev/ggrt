@@ -366,9 +366,24 @@ async fn read_restart_flags(peer: &mut FakePeer) -> (bool, bool) {
         .expect("no graceful restart capability")
 }
 
+/// Answers the server's OPEN from 127.0.0.2, with graceful restart.
+async fn finish_handshake(server: &TestServer, peer: &mut FakePeer) {
+    let options = RawOpenOptions {
+        capabilities: Some(vec![build_gr_capability(120, false)]),
+        ..Default::default()
+    };
+    let router_id = u32::from(Ipv4Addr::new(2, 2, 2, 2));
+    peer.send_raw(&build_raw_open(65002, 300, router_id, options))
+        .await;
+    peer.send_keepalive().await;
+    peer.read_keepalive().await;
+    poll_peer_established(server, "127.0.0.2").await;
+}
+
 /// RFC 4724 Section 4: the Forwarding State bit follows what the kernel kept.
+/// The Restart State bit stays set until our routes are selected.
 #[tokio::test]
-async fn test_forwarding_state_bit() {
+async fn test_restart_flags() {
     // Whether the kernel has a route from before the start.
     for has_leftover in [false, true] {
         let mut kernel = kernel_with_lo();
@@ -383,20 +398,16 @@ async fn test_forwarding_state_bit() {
         let server = start_test_server_with_installs(config, kernel.clone(), false).await;
 
         let mut peer = FakePeer::connect(Some("127.0.0.2"), &server).await;
-        assert_eq!(
-            read_restart_flags(&mut peer).await,
-            (has_leftover, has_leftover)
-        );
-        let options = RawOpenOptions {
-            capabilities: Some(vec![build_gr_capability(120, false)]),
-            ..Default::default()
-        };
-        let router_id = u32::from(Ipv4Addr::new(2, 2, 2, 2));
-        peer.send_raw(&build_raw_open(65002, 300, router_id, options))
-            .await;
-        peer.send_keepalive().await;
-        peer.read_keepalive().await;
-        poll_peer_established(&server, "127.0.0.2").await;
+        let first = read_restart_flags(&mut peer).await;
+        assert_eq!(first, (has_leftover, has_leftover));
+        finish_handshake(&server, &mut peer).await;
+
+        // The session drops while we still wait for End-of-RIB.
+        let mut peer = peer.connect_again(&server).await;
+        let second = read_restart_flags(&mut peer).await;
+        assert_eq!(second, (has_leftover, true));
+        finish_handshake(&server, &mut peer).await;
+
         // The peer has no routes, so the leftover goes once we stop waiting.
         peer.send_raw(&build_raw_update(&[], &[], &[], None)).await;
         poll_kernel(&kernel, HashMap::new()).await;

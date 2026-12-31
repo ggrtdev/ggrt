@@ -257,26 +257,33 @@ impl Peer {
     /// On the first session since we started, the peer may hold routes from
     /// before, so the kernel must have kept them over the restart. Later, it
     /// holds routes from this run, which are in the kernel if krib installs.
+    /// Until a family is selected, only those from before are.
     fn restart_flags(&self) -> RestartFlags {
+        let mut preservable_afi_safis = AfiSafiMask::NONE;
+        let mut preserved_afi_safis = AfiSafiMask::NONE;
         // The kernel keeps the routes that krib installs.
-        let preservable_afi_safis = if self.krib.installs_routes() {
-            AfiSafiMask::NONE
-                .with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast))
-                .with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast))
-        } else {
-            AfiSafiMask::NONE
-        };
-        if self.had_session() {
+        if self.krib.installs_routes() {
+            for afi in [Afi::Ipv4, Afi::Ipv6] {
+                let afi_safi = AfiSafi::new(afi, Safi::Unicast);
+                preservable_afi_safis = preservable_afi_safis.with(&afi_safi);
+                if !self.deferred_afi_safis.contains(&afi_safi)
+                    || self.preserved_afi_safis.contains(&afi_safi)
+                {
+                    preserved_afi_safis = preserved_afi_safis.with(&afi_safi);
+                }
+            }
+        }
+        if !self.had_session() {
             return RestartFlags {
-                restarting: false,
+                restarting: !self.preserved_afi_safis.is_empty(),
                 preservable_afi_safis,
-                preserved_afi_safis: preservable_afi_safis,
+                preserved_afi_safis: self.preserved_afi_safis,
             };
         }
         RestartFlags {
-            restarting: !self.preserved_afi_safis.is_empty(),
+            restarting: !self.deferred_afi_safis.is_empty(),
             preservable_afi_safis,
-            preserved_afi_safis: self.preserved_afi_safis,
+            preserved_afi_safis,
         }
     }
 
@@ -782,6 +789,7 @@ mod tests {
     };
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{AfiSafiConfig, LlgrConfig, StaleTime};
+    use crate::krib::{self, MemoryKernel, RouteInstall};
     use std::net::Ipv4Addr;
     use thin_vec::{thin_vec, ThinVec};
 
@@ -861,6 +869,43 @@ mod tests {
 
         // Check add_path capability (disabled by default)
         assert!(capabilities.add_path.is_none());
+    }
+
+    /// The flags when a peer comes back.
+    #[tokio::test]
+    async fn test_restart_flags_on_reconnect() {
+        let install = RouteInstall::On {
+            metric: 20,
+            retain_fib: false,
+        };
+        let mut peer = create_test_peer_with_state(BgpState::Idle).await;
+        peer.krib = krib::start(MemoryKernel::new(), install).await.unwrap();
+        peer.session_num = SessionNum(1);
+
+        let none = AfiSafiMask::NONE;
+        let ipv4 = none.with(&AfiSafi::new(Afi::Ipv4, Safi::Unicast));
+        let ipv6 = none.with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast));
+        let both = ipv4.with(&AfiSafi::new(Afi::Ipv6, Safi::Unicast));
+        // (preserved, not selected yet, Restart State, Forwarding State)
+        let cases = [
+            (none, none, false, both),
+            (both, none, false, both),
+            (ipv4, both, true, ipv4),
+            (ipv4, ipv6, true, ipv4),
+            (ipv6, ipv6, true, both),
+        ];
+        for (preserved, deferred, restarting, forwarding) in cases {
+            peer.preserved_afi_safis = preserved;
+            peer.deferred_afi_safis = deferred;
+            let flags = peer.restart_flags();
+            assert_eq!(
+                (flags.restarting, flags.preserved_afi_safis),
+                (restarting, forwarding),
+                "preserved {:?}, deferred {:?}",
+                preserved,
+                deferred
+            );
+        }
     }
 
     #[test]

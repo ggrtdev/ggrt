@@ -44,6 +44,9 @@ impl Peer {
                 op = self.peer_op_rx.recv() => {
                     match op {
                         Some(PeerOp::SetConfig(config)) => self.config = *config,
+                        Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
+                            self.deferred_afi_safis = afi_safis;
+                        }
                         Some(PeerOp::ManualStop) => {
                             self.try_process_event(&FsmEvent::ManualStop).await;
                         }
@@ -95,6 +98,9 @@ impl Peer {
             op = self.peer_op_rx.recv() => {
                 match op {
                     Some(PeerOp::SetConfig(config)) => self.config = *config,
+                    Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
+                        self.deferred_afi_safis = afi_safis;
+                    }
                     Some(PeerOp::ManualStop) => {
                         self.try_process_event(&FsmEvent::ManualStop).await;
                     }
