@@ -84,6 +84,8 @@ pub enum PeerEventBody {
     },
     Disconnected {
         reason: PeerDownReason,
+        /// False when the connection ended before Established.
+        was_established: bool,
         gr_afi_safis: Vec<AfiSafi>,
     },
     /// The session was stopped, by the operator or over the max prefix limit,
@@ -207,9 +209,10 @@ impl BgpServer {
             }
             PeerEventBody::Disconnected {
                 reason,
+                was_established,
                 gr_afi_safis,
             } => {
-                self.handle_peer_disconnected(peer_ip, reason, gr_afi_safis)
+                self.handle_peer_disconnected(peer_ip, reason, was_established, gr_afi_safis)
                     .await;
             }
             PeerEventBody::SessionStopped => {
@@ -409,6 +412,7 @@ impl BgpServer {
         &mut self,
         peer_ip: IpAddr,
         reason: PeerDownReason,
+        was_established: bool,
         gr_afi_safis: Vec<AfiSafi>,
     ) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
@@ -419,8 +423,23 @@ impl BgpServer {
         self.rib.clear_adj_out(peer_ip);
         self.restart_mgr.remove_eors(peer_ip);
         peer.rr_stale_timers.cancel_all();
-        info!(%peer_ip, ?gr_afi_safis, "peer session ended");
+        if was_established {
+            info!(%peer_ip, ?gr_afi_safis, "peer session ended");
+            self.retain_gr_routes(peer_ip, gr_afi_safis).await;
+        } else {
+            // Stale routes and their timers stay (RFC 4724 Section 4.2,
+            // RFC 9494 Section 4.2).
+            debug!(%peer_ip, "connection ended before Established");
+        }
 
+        // BMP: Peer Down notification (only if a PeerUp was emitted and no
+        // Established connection remains).
+        self.bmp_peer_down_if_ended(peer_ip, reason);
+    }
+
+    /// Mark the ended session's routes of the GR families stale and remove
+    /// the rest.
+    async fn retain_gr_routes(&mut self, peer_ip: IpAddr, gr_afi_safis: Vec<AfiSafi>) {
         // RFC 4724 Section 4.2: only families in the GR capability are retained
         let delta = self.rib.retain_families(peer_ip, &gr_afi_safis);
         self.apply_delta(delta).await;
@@ -456,10 +475,6 @@ impl BgpServer {
         if let Some(peer_info) = self.peers.get_mut(&peer_ip) {
             peer_info.gr_stale_afi_safis = gr_afi_safis.iter().copied().collect();
         }
-
-        // BMP: Peer Down notification (only if a PeerUp was emitted and no
-        // Established connection remains).
-        self.bmp_peer_down_if_ended(peer_ip, reason);
     }
 
     /// Emit a BMP PeerDown if the peer's session just ended: a PeerUp was
