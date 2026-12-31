@@ -22,6 +22,7 @@ use crate::bgp::wire::msg::{BgpMessage, Message};
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 impl Peer {
     /// Handle OpenSent and OpenConfirm states
@@ -168,7 +169,8 @@ impl Peer {
                             // Do NOT return true - keep task alive for reconnection
                             return false;
                         }
-                        PeerOp::Shutdown(subcode) => {
+                        PeerOp::Shutdown(subcode, peer_stopped_tx) => {
+                            self.notify_stopped(peer_stopped_tx);
                             info!(peer_ip = %peer_ip, "shutdown requested");
                             let notif = NotificationMessage::new(BgpError::Cease(subcode), Vec::new());
                             let _ = self.send_notification(notif);
@@ -182,9 +184,9 @@ impl Peer {
                         PeerOp::SetDeferredAfiSafis(afi_safis) => {
                             self.deferred_afi_safis = afi_safis;
                         }
-                        PeerOp::ManualStop => {
+                        PeerOp::ManualStop(peer_stopped_tx) => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                            self.manual_stop(peer_stopped_tx).await;
                             return false;
                         }
                         PeerOp::ManualStart
@@ -323,6 +325,26 @@ impl Peer {
         self.fsm.timers.stop_connect_retry();
         self.fsm.increment_connect_retry_counter();
         self.stop_session_timers();
+    }
+
+    /// Fire `peer_stopped_tx` once the connection has written its last message.
+    /// Without a connection it fires right away.
+    pub(super) fn notify_stopped(&mut self, peer_stopped_tx: oneshot::Sender<()>) {
+        let write_task = self.conn.as_mut().and_then(|conn| conn.write_task.take());
+        // In its own task: the peer may not be reading.
+        tokio::spawn(async move {
+            if let Some(write_task) = write_task {
+                // Wait until the Cease is written, if there is one.
+                let _ = write_task.await;
+            }
+            let _ = peer_stopped_tx.send(());
+        });
+    }
+
+    /// Stop the session and stay down until a manual start.
+    pub(super) async fn manual_stop(&mut self, peer_stopped_tx: oneshot::Sender<()>) {
+        self.notify_stopped(peer_stopped_tx);
+        self.try_process_event(&FsmEvent::ManualStop).await;
     }
 
     /// Handle ManualStop event - sends admin shutdown notification and transitions to Idle

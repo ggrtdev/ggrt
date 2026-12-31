@@ -78,15 +78,18 @@ impl Peer {
                     }
                     PeerOp::SetConfig(config) => self.config = *config,
                     PeerOp::SetDeferredAfiSafis(afi_safis) => self.deferred_afi_safis = afi_safis,
-                    PeerOp::ManualStop => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    PeerOp::ManualStop(peer_stopped_tx) => {
+                        self.manual_stop(peer_stopped_tx).await;
                         return false;
                     }
                     PeerOp::AutomaticStop(subcode) => {
                         self.automatic_stop(subcode).await;
                         return false;
                     }
-                    PeerOp::Shutdown(_) => return true,
+                    PeerOp::Shutdown(_, peer_stopped_tx) => {
+                        self.notify_stopped(peer_stopped_tx);
+                        return true;
+                    }
                     _ => {}
                 }
             }
@@ -165,8 +168,8 @@ impl Peer {
                 Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                     self.deferred_afi_safis = afi_safis;
                 }
-                Some(PeerOp::ManualStop) => {
-                    self.try_process_event(&FsmEvent::ManualStop).await;
+                Some(PeerOp::ManualStop(peer_stopped_tx)) => {
+                    self.manual_stop(peer_stopped_tx).await;
                 }
                 Some(PeerOp::AutomaticStop(subcode)) => {
                     self.automatic_stop(subcode).await;
@@ -177,8 +180,8 @@ impl Peer {
                 Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                     self.on_conn_accepted(tcp_tx, tcp_rx).await;
                 }
-                Some(PeerOp::Shutdown(subcode)) => {
-                    return self.shutdown_before_open(subcode).await;
+                Some(PeerOp::Shutdown(subcode, peer_stopped_tx)) => {
+                    return self.shutdown_before_open(subcode, peer_stopped_tx).await;
                 }
                 None => return true,
                 _ => {}
@@ -228,8 +231,8 @@ impl Peer {
                     Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                         self.deferred_afi_safis = afi_safis;
                     }
-                    Some(PeerOp::ManualStop) => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    Some(PeerOp::ManualStop(peer_stopped_tx)) => {
+                        self.manual_stop(peer_stopped_tx).await;
                     }
                     Some(PeerOp::AutomaticStop(subcode)) => {
                         self.automatic_stop(subcode).await;
@@ -237,8 +240,8 @@ impl Peer {
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
                     }
-                    Some(PeerOp::Shutdown(subcode)) => {
-                        return self.shutdown_before_open(subcode).await;
+                    Some(PeerOp::Shutdown(subcode, peer_stopped_tx)) => {
+                        return self.shutdown_before_open(subcode, peer_stopped_tx).await;
                     }
                     None => return true,
                     _ => {}

@@ -238,8 +238,9 @@ pub enum PeerOp {
         subtype: RouteRefreshSubtype,
     },
     GetStatistics(oneshot::Sender<PeerStatistics>),
-    /// Graceful shutdown - sends CEASE NOTIFICATION with given subcode and closes connection
-    Shutdown(CeaseSubcode),
+    /// Graceful shutdown - sends CEASE NOTIFICATION with given subcode and closes connection.
+    /// The sender fires once the CEASE is written, or right away if there is none.
+    Shutdown(CeaseSubcode, oneshot::Sender<()>),
     /// RFC 4271 Event 8: AutomaticStop - sends CEASE and stays down until a manual start,
     /// keeping the task alive
     AutomaticStop(CeaseSubcode),
@@ -248,8 +249,9 @@ pub enum PeerOp {
     HardReset,
     /// RFC 4271 Event 1: ManualStart - admin starts the peer connection
     ManualStart,
-    /// RFC 4271 Event 2: ManualStop - admin stops the peer connection
-    ManualStop,
+    /// RFC 4271 Event 2: ManualStop - admin stops the peer connection. The sender is as
+    /// in `Shutdown`.
+    ManualStop(oneshot::Sender<()>),
     /// RFC 4271 Event 3: AutomaticStart - system automatically starts (non-passive)
     AutomaticStart,
     /// RFC 4271 Event 4: ManualStart_with_PassiveTcpEstablishment
@@ -805,10 +807,12 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::*;
     use super::*;
+    use crate::bgp::wire::msg::Message;
     use crate::bgp::wire::msg_keepalive::KeepaliveMessage;
     use crate::bgp::wire::msg_route_refresh::RouteRefreshMessage;
     use crate::bgp::wire::msg_update::UpdateMessage;
-    use tokio::net::TcpListener;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
     #[test]
@@ -899,7 +903,10 @@ mod tests {
                 drop(peer_op_tx);
             } else {
                 peer_op_tx
-                    .send(PeerOp::Shutdown(CeaseSubcode::AdministrativeShutdown))
+                    .send(PeerOp::Shutdown(
+                        CeaseSubcode::AdministrativeShutdown,
+                        oneshot::channel().0,
+                    ))
                     .unwrap();
             }
             let task = tokio::spawn(peer.run());
@@ -907,6 +914,91 @@ mod tests {
                 timeout(Duration::from_secs(10), task).await.is_ok(),
                 "peer task still running in {state:?} (close={close})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peer_stopped_fires_after_cease() {
+        let removed = CeaseSubcode::PeerDeconfigured;
+        let stopped = CeaseSubcode::AdministrativeShutdown;
+        for (state, subcode) in [
+            (BgpState::OpenSent, &removed),
+            (BgpState::OpenSent, &stopped),
+            (BgpState::Established, &removed),
+            (BgpState::Established, &stopped),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut remote, _) = listener.accept().await.unwrap();
+            let (tcp_rx, tcp_tx) = client.into_split();
+            let mut peer = create_test_peer_with_state(state).await;
+            peer.statistics.open_sent = 1;
+            let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+            peer.peer_op_rx = peer_op_rx;
+
+            // More than the socket buffers hold, so the Cease has to wait
+            // until the remote reads.
+            let conn = PeerConn::new(tcp_tx, tcp_rx);
+            conn.write(vec![0; 16 * 1024 * 1024]).unwrap();
+            remote.readable().await.unwrap();
+            peer.conn = Some(conn);
+
+            let (peer_stopped_tx, mut peer_stopped_rx) = oneshot::channel();
+            let stop = if *subcode == removed {
+                PeerOp::Shutdown(subcode.clone(), peer_stopped_tx)
+            } else {
+                PeerOp::ManualStop(peer_stopped_tx)
+            };
+            peer_op_tx.send(stop).unwrap();
+            tokio::spawn(peer.run());
+            assert!(
+                timeout(Duration::from_millis(300), &mut peer_stopped_rx)
+                    .await
+                    .is_err(),
+                "{state:?} {subcode:?}: fired before the Cease was written"
+            );
+
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(10), remote.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            let cease = NotificationMessage::new(BgpError::Cease(subcode.clone()), Vec::new());
+            assert!(
+                received.ends_with(&cease.serialize()),
+                "{state:?} {subcode:?}"
+            );
+            let stopped = timeout(Duration::from_secs(10), peer_stopped_rx).await;
+            assert_eq!(stopped, Ok(Ok(())), "{state:?} {subcode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peer_stopped_fires_without_connection() {
+        for passive_mode in [false, true] {
+            for remove in [false, true] {
+                let mut peer = create_test_peer_with_state(BgpState::Idle).await;
+                peer.conn = None;
+                peer.config.passive_mode = passive_mode;
+                let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+                peer.peer_op_rx = peer_op_rx;
+                let (peer_stopped_tx, peer_stopped_rx) = oneshot::channel();
+                let stop = if remove {
+                    PeerOp::Shutdown(CeaseSubcode::PeerDeconfigured, peer_stopped_tx)
+                } else {
+                    PeerOp::ManualStop(peer_stopped_tx)
+                };
+                peer_op_tx.send(stop).unwrap();
+                tokio::spawn(peer.run());
+                let stopped = timeout(Duration::from_secs(10), peer_stopped_rx).await;
+                assert_eq!(
+                    stopped,
+                    Ok(Ok(())),
+                    "passive_mode={passive_mode} remove={remove}"
+                );
+            }
         }
     }
 

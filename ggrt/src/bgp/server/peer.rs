@@ -38,9 +38,46 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+
+/// How long a commit waits for the Ceases of the peers it stops.
+const CEASE_TIMEOUT_SECS: Duration = Duration::from_secs(1);
+
+/// What a commit changes on the configured peers. A peer that becomes
+/// admin-down is in both lists.
+struct PeerChanges {
+    stops: Vec<PeerStop>,
+    in_place: Vec<InPlacePeerChange>,
+}
+
+pub(super) struct PeerStop {
+    pub(super) peer_ip: IpAddr,
+    pub(super) kind: PeerStopKind,
+}
+
+/// How to stop a peer.
+pub(super) enum PeerStopKind {
+    /// The peer's task ends. The Cease has this subcode.
+    Remove(CeaseSubcode),
+    /// The peer stays, without a session or routes.
+    AdminDown,
+}
+
+/// A config change that the peer's task takes without a restart.
+struct InPlacePeerChange {
+    peer_ip: IpAddr,
+    config: PeerConfig,
+    /// No longer admin-down.
+    enabled: bool,
+    /// Import and export must run again.
+    rerun_routes: bool,
+    /// The peer must send its routes again.
+    route_refresh: bool,
+}
 
 impl BgpServer {
     /// Check if a connection from `remote` to our `local_ip` should be accepted
@@ -141,62 +178,134 @@ impl BgpServer {
     /// removed, restart changed. Changes that don't need a session reset keep
     /// the session. Returns the peers whose import and export must run again.
     pub(crate) async fn reconfigure_peers(&mut self, new: &BgpConfig) -> Vec<IpAddr> {
-        let old_ips: Vec<IpAddr> = self
-            .config
-            .peers
-            .iter()
-            .filter_map(|cfg| cfg.ip())
-            .collect();
-        let new_ips: HashSet<IpAddr> = new.peers.iter().filter_map(|cfg| cfg.ip()).collect();
+        let changes = self.diff_peers(new);
+        // Every Cease goes first: a session may run over routes learned from
+        // another of these peers.
+        self.stop_peers(&changes.stops, CEASE_TIMEOUT_SECS).await;
+        self.remove_stopped_peers(&changes.stops).await;
 
-        for ip in &old_ips {
-            if !new_ips.contains(ip) {
-                self.shutdown_and_remove_peer(*ip).await;
-            }
-        }
-
-        let mut refresh_peers = Vec::new();
+        // Added peers, and the removed ones that restart.
         for new_cfg in &new.peers {
             let Some(ip) = new_cfg.ip() else {
                 continue;
             };
-            let Some(old_cfg) = self.config.find_peer(ip).cloned() else {
+            if !self.peers.contains_key(&ip) {
                 self.spawn_and_start_peer(ip, new_cfg.clone());
+            }
+        }
+
+        self.apply_in_place_changes(changes.in_place)
+    }
+
+    /// Compare the running peers with those in `new`.
+    fn diff_peers(&self, new: &BgpConfig) -> PeerChanges {
+        let mut stops = Vec::new();
+        let mut in_place = Vec::new();
+        for old_cfg in &self.config.peers {
+            let Some(peer_ip) = old_cfg.ip() else {
                 continue;
             };
-            if old_cfg == *new_cfg {
+            let Some(new_cfg) = new.find_peer(peer_ip) else {
+                stops.push(PeerStop {
+                    peer_ip,
+                    kind: PeerStopKind::Remove(CeaseSubcode::PeerDeconfigured),
+                });
+                continue;
+            };
+            if old_cfg == new_cfg {
                 continue;
             }
-            let (rerun_routes, route_refresh) = match session_effect(&old_cfg, new_cfg) {
-                SessionEffect::Live {
+            match session_effect(old_cfg, new_cfg) {
+                SessionEffect::InPlace {
                     rerun_routes,
                     route_refresh,
-                } if !(route_refresh && self.lacks_route_refresh(ip)) => {
-                    (rerun_routes, route_refresh)
+                } if !(route_refresh && self.lacks_route_refresh(peer_ip)) => {
+                    if new_cfg.admin_down && !old_cfg.admin_down {
+                        stops.push(PeerStop {
+                            peer_ip,
+                            kind: PeerStopKind::AdminDown,
+                        });
+                    }
+                    in_place.push(InPlacePeerChange {
+                        peer_ip,
+                        config: new_cfg.clone(),
+                        enabled: old_cfg.admin_down && !new_cfg.admin_down,
+                        rerun_routes,
+                        route_refresh,
+                    });
                 }
                 _ => {
-                    info!(%ip, "peer config changed -- restarting session");
-                    self.shutdown_and_remove_peer(ip).await;
-                    self.spawn_and_start_peer(ip, new_cfg.clone());
-                    continue;
+                    info!(ip = %peer_ip, "peer config changed -- restarting session");
+                    stops.push(PeerStop {
+                        peer_ip,
+                        kind: PeerStopKind::Remove(CeaseSubcode::PeerDeconfigured),
+                    });
                 }
+            }
+        }
+        PeerChanges { stops, in_place }
+    }
+
+    /// Send every peer in `stops` a Cease, and wait until they are written, at
+    /// most `limit`.
+    pub(super) async fn stop_peers(&mut self, stops: &[PeerStop], limit: Duration) {
+        let mut peer_stopped_rxs = Vec::new();
+        for stop in stops {
+            let Some(peer) = self.peers.get(&stop.peer_ip) else {
+                continue;
             };
+            let (peer_stopped_tx, peer_stopped_rx) = oneshot::channel();
+            let _ = peer.peer_op_tx.send(match &stop.kind {
+                PeerStopKind::Remove(subcode) => PeerOp::Shutdown(subcode.clone(), peer_stopped_tx),
+                PeerStopKind::AdminDown => PeerOp::ManualStop(peer_stopped_tx),
+            });
+            peer_stopped_rxs.push(peer_stopped_rx);
+        }
+        let peers_stopped = async {
+            for peer_stopped_rx in peer_stopped_rxs {
+                // An error means that the peer ended without an answer.
+                let _ = peer_stopped_rx.await;
+            }
+        };
+        if timeout(limit, peers_stopped).await.is_err() {
+            warn!(?limit, "not every Cease was written in time");
+        }
+    }
+
+    /// Drop the stopped peers and their routes. An admin-down peer stays.
+    async fn remove_stopped_peers(&mut self, stops: &[PeerStop]) {
+        for stop in stops {
+            match stop.kind {
+                PeerStopKind::Remove(_) => self.remove_peer(stop.peer_ip).await,
+                PeerStopKind::AdminDown => {
+                    if let Some(peer) = self.peers.get_mut(&stop.peer_ip) {
+                        peer.admin_state = AdminState::Down;
+                        self.remove_peer_routes(stop.peer_ip).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply config changes that keep the peer. Returns the peers whose import
+    /// and export must run again.
+    fn apply_in_place_changes(&mut self, changes: Vec<InPlacePeerChange>) -> Vec<IpAddr> {
+        let mut refresh_peers = Vec::new();
+        for change in changes {
+            let ip = change.peer_ip;
+            let passive = change.config.passive_mode;
             if let Some(peer) = self.peers.get(&ip) {
                 let _ = peer
                     .peer_op_tx
-                    .send(PeerOp::SetConfig(Box::new(new_cfg.clone())));
+                    .send(PeerOp::SetConfig(Box::new(change.config)));
             }
-            if old_cfg.admin_down != new_cfg.admin_down {
-                if new_cfg.admin_down {
-                    self.admin_stop_peer(ip).await;
-                } else {
-                    self.admin_start_peer(ip, new_cfg.passive_mode);
-                }
+            if change.enabled {
+                self.admin_start_peer(ip, passive);
             }
-            if route_refresh {
+            if change.route_refresh {
                 self.refresh_received_routes(ip);
             }
-            if rerun_routes {
+            if change.rerun_routes {
                 refresh_peers.push(ip);
             }
         }
@@ -225,18 +334,7 @@ impl BgpServer {
         self.handle_reset_soft_in(peer_ip, &families, None);
     }
 
-    /// Stop a peer's session and keep it stopped. Returns false if unknown.
-    pub(crate) async fn admin_stop_peer(&mut self, peer_ip: IpAddr) -> bool {
-        let Some(entry) = self.peers.get_mut(&peer_ip) else {
-            return false;
-        };
-        entry.admin_state = AdminState::Down;
-        let _ = entry.peer_op_tx.send(PeerOp::ManualStop);
-        self.remove_peer_routes(peer_ip).await;
-        true
-    }
-
-    /// Start a peer stopped by `admin_stop_peer`. Returns false if unknown.
+    /// Start an admin-down peer. Returns false if unknown.
     pub(crate) fn admin_start_peer(&mut self, peer_ip: IpAddr, passive: bool) -> bool {
         let Some(entry) = self.peers.get_mut(&peer_ip) else {
             return false;
@@ -312,15 +410,11 @@ impl BgpServer {
         info!(%peer_ip, passive = config.passive_mode, admin_down = config.admin_down, total_peers = self.peers.len(), "peer added");
     }
 
-    /// Tear down a peer session and drop it.
-    pub(crate) async fn shutdown_and_remove_peer(&mut self, peer_ip: IpAddr) {
+    /// Drop a peer and its routes. Call `stop_peers` first, to send the Cease.
+    async fn remove_peer(&mut self, peer_ip: IpAddr) {
         let Some(entry) = self.peers.get(&peer_ip) else {
             return;
         };
-
-        let _ = entry
-            .peer_op_tx
-            .send(PeerOp::Shutdown(CeaseSubcode::PeerDeconfigured));
 
         // BMP PeerDown only if a PeerUp was emitted for this peer.
         if let Some(identity) = entry.bmp_session {
@@ -474,7 +568,7 @@ mod tests {
     use crate::bgp::peer::{BgpState, SessionNum};
     use crate::bgp::server::ops_peer::PeerEventBody;
     use crate::bgp::server::test_helpers::{
-        announce, make_server, peer_info, peer_ip, received_prefixes,
+        announce, make_server, peer_info, peer_ip, peer_task_id, received_prefixes,
     };
     use crate::conf::bgp::{Asn, PeerAddr};
     use crate::krib::{
@@ -483,6 +577,7 @@ mod tests {
     use crate::telemetry::{CaptureSink, MetricRecord, Unit};
     use std::net::{Ipv6Addr, SocketAddrV6};
     use std::sync::Arc;
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn test_should_accept_peer() {
@@ -592,6 +687,82 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_reconfigure_stops_every_peer_before_going_on() {
+        let addrs: [Ipv4Addr; 2] = ["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+        let peer = |addr: Ipv4Addr| PeerConfig {
+            addr: Some(addr.into()),
+            asn: Asn::new(65001),
+            ..Default::default()
+        };
+        let removed = |_| None;
+        let admin_down = |addr| {
+            let mut config = peer(addr);
+            config.admin_down = true;
+            Some(config)
+        };
+        let restarted = |addr| {
+            let mut config = peer(addr);
+            config.multihop = Some(true);
+            Some(config)
+        };
+        type Change<'a> = &'a dyn Fn(Ipv4Addr) -> Option<PeerConfig>;
+        let cases: [(&str, [Change; 2]); 4] = [
+            ("removed", [&removed, &removed]),
+            ("admin-down", [&admin_down, &admin_down]),
+            ("restarted", [&restarted, &restarted]),
+            ("admin-down and removed", [&admin_down, &removed]),
+        ];
+        for (name, changes) in cases {
+            let (mut server, _dir) = make_server();
+            let mut peer_op_rxs = Vec::new();
+            for addr in addrs {
+                server.config.insert_peer(peer(addr)).unwrap();
+                let (peer_op_tx, peer_op_rx) = mpsc::unbounded_channel();
+                server.peers.insert(
+                    addr.into(),
+                    PeerInfo::new(peer_task_id(), false, peer_op_tx),
+                );
+                peer_op_rxs.push(peer_op_rx);
+            }
+            let mut new = server.config.clone();
+            new.peers = addrs
+                .iter()
+                .zip(changes)
+                .filter_map(|(addr, change)| change(*addr))
+                .collect();
+
+            let commit = server.reconfigure_peers(&new);
+            tokio::pin!(commit);
+            assert!(
+                timeout(Duration::from_millis(100), &mut commit)
+                    .await
+                    .is_err(),
+                "{name}: did not wait for the Ceases"
+            );
+            let peer_stopped_txs: Vec<oneshot::Sender<()>> = peer_op_rxs
+                .iter_mut()
+                .map(|peer_op_rx| match peer_op_rx.try_recv() {
+                    Ok(PeerOp::Shutdown(CeaseSubcode::PeerDeconfigured, peer_stopped_tx)) => {
+                        peer_stopped_tx
+                    }
+                    Ok(PeerOp::ManualStop(peer_stopped_tx)) => peer_stopped_tx,
+                    _ => panic!("{name}: a peer was not told to stop"),
+                })
+                .collect();
+            let written_at = Instant::now();
+            for peer_stopped_tx in peer_stopped_txs {
+                peer_stopped_tx.send(()).unwrap();
+            }
+            commit.await;
+            assert_eq!(
+                written_at.elapsed(),
+                Duration::ZERO,
+                "{name}: still waited after the Ceases"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_events_of_removed_peer_dropped() {
         // (name, removed, added again, expected state, expected routes)
@@ -640,7 +811,12 @@ mod tests {
                 &[],
             )));
             if removed {
-                server.shutdown_and_remove_peer(peer_ip()).await;
+                let stops = [PeerStop {
+                    peer_ip: peer_ip(),
+                    kind: PeerStopKind::Remove(CeaseSubcode::PeerDeconfigured),
+                }];
+                server.stop_peers(&stops, CEASE_TIMEOUT_SECS).await;
+                server.remove_stopped_peers(&stops).await;
             }
             if added_again {
                 server.spawn_and_start_peer(peer_ip(), config);

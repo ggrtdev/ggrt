@@ -20,6 +20,7 @@ use crate::bgp::peer::PeerDownReason;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::telemetry::Unit;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 const INITIAL_HOLD_TIME: Duration = Duration::from_secs(240);
 
@@ -47,8 +48,8 @@ impl Peer {
                         Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                             self.deferred_afi_safis = afi_safis;
                         }
-                        Some(PeerOp::ManualStop) => {
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                        Some(PeerOp::ManualStop(peer_stopped_tx)) => {
+                            self.manual_stop(peer_stopped_tx).await;
                         }
                         Some(PeerOp::AutomaticStop(subcode)) => {
                             self.automatic_stop(subcode).await;
@@ -56,8 +57,8 @@ impl Peer {
                         Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                             self.on_conn_accepted(tcp_tx, tcp_rx).await;
                         }
-                        Some(PeerOp::Shutdown(subcode)) => {
-                            return self.shutdown_before_open(subcode).await;
+                        Some(PeerOp::Shutdown(subcode, peer_stopped_tx)) => {
+                            return self.shutdown_before_open(subcode, peer_stopped_tx).await;
                         }
                         None => return true,
                         _ => {}
@@ -101,8 +102,8 @@ impl Peer {
                     Some(PeerOp::SetDeferredAfiSafis(afi_safis)) => {
                         self.deferred_afi_safis = afi_safis;
                     }
-                    Some(PeerOp::ManualStop) => {
-                        self.try_process_event(&FsmEvent::ManualStop).await;
+                    Some(PeerOp::ManualStop(peer_stopped_tx)) => {
+                        self.manual_stop(peer_stopped_tx).await;
                     }
                     Some(PeerOp::AutomaticStop(subcode)) => {
                         self.automatic_stop(subcode).await;
@@ -110,8 +111,8 @@ impl Peer {
                     Some(PeerOp::TcpConnectionAccepted { tcp_tx, tcp_rx }) => {
                         self.on_conn_accepted(tcp_tx, tcp_rx).await;
                     }
-                    Some(PeerOp::Shutdown(subcode)) => {
-                        return self.shutdown_before_open(subcode).await;
+                    Some(PeerOp::Shutdown(subcode, peer_stopped_tx)) => {
+                        return self.shutdown_before_open(subcode, peer_stopped_tx).await;
                     }
                     None => return true,
                     _ => {}
@@ -122,7 +123,12 @@ impl Peer {
     }
 
     /// Handle PeerOp::Shutdown before an OPEN was exchanged. Returns true.
-    pub(super) async fn shutdown_before_open(&mut self, subcode: CeaseSubcode) -> bool {
+    pub(super) async fn shutdown_before_open(
+        &mut self,
+        subcode: CeaseSubcode,
+        peer_stopped_tx: oneshot::Sender<()>,
+    ) -> bool {
+        self.notify_stopped(peer_stopped_tx);
         info!(peer_ip = %self.addr, "shutdown requested");
         if self.conn.is_some()
             && self.fsm.timers.delay_open_timer_running()

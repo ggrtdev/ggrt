@@ -246,7 +246,7 @@ mod tests {
     use crate::bgp::wire::msg_open_types::{
         GracefulRestartCapability, GracefulRestartFamily, LlgrCapability, LlgrEntry,
     };
-    use crate::conf::bgp::RestartTime;
+    use crate::conf::bgp::{Asn, PeerConfig, RestartTime};
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -324,6 +324,10 @@ mod tests {
     async fn test_disable_as_session_drops_removes_routes() {
         for enabled_again in [false, true] {
             let (mut server, _dir, peer_op_rx) = make_established();
+            let config = PeerConfig::new("10.0.0.1".parse().unwrap(), Asn::new(65000).unwrap());
+            server.config.insert_peer(config).unwrap();
+            let mut disabled = server.config.clone();
+            disabled.peers[0].admin_down = true;
             let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
             let mut peer = create_test_peer_with_state(BgpState::Established).await;
             peer.addr = peer_ip();
@@ -342,11 +346,13 @@ mod tests {
             peer.pending_routes = vec![announce("10.1.0.0/24")];
             peer.disconnect(true, PeerDownReason::RemoteNoNotification);
             peer.try_process_event(&FsmEvent::TcpConnectionFails).await;
-            server.admin_stop_peer(peer_ip()).await;
+            tokio::join!(
+                server.reconfigure_peers(&disabled),
+                peer.handle_idle_state()
+            );
             if enabled_again {
                 server.admin_start_peer(peer_ip(), false);
             }
-            peer.handle_idle_state().await;
 
             let mut had_routes = false;
             while let Ok(event) = peer_event_rx.try_recv() {

@@ -286,7 +286,8 @@ impl Peer {
                             // Do NOT return true - keep task alive for reconnection
                             return false;
                         }
-                        PeerOp::Shutdown(subcode) => {
+                        PeerOp::Shutdown(subcode, peer_stopped_tx) => {
+                            self.notify_stopped(peer_stopped_tx);
                             info!(peer_ip = %peer_ip, "shutdown requested");
                             let reason = if self.keeps_routes_over_stop(&subcode).await {
                                 PeerDownReason::LocalNoNotification(None)
@@ -315,9 +316,9 @@ impl Peer {
                         PeerOp::SetDeferredAfiSafis(afi_safis) => {
                             self.deferred_afi_safis = afi_safis;
                         }
-                        PeerOp::ManualStop => {
+                        PeerOp::ManualStop(peer_stopped_tx) => {
                             info!(peer_ip = %peer_ip, "ManualStop received");
-                            self.try_process_event(&FsmEvent::ManualStop).await;
+                            self.manual_stop(peer_stopped_tx).await;
                             return false;
                         }
                         PeerOp::SendEndOfRib { session_num, afi_safi } => {

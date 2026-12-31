@@ -262,3 +262,68 @@ def test_multihop(topo: Topo, multihop: str | None) -> None:
         poll_until(r1.is_established, "session did not establish")
     else:
         poll_while(lambda: not r1.is_established(), "session established", 10)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param(["unset peer link", "unset peer loopback"], id="removed"),
+        pytest.param(
+            ["peer link admin-down true", "peer loopback admin-down true"], id="admin-down",
+        ),
+        pytest.param(["unset peer link", "peer loopback admin-down true"], id="one-of-each"),
+    ],
+)
+def test_commit_stops_session_over_other_peers_route(topo: Topo, changes: list[str]) -> None:
+    """r1 and r2 have two BGP sessions, one over the link between them and one
+    between their loopbacks:
+
+    peer name    r1's address    r2's address
+    link         10.200.0.1      10.200.0.2
+    loopback     172.20.0.1      172.20.0.2
+
+    r2 advertises 172.20.0.2/32 to r1 over peer link. r1 has no other route to
+    172.20.0.2, so peer loopback needs peer link. r2 has a static route to
+    172.20.0.1.
+
+    When one commit on r1 stops both peers, r1 must send both Ceases before it
+    deletes that route. Otherwise r2 keeps peer loopback until its hold time of
+    180 seconds is over.
+    """
+    r1, r2 = topo.router("r1"), topo.router("r2")
+    topo.add_link(r1, r2)
+    r1.ip("addr add 172.20.0.1/32 dev lo")
+    r2.ip("addr add 172.20.0.2/32 dev lo")
+    r2.ip(f"route add 172.20.0.1/32 via {r1.addr}")
+
+    accept_all = block("policy accept-all", "default accept")
+    r1.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "1.1.1.1",
+        accept_all,
+        peer_conf(
+            "link", r2.addr, block("family ipv4 unicast", "import policy accept-all"),
+            remote_as=65002,
+        ),
+        peer_conf(
+            "loopback", "172.20.0.2", "local-addr 172.20.0.1", "multihop true",
+            "idle-hold-time-secs 1", remote_as=65002,
+        ),
+    ))
+    r2.start("ggbgpd", bgp_conf(
+        "2.2.2.2",
+        f"originate 172.20.0.2/32 nexthop {r2.addr}",
+        accept_all,
+        peer_conf("link", r1.addr, block("family ipv4 unicast", "export policy accept-all")),
+        peer_conf(
+            "loopback", "172.20.0.1", "local-addr 172.20.0.2", "multihop true",
+            "idle-hold-time-secs 1",
+        ),
+        asn=65002,
+    ))
+    poll_until(
+        lambda: r2.ggsh("show bgp summary").count("Established") == 2,
+        "sessions did not establish",
+    )
+
+    r1.configure("bgp", *changes)
+    poll_until(lambda: not r2.is_established(), "r2 kept a session")

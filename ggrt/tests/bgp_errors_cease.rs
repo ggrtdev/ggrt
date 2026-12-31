@@ -63,8 +63,17 @@ async fn test_max_prefix_limit() {
         ))
         .await;
 
-        // Server1 adds Server2 (so it accepts the connection)
-        server1.add_peer(&server2).await;
+        // Only Server2 connects: if both did, the losing connection of a
+        // collision would be closed with a CEASE (RFC 4271 Section 6.8)
+        server1
+            .add_peer_with_config(
+                &server2,
+                SessionConfig {
+                    passive_mode: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
 
         // Server2 connects to Server1 with max_prefix limit of 2
         server2

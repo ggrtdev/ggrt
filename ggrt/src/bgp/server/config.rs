@@ -192,8 +192,8 @@ fn write_config(server: &BgpServer, text: &str) -> Result<(), Error> {
 pub(super) enum SessionEffect {
     /// The session must restart.
     Reset,
-    /// The running session takes the change.
-    Live {
+    /// The peer is updated in place.
+    InPlace {
         /// Import on Adj-RIB-In and export must run again.
         rerun_routes: bool,
         /// The peer must send its routes again (RFC 2918).
@@ -220,10 +220,10 @@ fn families(peer: &PeerConfig) -> Vec<AfiSafiConfig> {
 
 /// The effect of changing a peer's config from `old` to `new` on its
 /// running session. Destructured so that every field is listed as applied
-/// live or needing a reset.
+/// in place or needing a reset.
 pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffect {
     let PeerConfig {
-        // Applied live
+        // Applied in place
         name: _,
         admin_down: _,
         graceful_shutdown,
@@ -232,7 +232,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         tunnel_encap_send,
         tunnel_encap_accept,
         enforce_first_as,
-        // Families need a reset, their policies apply live
+        // Families need a reset, their policies apply in place
         afi_safis,
         // Need a session reset
         addr,
@@ -293,7 +293,7 @@ pub(super) fn session_effect(old: &PeerConfig, new: &PeerConfig) -> SessionEffec
         || old.tunnel_encap_send != *tunnel_encap_send
         || old.enforce_first_as != *enforce_first_as
         || old.afi_safis != *afi_safis;
-    SessionEffect::Live {
+    SessionEffect::InPlace {
         rerun_routes,
         route_refresh,
     }
@@ -1126,15 +1126,15 @@ mod tests {
             family.export_policy = vec![policy.to_string()];
             family
         }
-        const KEEP: SessionEffect = SessionEffect::Live {
+        const KEEP: SessionEffect = SessionEffect::InPlace {
             rerun_routes: false,
             route_refresh: false,
         };
-        const RERUN: SessionEffect = SessionEffect::Live {
+        const RERUN: SessionEffect = SessionEffect::InPlace {
             rerun_routes: true,
             route_refresh: false,
         };
-        const REFRESH: SessionEffect = SessionEffect::Live {
+        const REFRESH: SessionEffect = SessionEffect::InPlace {
             rerun_routes: false,
             route_refresh: true,
         };
@@ -1182,7 +1182,7 @@ mod tests {
             TestCase {
                 desc: "enforce-first-as",
                 change: |peer| peer.enforce_first_as = false,
-                want: SessionEffect::Live {
+                want: SessionEffect::InPlace {
                     rerun_routes: true,
                     route_refresh: true,
                 },
