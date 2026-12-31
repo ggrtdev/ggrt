@@ -114,6 +114,7 @@ impl<'a> LocRib<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::rpki::vrp::RpkiValidation;
     use crate::bgp::table::path_id::PathIdAllocator;
     use crate::bgp::table::{
         ImportDecision, PathAttrs, PendingRoute, Rib, RouteDelta, RoutePath, RouteSource,
@@ -395,6 +396,7 @@ mod tests {
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
                 },
+                |_, _| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         assert_eq!(loc_rib.loc().len(), 1);
@@ -437,6 +439,7 @@ mod tests {
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
                 },
+                |_, _| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
 
@@ -765,6 +768,7 @@ mod tests {
                     evpn_attrs: None,
                     partial_attrs: ThinVec::new(),
                 },
+                |_, _| RpkiValidation::NotFound,
             )
             .expect("add_local_route should succeed");
         loc_rib.remove_local_route(&key);
@@ -1279,11 +1283,13 @@ mod tests {
         let nlri1 = test_ls_nlri(1);
         let key1 = ls_key(nlri1);
         let attrs = PathAttrs::clone(&create_test_path(test_peer_ip(), test_bgp_id()).attrs);
-        assert!(loc_rib.add_local_route(key1, attrs.clone()).is_ok());
+        assert!(loc_rib
+            .add_local_route(key1, attrs.clone(), |_, _| RpkiValidation::NotFound)
+            .is_ok());
 
         let nlri2 = test_ls_nlri(2);
         let key2 = ls_key(nlri2);
-        let result = loc_rib.add_local_route(key2, attrs);
+        let result = loc_rib.add_local_route(key2, attrs, |_, _| RpkiValidation::NotFound);
         assert!(
             matches!(result, Err(LocRibError::MaxLsEntriesReached { limit: 1 })),
             "expected MaxLsEntriesReached, got {result:?}"

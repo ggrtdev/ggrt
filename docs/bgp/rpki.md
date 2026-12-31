@@ -17,7 +17,7 @@ flowchart TD
   s1 -->|"all VRPs of the cache"| mgr["RPKI manager task"]
   s2 -->|"all VRPs of the cache"| mgr
   mgr -->|"VRPs added and removed"| server["server task: VRP table"]
-  server -->|"RPKI state of each route"| policy["import policy"]
+  server -->|"RPKI state of each route"| policy["import and export policy"]
 ```
 
 ## Configuration
@@ -54,6 +54,9 @@ Each IPv4 and IPv6 route gets one of three states (RFC 6811). Say the only VRP i
 | `10.0.1.0/25` | 65001 | `invalid` | Longer than /24 |
 | `192.168.0.0/24` | 65001 | `not-found` | No VRP covers it |
 
+Routes we originate get a state too. If their AS_PATH is empty, the origin AS is
+our own.
+
 The state changes nothing by itself. Use it in a [policy](policy.md), for example
 to drop invalid routes:
 
@@ -68,7 +71,10 @@ policy from-upstream {
 ```
 
 When VRPs change, we run import policy again on the prefixes under them, including
-routes it rejected before. The peer doesn't have to send them again.
+routes it rejected before. The peer doesn't have to send them again. We also check
+the routes we originate again. If the state of one changed, export policy decides
+again which peers get it: with `match rpki invalid` and `reject`, a route that became
+invalid is withdrawn.
 
 With `send-rpki-community true` on a peer, we send it the state with each route
 (RFC 8097).

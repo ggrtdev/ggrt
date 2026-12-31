@@ -220,6 +220,10 @@ One change can affect the paths of several peers. If A and B both announce
 10.0.0.0/24 and a new VRP covers it, we import both paths first, then send the
 result to krib and to each peer once.
 
+Routes we originate aren't in an Adj-RIB-In. When a VRP that covers one is
+added or removed, we set its RPKI state again in the Loc-RIB. If the state changed,
+export policy decides again which peers get it.
+
 We also use the Adj-RIB-In to:
 
 - show what a peer sent (`ggsh`), and send it to a new BMP collector.

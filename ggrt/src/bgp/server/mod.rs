@@ -68,6 +68,7 @@ use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
 use ops_peer::PeerEvent;
+use ops_update::validate_origin;
 use peer::{PeerStop, PeerStopKind};
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
@@ -501,8 +502,12 @@ impl BgpServer {
     }
 
     fn init_configured_originate_routes(&mut self) {
+        let local_asn = self.config.asn;
         for (key, attrs) in originated_routes(&self.config) {
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self.rib.add_local_route(key.clone(), attrs, |key, path| {
+                validate_origin(vrp_table, local_asn, key, path)
+            }) {
                 Ok(_) => info!(?key, "originated static route"),
                 Err(err) => warn!(?key, ?err, "loc-rib rejected static originate entry"),
             }
@@ -526,11 +531,15 @@ impl BgpServer {
             info!(?key, "withdrew configured originate");
         }
 
+        let local_asn = self.config.asn;
         for (key, attrs) in new_routes {
             if old_routes.get(&key) == Some(&attrs) {
                 continue;
             }
-            match self.rib.add_local_route(key.clone(), attrs) {
+            let vrp_table = &self.vrp_table;
+            match self.rib.add_local_route(key.clone(), attrs, |key, path| {
+                validate_origin(vrp_table, local_asn, key, path)
+            }) {
                 Ok(delta) => {
                     self.apply_delta(delta).await;
                     info!(?key, "originated configured route");
