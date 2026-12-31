@@ -123,6 +123,8 @@ In comments and docs:
   document it when we go beyond what an RFC requires: we filter tunnel
   information on iBGP too, and RFC 9012 Section 11 requires that by default only
   on eBGP.
+- Don't add a paragraph or bullet for each bug you fix. If the page already covers
+  the behavior, leave it alone, or correct the sentence that was wrong or inexact.
 - Don't split a feature into many small pages.
 - Draw diagrams in Mermaid, not ASCII, with at most about 10 boxes.
 - Use plain ASCII in docs and comments: write `Section`, not `§`, and `->`, not

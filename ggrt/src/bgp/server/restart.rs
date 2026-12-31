@@ -43,7 +43,7 @@ struct SelectionDeferral {
     started: Instant,
     /// Address families that still wait.
     families: HashSet<AfiSafi>,
-    /// End-of-RIBs received since the start.
+    /// End-of-RIBs received in the peers' current sessions.
     eors: HashSet<(IpAddr, AfiSafi)>,
 }
 
@@ -78,6 +78,13 @@ impl RestartManager {
     pub(super) fn add_eor(&mut self, peer_ip: IpAddr, afi_safi: AfiSafi) {
         if let Some(deferral) = &mut self.deferral {
             deferral.eors.insert((peer_ip, afi_safi));
+        }
+    }
+
+    /// Forgets the End-of-RIBs of the peer's session.
+    pub(super) fn remove_eors(&mut self, peer_ip: IpAddr) {
+        if let Some(deferral) = &mut self.deferral {
+            deferral.eors.retain(|(eor_peer, _)| *eor_peer != peer_ip);
         }
     }
 

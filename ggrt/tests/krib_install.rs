@@ -214,6 +214,80 @@ async fn test_routes_are_kept_after_a_crash() {
     assert_eq!(kernel.route_writes() - writes, 1);
 }
 
+/// RFC 4724 Section 4.1: a peer whose session is reset while we wait has to send
+/// End-of-RIB again. Its routes can be gone with the session, so if the old
+/// End-of-RIB still counted, we would stop waiting without them and could delete
+/// 10.0.0.0/24 from the kernel, though the peer still has it.
+#[tokio::test]
+async fn test_reset_peer_sends_eor_again() {
+    let addrs = ["127.0.0.2", "127.0.0.3"];
+    for reset in ["cease", "remove"] {
+        let mut kernel = kernel_with_lo();
+        // Only the first peer has 10.0.0.0/24, and nobody has 10.0.1.0/24.
+        let leftover = installed(&["10.0.0.0/24", "10.0.1.0/24"], addrs[0]);
+        let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+        assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 2]);
+
+        let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
+        for addr in addrs {
+            add_passive_peer(&mut config, addr);
+        }
+        let server = start_test_server_with_krib(config, kernel.clone()).await;
+        let connect = |addr: &'static str| {
+            let server = &server;
+            async move {
+                let capabilities = vec![build_gr_capability(120, false)];
+                let router_id = addr.parse().unwrap();
+                let peer = FakePeer::connect_and_handshake(
+                    Some(addr),
+                    server,
+                    65002,
+                    router_id,
+                    Some(capabilities),
+                )
+                .await;
+                poll_peer_established(server, addr).await;
+                apply_import_accept_all(server, addr).await;
+                peer
+            }
+        };
+        let eor = build_raw_update(&[], &[], &[], None);
+        let prefix = [24, 10, 0, 0];
+
+        let mut first = connect(addrs[0]).await;
+        let mut second = connect(addrs[1]).await;
+        // The server has read End-of-RIB once it has the route behind it.
+        first.send_raw(&eor).await;
+        fake_announce_prefix(&server, &mut first, &prefix, "10.0.0.0/24").await;
+
+        if reset == "cease" {
+            let cease = build_raw_notification(6, 4, &[], None);
+            first.send_raw(&cease).await;
+            poll_peer_not_established(&server, addrs[0]).await;
+        } else {
+            let addr = addrs[0].to_string();
+            let passive = SessionConfig {
+                passive_mode: Some(true),
+                ..Default::default()
+            };
+            server.client.remove_peer(addr.clone()).await.unwrap();
+            server.client.add_peer(addr, Some(passive)).await.unwrap();
+        }
+        second.send_raw(&eor).await;
+        poll_while(
+            || async { kernel.routes() == leftover },
+            Duration::from_millis(500),
+            reset,
+        )
+        .await;
+
+        let mut first = connect(addrs[0]).await;
+        fake_announce_prefix(&server, &mut first, &prefix, "10.0.0.0/24").await;
+        first.send_raw(&eor).await;
+        poll_kernel(&kernel, installed(&["10.0.0.0/24"], addrs[0])).await;
+    }
+}
+
 /// After a restart, a route whose next hop is reached through another BGP route
 /// stays in the kernel.
 #[tokio::test]
