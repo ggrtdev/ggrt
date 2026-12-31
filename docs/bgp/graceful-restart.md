@@ -92,8 +92,10 @@ stateDiagram-v2
   restart are removed.
 - When the peer is back, we remove the stale routes of each family for which it
   says it didn't keep forwarding (the F bit is 0), or that it no longer lists.
-- When LLGR starts, routes tagged NO_LLGR are dropped and the rest are tagged
-  LLGR_STALE. Any other path is preferred over an LLGR_STALE one.
+- When LLGR starts, routes tagged NO_LLGR after import policy are dropped and the
+  rest are tagged LLGR_STALE. Any other path is preferred over an LLGR_STALE one.
+  If import policy removes a NO_LLGR that the peer sent, we keep the route: RFC
+  9494 Section 4.2 says to drop it, but we let the operator decide.
 
 ### Route refresh
 

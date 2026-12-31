@@ -940,7 +940,7 @@ async fn test_failed_reconnect_drops_gr_stale_routes() {
 
 /// RFC 9494 Section 4.2: an RPKI update during the LLGR phase keeps stale
 /// paths LLGR_STALE and doesn't bring back a path that import policy tagged
-/// NO_LLGR.
+/// NO_LLGR. Neither does a policy change.
 #[tokio::test]
 async fn test_llgr_survives_vrp_update() {
     let mut cache = FakeTcpCache::listen().await;
@@ -1050,6 +1050,15 @@ async fn test_llgr_survives_vrp_update() {
     assert_eq!(routes.len(), 1);
     assert!(route_has_prefix(&routes[0], "10.0.0.0/24"));
     assert!(routes[0].paths[0].communities.contains(&LLGR_STALE));
+
+    // The new policy doesn't tag 10.2.0.0/24.
+    apply_import_accept_all(&server, "127.0.0.2").await;
+    poll_while(
+        || async { list().await.len() == 1 },
+        Duration::from_secs(2),
+        "10.2.0.0/24 came back after the import policy changed",
+    )
+    .await;
 }
 
 /// RFC 4271 Section 3 and RFC 9494 Section 4.2: an import policy committed
@@ -1133,4 +1142,71 @@ async fn test_import_policy_change_applies_to_stale_routes() {
         )
         .await;
     }
+}
+
+/// A peer sends a route with NO_LLGR and our import policy removes the tag. The
+/// route is kept when LLGR starts, and removed at End-of-RIB.
+#[tokio::test]
+async fn test_llgr_policy_removes_no_llgr() {
+    let (server, mut fake) = setup_llgr(1, 600).await;
+    let remove_no_llgr = StatementConfig {
+        conditions: None,
+        actions: Some(ActionsConfig {
+            accept: Some(true),
+            remove_communities: vec![NO_LLGR.to_string()],
+            ..Default::default()
+        }),
+    };
+    server
+        .client
+        .add_policy("remove-no-llgr".to_string(), vec![remove_no_llgr], None)
+        .await
+        .unwrap();
+    apply_policy_to_common_families(&server, "127.0.0.2", "import", "remove-no-llgr").await;
+
+    fake.send_raw(&build_raw_update(
+        &[],
+        &[
+            &attr_origin_igp(),
+            &attr_as_path_2byte(vec![65002]),
+            &attr_nh(Ipv4Addr::new(127, 0, 0, 2)),
+            &attr_comms(&[NO_LLGR]),
+        ],
+        &[24, 10, 0, 0],
+        None,
+    ))
+    .await;
+    poll_until(
+        || async {
+            server
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await
+                .is_ok_and(|routes| routes.len() == 1)
+        },
+        "Timeout waiting for the route",
+    )
+    .await;
+
+    drop(fake);
+    poll_llgr_stale(&server, "10.0.0.0/24").await;
+
+    // The peer comes back and sends only End-of-RIB.
+    poll_peer_not_established(&server, "127.0.0.2").await;
+    let mut fake = FakePeer::connect_and_handshake_llgr(
+        Some("127.0.0.2"),
+        &server,
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        1,
+        600,
+    )
+    .await;
+    fake.send_raw(&build_raw_update(&[], &[], &[], None)).await;
+    poll_routes_swept(
+        &server,
+        "stale route kept after End-of-RIB",
+        Duration::from_secs(5),
+    )
+    .await;
 }
