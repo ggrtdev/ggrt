@@ -28,9 +28,12 @@ use ggrt::bgp::wire::evpn_nlri::{
 };
 use ggrt::bgp::wire::msg_update::{attr_flags, attr_type_code, NextHopAddr};
 use ggrt::bgp::wire::rd::RouteDistinguisher;
+use ggrt::bgp::wire::tunnel::{Encapsulation, TunnelEncap, TunnelEndpoint, TunnelTlv, TunnelType};
+use ggrt::conf::bgp::BgpConfig;
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::slice;
 
 const AFI_L2VPN: [u8; 2] = [0, 25];
 const SAFI_EVPN: u8 = 70;
@@ -73,20 +76,24 @@ async fn setup_reflector() -> (TestServer, FakePeer, FakePeer) {
             .add_peer(addr.clone(), Some(evpn_session_config()))
             .await
             .unwrap();
-        let mp_evpn = vec![1, 4, AFI_L2VPN[0], AFI_L2VPN[1], 0, SAFI_EVPN];
-        let client = FakePeer::connect_and_handshake(
-            Some(&addr),
-            &server,
-            65001,
-            Ipv4Addr::new(last_octet, last_octet, last_octet, last_octet),
-            Some(vec![mp_evpn, build_capability_4byte_asn(65001)]),
-        )
-        .await;
-        clients.push(client);
+        clients.push(connect_client(&server, &addr).await);
     }
     let client_b = clients.pop().unwrap();
     let client_a = clients.pop().unwrap();
     (server, client_a, client_b)
+}
+
+/// Connect to `server` from `addr` as an EVPN client.
+async fn connect_client(server: &TestServer, addr: &str) -> FakePeer {
+    let mp_evpn = vec![1, 4, AFI_L2VPN[0], AFI_L2VPN[1], 0, SAFI_EVPN];
+    FakePeer::connect_and_handshake(
+        Some(addr),
+        server,
+        65001,
+        addr.parse().unwrap(),
+        Some(vec![mp_evpn, build_capability_4byte_asn(65001)]),
+    )
+    .await
 }
 
 fn rd(value: u16) -> RouteDistinguisher {
@@ -348,6 +355,119 @@ async fn test_evpn_invalid_tunnel_removed() {
     let update = client_b.read_update().await;
     assert_eq!(update.evpn_nlri_list(), vec![mac_ip_route(100)]);
     assert_eq!(update.tunnel_encap().unwrap().to_bytes(), valid);
+}
+
+/// VXLAN tunnels on type 2 and type 5 routes (RFC 9012 Section 9.2.2): received
+/// ones are reflected with the route's own VNI unchanged, and an export policy
+/// attaches them by route type.
+#[tokio::test]
+async fn test_evpn_vxlan_tunnels() {
+    let config = BgpConfig::from_conf_str(
+        "service bgp {
+  asn 65001
+  router-id 1.1.1.1
+  listen-addr 127.0.0.1:0
+  tunnel vxlan-port {
+    type vxlan
+    udp-port 8472
+  }
+  tunnel plain-vxlan {
+    type vxlan
+  }
+  tunnel gateway {
+    type vxlan
+    endpoint 10.0.0.9
+    vn-id 6000
+    mac 02:00:00:00:00:09
+  }
+  policy attach {
+    statement received {
+      match tunnel-color 10
+      accept
+    }
+    statement macs {
+      match evpn-route-type mac-ip
+      set tunnel-encap vxlan-port,plain-vxlan
+      accept
+    }
+    statement prefixes {
+      match evpn-route-type ip-prefix
+      set tunnel-encap gateway
+      accept
+    }
+    default accept
+  }
+  peer client-a {
+    addr 127.0.0.2
+    remote-as 65001
+    passive true
+    rr-client true
+    tunnel-encap-accept true
+    family l2vpn evpn {}
+  }
+  peer client-b {
+    addr 127.0.0.3
+    remote-as 65001
+    passive true
+    rr-client true
+    tunnel-encap-send true
+    family l2vpn evpn {
+      export policy attach
+    }
+  }
+}
+",
+    )
+    .unwrap();
+    let server = start_test_server(config).await;
+    let mut client_a = connect_client(&server, "127.0.0.2").await;
+    let mut client_b = connect_client(&server, "127.0.0.3").await;
+
+    let vxlan = |endpoint| TunnelTlv::new(TunnelType::Vxlan, endpoint);
+    let endpoint = TunnelEndpoint::Addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+    let received = vxlan(endpoint.clone())
+        .with_encapsulation(&Encapsulation::VirtualNetwork {
+            vn_id: Some(7000),
+            mac: None,
+        })
+        .with_color(10);
+    let vxlan_port = vxlan(TunnelEndpoint::NextHop).with_udp_port(8472);
+    let gateway = vxlan(endpoint).with_encapsulation(&Encapsulation::VirtualNetwork {
+        vn_id: Some(6000),
+        mac: Some([0x02, 0, 0, 0, 0, 0x09]),
+    });
+    let [mac_ip, _, _, _, multicast, ip_prefix] = evpn_routes().try_into().unwrap();
+    let with_encap = ext_comms();
+    let without_encap = with_encap[..1].to_vec();
+    // (route, tunnel received, tunnel sent, ext communities sent)
+    let cases = [
+        (&mac_ip, Some(&received), Some(&received), &with_encap),
+        (&ip_prefix, Some(&received), Some(&received), &with_encap),
+        (&mac_ip, None, Some(&vxlan_port), &with_encap),
+        (&ip_prefix, None, Some(&gateway), &without_encap),
+        (&multicast, None, None, &with_encap),
+    ];
+    for (route, received, sent, sent_comms) in cases {
+        let attr = received.map_or(vec![], |tunnel| {
+            let tunnels = vec![tunnel.clone()];
+            attr_tunnel_encap(&TunnelEncap { tunnels }.to_bytes())
+        });
+        client_a
+            .send_raw(&announce_with(slice::from_ref(route), &attr))
+            .await;
+        let update = client_b.read_update().await;
+        assert_eq!(update.evpn_nlri_list(), slice::from_ref(route));
+        assert_eq!(
+            update.tunnel_encap().map(|encap| encap.tunnels),
+            sent.map(|tunnel| vec![tunnel.clone()]),
+            "{route:?}, received {received:?}"
+        );
+        assert_eq!(
+            update.ext_comms().as_ref(),
+            Some(sent_comms),
+            "{route:?}, received {received:?}"
+        );
+    }
 }
 
 /// gRPC lists each route by its type's key, and the fields outside the key with

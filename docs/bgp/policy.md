@@ -176,6 +176,8 @@ policy vni-100 {
   MPLS label 100. It can match another MPLS route by chance: label 100 with the
   bottom-of-stack bit set is 1601 as a 24-bit number, so `match evpn-vni 1601` matches it.
   Add `match tunnel-type vxlan` to rule that out.
+- `match evpn-vni` doesn't look at the `vn-id` of a tunnel, which VTEPs use
+  [instead of the route's VNI](tunnel-encapsulation.md#vxlan-on-evpn-routes).
 - `match prefix` and `match prefix-set` match only IPv4 and IPv6 routes, not the prefix of a
   type 5 route.
 
