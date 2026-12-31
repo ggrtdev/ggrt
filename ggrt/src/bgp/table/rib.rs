@@ -148,6 +148,63 @@ impl Destination {
         path_ids.free_all(freed);
         true
     }
+
+    /// Remove the stale paths `peer_ip` sent, from the Loc-RIB and the
+    /// Adj-RIB-In. Returns true if the Loc-RIB changed.
+    fn remove_stale(
+        &mut self,
+        peer_ip: IpAddr,
+        path_ids: &mut impl PathIdAllocator,
+        tie_break: TieBreak,
+    ) -> bool {
+        let stale_ids: Vec<_> = self
+            .received_from(peer_ip)
+            .filter(|path| path.stale)
+            .map(|path| path.remote_path_id)
+            .collect();
+        self.received
+            .retain(|path| !path.is_from_peer(peer_ip) || !path.stale);
+        self.remove_paths(path_ids, tie_break, |path| {
+            path.is_from_peer(peer_ip) && stale_ids.contains(&path.remote_path_id)
+        })
+    }
+
+    /// Start LLGR for the stale paths `peer_ip` sent. Those with NO_LLGR in the
+    /// Loc-RIB are removed, from the Adj-RIB-In too. Returns true if the Loc-RIB
+    /// changed.
+    fn start_llgr(
+        &mut self,
+        peer_ip: IpAddr,
+        path_ids: &mut impl PathIdAllocator,
+        tie_break: TieBreak,
+    ) -> bool {
+        let mut changed = false;
+        let mut no_llgr_ids = Vec::new();
+        for AcceptedPath { path, .. } in &mut self.accepted {
+            let stale = path.is_from_peer(peer_ip)
+                && self
+                    .received
+                    .iter()
+                    .any(|received| received.stale && received.matches_remote(path));
+            if !stale {
+                continue;
+            }
+            changed = true;
+            if !filter_and_mark_llgr_stale(Arc::make_mut(path)) {
+                no_llgr_ids.push(path.remote_path_id);
+            }
+        }
+        for id in no_llgr_ids {
+            self.remove_received(peer_ip, id);
+            self.remove_paths(path_ids, tie_break, |path| {
+                path.is_from_peer(peer_ip) && path.remote_path_id == id
+            });
+        }
+        if changed {
+            self.rank(tie_break);
+        }
+        changed
+    }
 }
 
 /// Result of a change to the Loc-RIB.
@@ -807,60 +864,38 @@ impl<A: PathIdAllocator> Rib<A> {
 
     /// Remove the peer's stale paths of the families.
     pub fn sweep_stale(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        self.edit_stale(peer_ip, afi_safis, |_| false)
+        let prefer_current = self.config.prefer_current_path;
+        let mut delta = RouteDelta::new();
+        for afi_safi in afi_safis {
+            self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
+                let old_best = dest.best().cloned();
+                let tie_break = TieBreak {
+                    current_best: old_best.as_deref(),
+                    prefer_current,
+                };
+                if dest.remove_stale(peer_ip, path_ids, tie_break) {
+                    delta.record(dest, old_best.as_ref());
+                }
+            });
+        }
+        delta
     }
 
     /// RFC 9494: move the peer's stale paths of the families to the LLGR
     /// phase.
     pub fn apply_llgr(&mut self, peer_ip: IpAddr, afi_safis: &[AfiSafi]) -> RouteDelta {
-        self.edit_stale(peer_ip, afi_safis, |path| {
-            filter_and_mark_llgr_stale(Arc::make_mut(path))
-        })
-    }
-
-    /// Keep the peer's stale paths of the families for which `keep` returns
-    /// true, received and accepted alike.
-    fn edit_stale(
-        &mut self,
-        peer_ip: IpAddr,
-        afi_safis: &[AfiSafi],
-        keep: impl Fn(&mut Arc<Path>) -> bool,
-    ) -> RouteDelta {
         let prefer_current = self.config.prefer_current_path;
         let mut delta = RouteDelta::new();
         for afi_safi in afi_safis {
             self.edit_peer(Some(*afi_safi), peer_ip, |dest, path_ids| {
-                let mut stale_ids = Vec::new();
-                dest.received.retain_mut(|path| {
-                    if !path.stale || !path.is_from_peer(peer_ip) {
-                        return true;
-                    }
-                    stale_ids.push(path.remote_path_id);
-                    keep(path)
-                });
                 let old_best = dest.best().cloned();
-                let mut visited = false;
-                let mut freed = Vec::new();
-                dest.accepted.retain_mut(|AcceptedPath { path, .. }| {
-                    if !path.is_from_peer(peer_ip) || !stale_ids.contains(&path.remote_path_id) {
-                        return true;
-                    }
-                    visited = true;
-                    if keep(path) {
-                        return true;
-                    }
-                    freed.extend(path.local_path_id);
-                    false
-                });
-                if !visited {
-                    return;
-                }
-                dest.rank(TieBreak {
+                let tie_break = TieBreak {
                     current_best: old_best.as_deref(),
                     prefer_current,
-                });
-                path_ids.free_all(freed);
-                delta.record(dest, old_best.as_ref());
+                };
+                if dest.start_llgr(peer_ip, path_ids, tie_break) {
+                    delta.record(dest, old_best.as_ref());
+                }
             });
         }
         delta
@@ -1245,7 +1280,7 @@ mod tests {
 
     #[test]
     fn test_llgr() {
-        // NO_LLGR paths go, the rest get LLGR_STALE, received and accepted.
+        // NO_LLGR paths go, the rest get LLGR_STALE in the Loc-RIB.
         let mut rib = Rib::default();
         let routes = vec![
             announce(1, Some(PathId::from(1))),
@@ -1279,7 +1314,7 @@ mod tests {
             received,
             vec![
                 (Some(PathId::from(1)), false),
-                (Some(PathId::from(2)), true)
+                (Some(PathId::from(2)), false)
             ]
         );
         let mut accepted: Vec<_> = dest
