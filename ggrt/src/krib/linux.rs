@@ -393,6 +393,11 @@ pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
     if payload.len() < RTMSG_LEN {
         return None;
     }
+    // Routes for only one source prefix or TOS don't apply to a next hop lookup.
+    let (src_len, tos) = (payload[2], payload[3]);
+    if src_len != 0 || tos != 0 {
+        return None;
+    }
     let family = i32::from(payload[0]);
     let prefix_len = payload[1];
     let mut table = u32::from(payload[4]);
@@ -469,8 +474,8 @@ pub(super) fn decode_route(payload: &[u8]) -> Option<ObservedRoute> {
 /// `ObservedRoute::other_attrs` of an `RTM_NEWROUTE` or `RTM_DELROUTE` payload.
 /// Leaves out what changes on a live route: its age and its next hops.
 fn encode_other_attrs(payload: &[u8]) -> Box<[u8]> {
-    let (tos, protocol, scope) = (payload[3], payload[5], payload[6]);
-    let mut buf = vec![tos, protocol, scope];
+    let (protocol, scope) = (payload[5], payload[6]);
+    let mut buf = vec![protocol, scope];
     for (attr_type, data) in parse_rtattrs(&payload[RTMSG_LEN..]) {
         match attr_type {
             // `ObservedRoute` has them.
@@ -1043,6 +1048,10 @@ mod tests {
         let mut dead = rtnexthop(3, "192.0.2.2".parse().unwrap(), 1);
         dead[2] = RTNH_F_DEAD;
         let one_dead = [rtnexthop(2, "192.0.2.1".parse().unwrap(), 1), dead].concat();
+        let mut one_tos = other_route("10.0.0.0/8", RTN_UNICAST, 0, slice::from_ref(&oif));
+        one_tos[3] = 0x10;
+        let mut one_source = other_route("2001:db8::/32", RTN_UNICAST, 0, slice::from_ref(&oif));
+        one_source[2] = 48;
         let cases = [
             (
                 "gateway",
@@ -1162,6 +1171,8 @@ mod tests {
                 ),
                 None,
             ),
+            ("one TOS", one_tos, None),
+            ("one source prefix", one_source, None),
         ];
         for (name, payload, expected) in cases {
             let decoded = decode_route(&payload);
@@ -1258,7 +1269,6 @@ mod tests {
                 payload(0, &[(RTA_METRICS, vec![1; 8])]),
                 false,
             ),
-            ("TOS", plain.clone(), with_header(3, 0x10), false),
             (
                 "protocol",
                 plain.clone(),
