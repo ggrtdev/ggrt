@@ -17,6 +17,7 @@ use ggrt::bgp::rpki::rtr::{
     ParseError, Serial, SerialNotify,
 };
 use ggrt::bgp::rpki::vrp::Vrp;
+use ggrt::conf::testutil::TempDir;
 use ggrt::net::IpNetwork;
 use russh::keys::ssh_key::{self, rand_core::OsRng};
 use russh::keys::{Algorithm, PrivateKey};
@@ -271,6 +272,7 @@ impl FakeTcpCache {
 pub struct FakeSshCache {
     addr: String,
     client_key_path: String,
+    _tempdir: TempDir,
     pub cache: FakeCache<ChannelStream<Msg>>,
     channel_rx: tokio::sync::mpsc::Receiver<Channel<Msg>>,
 }
@@ -290,7 +292,8 @@ impl FakeSshCache {
         let server_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
         let client_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
 
-        let client_key_path = format!("/tmp/bgpgg_test_ssh_key_{}", std::process::id());
+        let tempdir = TempDir::new().unwrap();
+        let client_key_path = tempdir.path().join("ssh_key").display().to_string();
         let key_pem = client_key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         std::fs::write(&client_key_path, key_pem.as_bytes()).unwrap();
 
@@ -328,6 +331,7 @@ impl FakeSshCache {
         FakeSshCache {
             addr,
             client_key_path,
+            _tempdir: tempdir,
             cache: FakeCache::new(),
             channel_rx,
         }
@@ -356,12 +360,6 @@ impl FakeSshCache {
 
     pub async fn send_vrps(&mut self, vrps: &[Vrp]) {
         self.cache.send_vrps(vrps).await;
-    }
-}
-
-impl Drop for FakeSshCache {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.client_key_path);
     }
 }
 

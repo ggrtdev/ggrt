@@ -376,17 +376,6 @@ impl Path {
                 .first()
                 .is_some_and(|segment| is_confed_segment(segment.segment_type))
     }
-
-    /// Extract origin AS from AS_PATH (RFC 6811 Section 2).
-    /// Returns None for empty AS_PATH (caller should use local AS).
-    /// Returns Some(0) for AS_SET/confederation final segment (cannot match any VRP).
-    pub fn origin_as(&self) -> Option<u32> {
-        let last = self.as_path().last()?;
-        match last.segment_type {
-            AsPathSegmentType::AsSequence => last.asn_list.last().map(|asn| asn.get()),
-            _ => Some(0),
-        }
-    }
 }
 
 /// A path in the Loc-RIB.
@@ -1428,79 +1417,6 @@ mod tests {
         // Same remote_path_id, different source -> no match
         path4.update_attrs(|attrs| attrs.source = ebgp_source(test_ip(2), test_bgp_id(2)));
         assert!(!path3.matches_remote(&path4));
-    }
-
-    #[test]
-    fn test_origin_as() {
-        let tests = [
-            (
-                "normal AS_SEQUENCE with two ASNs",
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
-                }],
-                Some(65002),
-            ),
-            (
-                "single AS in AS_SEQUENCE",
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSequence,
-                    asn_list: vec![Asn::new(65001).unwrap()],
-                }],
-                Some(65001),
-            ),
-            ("empty AS_PATH", vec![], None),
-            (
-                "AS_SET as final segment",
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsSet,
-                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
-                }],
-                Some(0),
-            ),
-            (
-                "AS_CONFED_SEQUENCE as final segment",
-                vec![AsPathSegment {
-                    segment_type: AsPathSegmentType::AsConfedSequence,
-                    asn_list: vec![Asn::new(65001).unwrap()],
-                }],
-                Some(0),
-            ),
-            (
-                "AS_SEQUENCE then AS_SET - last segment is AS_SET",
-                vec![
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![Asn::new(65001).unwrap()],
-                    },
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![Asn::new(65002).unwrap()],
-                    },
-                ],
-                Some(0),
-            ),
-            (
-                "AS_SET then AS_SEQUENCE - last segment is AS_SEQUENCE",
-                vec![
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSet,
-                        asn_list: vec![Asn::new(65001).unwrap()],
-                    },
-                    AsPathSegment {
-                        segment_type: AsPathSegmentType::AsSequence,
-                        asn_list: vec![Asn::new(65002).unwrap(), Asn::new(65003).unwrap()],
-                    },
-                ],
-                Some(65003),
-            ),
-        ];
-
-        for (name, as_path, expected) in tests {
-            let mut path = make_base_path();
-            path.update_attrs(|attrs| attrs.as_path = as_path.into());
-            assert_eq!(path.origin_as(), expected, "test case: {}", name);
-        }
     }
 
     #[test]

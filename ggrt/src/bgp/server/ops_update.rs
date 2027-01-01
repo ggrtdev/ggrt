@@ -19,7 +19,7 @@ use super::{AdminState, BgpServer, BmpOp, PeerInfo};
 use crate::bgp::log::{info, warn};
 use crate::bgp::peer::{BgpState, PeerDownReason, PeerOp};
 use crate::bgp::policy::{AfiSafiPolicies, PolicyResult};
-use crate::bgp::rpki::vrp::{RpkiValidation, Vrp, VrpTable};
+use crate::bgp::rpki::vrp::{route_origin_as, RpkiValidation, Vrp, VrpTable};
 use crate::bgp::table::{
     filter_and_mark_llgr_stale, ImportDecision, Interned, Path, PathAttrs, PendingRoute,
     RouteDelta, RouteKey, SessionType, DEFAULT_LOCAL_PREF,
@@ -184,8 +184,7 @@ fn has_route_reflector_loop(path: &Path, local_bgp_id: Ipv4Addr, cluster_id: Ipv
     path.cluster_list().contains(&cluster_id)
 }
 
-/// The RPKI state of a path. Only prefixes are validated. The origin of an
-/// empty AS_PATH is the local AS (RFC 6811 Section 2).
+/// The RPKI state of a path. Only prefixes are validated.
 pub(super) fn validate_origin(
     vrp_table: &VrpTable,
     local_asn: Asn,
@@ -195,8 +194,7 @@ pub(super) fn validate_origin(
     let RouteKey::Prefix(prefix) = route_key else {
         return RpkiValidation::NotFound;
     };
-    let origin = path.origin_as().unwrap_or(local_asn.get());
-    vrp_table.validate(*prefix, origin)
+    vrp_table.validate(*prefix, route_origin_as(path.as_path(), local_asn))
 }
 
 /// Shared import policy evaluation: stamp RPKI validation state, run the

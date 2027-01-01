@@ -28,7 +28,7 @@ use crate::bgp::rpki::vrp::{RpkiValidation, Vrp};
 use crate::bgp::table::{PathAttrs, Rib, Route, RouteKey, RoutePath};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{
-    bmp_block_from_config, rpki_block_from_config, ActionsConfig, BmpConfig, DefinedSetConfig,
+    bmp_block_from_config, rpki_block_from_config, ActionsConfig, Asn, BmpConfig, DefinedSetConfig,
     PeerConfig, RpkiCacheConfig, StatementConfig,
 };
 use crate::conf::fs::config_hash;
@@ -710,7 +710,7 @@ impl BgpServer {
         origin_as: u32,
         response: oneshot::Sender<Result<(RpkiValidation, Vec<Vrp>), Error>>,
     ) {
-        let validation = self.vrp_table.validate(prefix, origin_as);
+        let validation = self.vrp_table.validate(prefix, Asn::new(origin_as));
         let covering = self.vrp_table.covering_vrps(prefix);
         let _ = response.send(Ok((validation, covering)));
     }
