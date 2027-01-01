@@ -17,9 +17,10 @@ pub use utils::*;
 
 use ggrt::conf::bgp::{Afi, Asn, Safi};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 
 use ggrt::bgp::grpc::proto::{
     add_route_request, extended_community, AddIpRouteRequest, AddRouteRequest, AfiSafiConfig,
@@ -83,10 +84,11 @@ fn assert_all_modes(ggrt: &Ggrt, cmd: &str, expected: &[&str]) {
 }
 
 /// Regression: show commands must work when the RIB is bigger than
-/// tonic's 4 MB unary decode limit.
+/// tonic's 4 MB unary decode limit, and route listings must print routes as
+/// they arrive instead of holding the whole table.
 #[tokio::test]
 async fn show_bgp_large_table() {
-    let ggrt = Ggrt::new(SEED_EMPTY).await;
+    let mut ggrt = Ggrt::new(SEED_EMPTY).await;
     let num_routes: u32 = 4000;
     let large_comms: Vec<LargeCommunity> = (0..200)
         .map(|i| LargeCommunity {
@@ -123,6 +125,29 @@ async fn show_bgp_large_table() {
         let out = ggrt.ggsh_cmd(args);
         assert!(out.contains(expected), "{:?} missing {:?}", args, expected);
     }
+
+    // The table is far bigger than the pipe and socket buffers, so ggsh is
+    // still receiving routes when we have read only its first line.
+    let mut ggsh = ggrt
+        .ggsh_command()
+        .args(["show", "bgp", "routes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ggsh");
+    let mut stdout = BufReader::new(ggsh.stdout.take().unwrap());
+    let mut out = String::new();
+    stdout.read_line(&mut out).expect("read first route");
+    assert!(out.contains("10."), "not a route: {:?}", out);
+
+    ggrt.stop();
+    stdout.read_to_string(&mut out).expect("read ggsh output");
+    let status = ggsh.wait().expect("wait ggsh");
+    assert!(
+        !status.success() && !out.contains("Total routes"),
+        "ggsh had the whole table before it printed the first route"
+    );
 }
 
 #[tokio::test]

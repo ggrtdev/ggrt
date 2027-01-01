@@ -53,6 +53,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tokio::net::TcpSocket;
 use tokio::time::timeout;
+use tokio_stream::StreamExt;
 use tonic::Code;
 
 #[tokio::test]
@@ -862,6 +863,14 @@ async fn test_add_route_stream_with_invalid_route() {
     assert_eq!(routes.len(), 2);
 }
 
+async fn list_routes(server: &TestServer, req: ListRoutesRequest, use_stream: bool) -> Vec<Route> {
+    if !use_stream {
+        return server.client.list_routes(req).await.unwrap();
+    }
+    let stream = server.client.list_routes_stream(req).await.unwrap();
+    stream.collect::<Result<_, _>>().await.unwrap()
+}
+
 async fn test_list_routes_impl(use_stream: bool) {
     let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
 
@@ -908,19 +917,7 @@ async fn test_list_routes_impl(use_stream: bool) {
     .await;
 
     // Test 1: GLOBAL - Should see all routes (5 from peer + 5 local)
-    let global_routes = if use_stream {
-        server1
-            .client
-            .list_routes_stream(ListRoutesRequest::default())
-            .await
-            .unwrap()
-    } else {
-        server1
-            .client
-            .list_routes(ListRoutesRequest::default())
-            .await
-            .unwrap()
-    };
+    let global_routes = list_routes(&server1, ListRoutesRequest::default(), use_stream).await;
     assert_eq!(global_routes.len(), 10);
 
     // Test 2: ADJ_IN - Should only see routes received from server2
@@ -929,19 +926,7 @@ async fn test_list_routes_impl(use_stream: bool) {
         peer_addr: Some(server2.addr.to_string()),
         ..Default::default()
     };
-    let adj_in_routes = if use_stream {
-        server1
-            .client
-            .list_routes_stream(adj_in_req.clone())
-            .await
-            .unwrap()
-    } else {
-        server1
-            .client
-            .list_routes(adj_in_req.clone())
-            .await
-            .unwrap()
-    };
+    let adj_in_routes = list_routes(&server1, adj_in_req, use_stream).await;
 
     // Export policy prepends server2's ASN: [] -> [65002]
     // eBGP: no LOCAL_PREF
@@ -969,19 +954,7 @@ async fn test_list_routes_impl(use_stream: bool) {
         peer_addr: Some(server2.addr.to_string()),
         ..Default::default()
     };
-    let adj_out_routes = if use_stream {
-        server1
-            .client
-            .list_routes_stream(adj_out_req.clone())
-            .await
-            .unwrap()
-    } else {
-        server1
-            .client
-            .list_routes(adj_out_req.clone())
-            .await
-            .unwrap()
-    };
+    let adj_out_routes = list_routes(&server1, adj_out_req, use_stream).await;
 
     // Export policy prepends server1's ASN: [] -> [65001]
     // eBGP: no LOCAL_PREF, NEXT_HOP rewritten to local session address

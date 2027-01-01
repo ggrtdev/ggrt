@@ -64,6 +64,7 @@ use std::path::PathBuf;
 use tokio::net::UnixStream;
 use tokio_stream::StreamExt;
 use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::Streaming;
 use tower::service_fn;
 
 /// Channel to `unix:<path>` or a URL such as `http://host:port`.
@@ -129,23 +130,17 @@ impl BgpClient {
             .routes)
     }
 
-    /// List routes using streaming.
+    /// Stream routes one at a time.
     pub async fn list_routes_stream(
         &self,
         req: ListRoutesRequest,
-    ) -> Result<Vec<Route>, tonic::Status> {
-        let mut stream = self
+    ) -> Result<Streaming<Route>, tonic::Status> {
+        Ok(self
             .inner
             .clone()
             .list_routes_stream(req)
             .await?
-            .into_inner();
-
-        let mut routes = Vec::new();
-        while let Some(route) = stream.next().await {
-            routes.push(route?);
-        }
-        Ok(routes)
+            .into_inner())
     }
 
     /// Get all configured peers
