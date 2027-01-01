@@ -30,7 +30,7 @@ use crate::bgp::wire::mp::AfiSafi;
 use crate::bgp::wire::msg_notification::{BgpError, CeaseSubcode, NotificationMessage};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::conf::bgp::{Asn, MaxPrefixAction, MaxPrefixSetting};
-use crate::net::IpNetwork;
+use crate::net::filter_uncovered;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -461,23 +461,23 @@ impl BgpServer {
         self.vrp_table.remove(&removed);
 
         // Includes routes import policy rejected, e.g. as Invalid.
-        let affected: HashSet<IpNetwork> = added
+        let changed = filter_uncovered(added.iter().chain(&removed).map(|vrp| vrp.prefix));
+        let keys: Vec<RouteKey> = changed
             .iter()
-            .chain(&removed)
-            .flat_map(|vrp| self.rib.subtree(&vrp.prefix))
+            .flat_map(|prefix| self.rib.subtree(prefix))
+            .map(RouteKey::Prefix)
             .collect();
-        if affected.is_empty() {
+        if keys.is_empty() {
             return;
         }
 
         info!(
-            affected_prefixes = affected.len(),
+            affected_prefixes = keys.len(),
             "re-evaluating routes after VRP change"
         );
 
         let local_asn = self.config.asn;
         let vrp_table = &self.vrp_table;
-        let keys: Vec<RouteKey> = affected.into_iter().map(RouteKey::Prefix).collect();
         let mut delta = self.rib.revalidate_local_paths(&keys, |key, path| {
             validate_origin(vrp_table, local_asn, key, path)
         });

@@ -31,6 +31,7 @@ use ggrt::net::{IpNetwork, Ipv4Net, Ipv6Net};
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpSocket;
 use utils::rtr::{FakeCache, FakeSshCache, FakeTcpCache};
 
 fn vrp4(a: u8, b: u8, c: u8, d: u8, prefix_length: u8, max_length: u8, origin_as: u32) -> Vrp {
@@ -78,7 +79,7 @@ fn rpki_v6_route(prefix: &str, state: RpkiValidation, nh: &str, peer: &TestServe
     )
 }
 
-/// Start a server with RPKI caches and a single peer, chained together.
+/// Start a server with a single peer, chained together, then add its RPKI caches.
 async fn setup_rpki_peer(
     rpki_caches: Vec<RpkiCacheConfig>,
     peer_asn: u32,
@@ -87,7 +88,6 @@ async fn setup_rpki_peer(
         asn: Asn::new(65001).unwrap(),
         listen_addr: "127.0.0.1:0".to_string(),
         router_id: Ipv4Addr::new(1, 1, 1, 1),
-        rpki_caches,
         ..Default::default()
     })
     .await;
@@ -106,6 +106,10 @@ async fn setup_rpki_peer(
         },
     )
     .await;
+    // After peering, which can outlast a short retry or expire interval.
+    for cache in rpki_caches {
+        server1.bgp.add_rpki_cache(cache).await.unwrap();
+    }
     (server1, server2)
 }
 
@@ -464,17 +468,21 @@ async fn test_rpki_vrp_update_reevaluation() {
     )])
     .await;
 
-    // Inject VRP: 10.0.0.0/8 max /24 AS 65002 -> all three routes become Valid
-    let vrp = vrp4(10, 0, 0, 0, 8, 24, 65002);
+    // One update with a VRP inside another: 10.0.0.0/24 is too long for the
+    // /8 VRP, and the /16 VRP allows 10.1.0.0/24.
+    let vrps = [
+        vrp4(10, 0, 0, 0, 8, 8, 65002),
+        vrp4(10, 1, 0, 0, 16, 24, 65002),
+    ];
     cache.send_notify().await;
     cache.read_serial_query().await;
-    cache.send_vrps(std::slice::from_ref(&vrp)).await;
+    cache.send_vrps(&vrps).await;
 
     poll_rib(&[(
         &server1,
         vec![
             rpki_v4_route("10.0.0.0/8", RpkiValidation::RpkiValid, &server2),
-            rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiValid, &server2),
+            rpki_v4_route("10.0.0.0/24", RpkiValidation::RpkiInvalid, &server2),
             rpki_v4_route("10.1.0.0/24", RpkiValidation::RpkiValid, &server2),
         ],
     )])
@@ -483,7 +491,7 @@ async fn test_rpki_vrp_update_reevaluation() {
     // Withdraw VRPs -> routes go back to NotFound
     cache.send_notify().await;
     cache.read_serial_query().await;
-    cache.send_vrp_withdrawals(std::slice::from_ref(&vrp)).await;
+    cache.send_vrp_withdrawals(&vrps).await;
 
     poll_rib(&[(
         &server1,
@@ -931,15 +939,22 @@ async fn test_rpki_cache_tiers() {
     for case in cases {
         let mut addrs = Vec::new();
         let mut rpki_caches = Vec::new();
+        let mut closed_ports = Vec::new();
         for (idx, (preference, mode)) in case.caches.iter().copied().enumerate() {
             let mut cache = FakeTcpCache::listen().await;
-            let addr = cache.addr();
+            let mut addr = cache.addr();
             let vrp = vrp4(10, idx as u8, 0, 0, 16, 24, 65003);
             match mode {
                 Mode::Up => {
                     tokio::spawn(cache.serve_vrps(vec![vrp]));
                 }
-                Mode::Down => {}
+                Mode::Down => {
+                    // Bound but not listening, so no other test gets the port.
+                    let closed = TcpSocket::new_v4().unwrap();
+                    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    addr = closed.local_addr().unwrap().to_string();
+                    closed_ports.push(closed);
+                }
                 Mode::Silent | Mode::NoData | Mode::Expires => {
                     tokio::spawn(async move {
                         cache.accept().await;
@@ -1076,7 +1091,7 @@ async fn test_rpki_unanswered_query_reconnects() {
     let (server1, server2) = setup_rpki_peer(
         vec![RpkiCacheConfig {
             addr: cache.addr(),
-            retry_interval: Some(1),
+            retry_interval: Some(3),
             ..Default::default()
         }],
         65002,
@@ -1108,7 +1123,7 @@ async fn test_rpki_ssh_stalled_handshake_reconnects() {
             transport: TransportType::Ssh,
             ssh_username: Some("test".to_string()),
             ssh_private_key_file: Some(cache.client_key_path().to_string()),
-            retry_interval: Some(1),
+            retry_interval: Some(3),
             ..Default::default()
         }],
         65002,
@@ -1134,7 +1149,7 @@ async fn test_rpki_no_data_available_retries_reset_query() {
     let (server1, server2) = setup_rpki_peer(
         vec![RpkiCacheConfig {
             addr: cache.addr(),
-            retry_interval: Some(1),
+            retry_interval: Some(3),
             ..Default::default()
         }],
         65002,
@@ -1248,7 +1263,7 @@ async fn test_rpki_expire_enforced() {
 
         if cache_gone {
             // Reconnects fail, so only the expire timer can drop the VRPs.
-            drop(cache);
+            tokio::spawn(cache.close_connections());
             poll_rib_with_timeout(
                 &[(
                     &server1,

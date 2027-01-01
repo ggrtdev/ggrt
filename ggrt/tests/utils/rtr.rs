@@ -232,6 +232,16 @@ impl FakeTcpCache {
         }
     }
 
+    /// Close the current connection and every new one. Keeps the port, so no
+    /// other test gets it.
+    pub async fn close_connections(mut self) {
+        self.cache.disconnect();
+        loop {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            drop(stream);
+        }
+    }
+
     pub async fn read_message(&mut self) -> Message {
         self.cache.read_message().await
     }
