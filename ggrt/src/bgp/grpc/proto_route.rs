@@ -323,6 +323,24 @@ mod tests {
                 None,
             ),
             (
+                request(|req| {
+                    req.prefix = "2001:db8:1::/48".to_string();
+                    req.next_hop = "2001:db8::1".to_string();
+                }),
+                None,
+            ),
+            (
+                request(|req| {
+                    req.prefix = "2001:db8:1::/48".to_string();
+                    req.next_hop = "0.0.0.0".to_string();
+                }),
+                None,
+            ),
+            (
+                request(|req| req.prefix = "2001:db8:1::/48".to_string()),
+                Some("needs an IPv6 nexthop"),
+            ),
+            (
                 request(|req| req.prefix = "10.1.0.0/33".to_string()),
                 Some("invalid prefix"),
             ),

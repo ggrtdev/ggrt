@@ -824,7 +824,7 @@ async fn test_add_route_stream() {
 async fn test_add_route_stream_with_invalid_route() {
     let server = start_test_server(test_config(65001, 1)).await;
 
-    // Create routes with one invalid prefix
+    // Create routes with one invalid prefix and one invalid next hop
     let routes_to_add = vec![
         AddRouteRequest {
             route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
@@ -844,6 +844,14 @@ async fn test_add_route_stream_with_invalid_route() {
         },
         AddRouteRequest {
             route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
+                prefix: "2001:db8:1::/48".to_string(),
+                next_hop: "192.168.1.2".to_string(),
+                origin: Origin::Igp as i32,
+                ..Default::default()
+            }))),
+        },
+        AddRouteRequest {
+            route: Some(add_route_request::Route::Ip(Box::new(AddIpRouteRequest {
                 prefix: "10.0.2.0/24".to_string(),
                 next_hop: "192.168.1.3".to_string(),
                 origin: Origin::Igp as i32,
@@ -855,7 +863,7 @@ async fn test_add_route_stream_with_invalid_route() {
     // Add routes using streaming API
     let count = server.client.add_route_stream(routes_to_add).await.unwrap();
 
-    // Should have added 2 routes (invalid one skipped)
+    // Should have added 2 routes (invalid ones skipped)
     assert_eq!(count, 2);
 
     // Verify only valid routes are in RIB

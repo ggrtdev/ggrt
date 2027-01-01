@@ -127,3 +127,32 @@ async fn test_peer_and_announce() {
     bgp2.shutdown().await.unwrap();
     assert_eq!(bgp1.peers().await.unwrap_err(), Error::Stopped);
 }
+
+#[tokio::test]
+async fn test_add_route_next_hop_family() {
+    let bgp = start(65001, Ipv4Addr::new(127, 0, 0, 1)).await;
+    let cases = [
+        ("10.0.0.0/24", "192.0.2.1", true),
+        ("10.0.1.0/24", "2001:db8::1", true),
+        ("2001:db8:1::/48", "2001:db8::1", true),
+        ("2001:db8:2::/48", "0.0.0.0", true),
+        ("2001:db8:3::/48", "192.0.2.1", false),
+    ];
+    for (prefix, next_hop, valid) in cases {
+        let key = RouteKey::Prefix(prefix.parse().unwrap());
+        let nh = NextHopAddr::from(next_hop.parse::<IpAddr>().unwrap());
+        let result = bgp.add_route(key.clone(), PathAttrs::local(nh)).await;
+        if valid {
+            assert_eq!(result, Ok(()), "{prefix} via {next_hop}");
+        } else {
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "{prefix} via {next_hop}: {result:?}"
+            );
+        }
+        let routes = bgp.routes(Table::Loc, None).await.unwrap();
+        let added = routes.iter().any(|route| route.key == key);
+        assert_eq!(added, valid, "{prefix} via {next_hop}");
+    }
+    bgp.shutdown().await.unwrap();
+}

@@ -104,7 +104,20 @@ pub(crate) fn parse_prefix_and_nexthop(
         IpAddr::V4(v4) => NextHopAddr::Ipv4(v4),
         IpAddr::V6(v6) => NextHopAddr::Ipv6(v6),
     };
+    check_originated_nh(&prefix, &nh)?;
     Ok((prefix, nh))
+}
+
+/// Check that a route we originate can have this next hop. IPv6 routes need an
+/// IPv6 one (RFC 2545 Section 3). 0.0.0.0 is our own address in either family.
+fn check_originated_nh(prefix: &IpNetwork, nh: &NextHopAddr) -> Result<(), String> {
+    match (prefix, nh) {
+        (IpNetwork::V6(_), NextHopAddr::Ipv4(addr)) if !addr.is_unspecified() => Err(format!(
+            "IPv6 prefix '{}' needs an IPv6 nexthop, not '{}'",
+            prefix, nh
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Reset type for peer reset operations

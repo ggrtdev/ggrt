@@ -271,7 +271,7 @@ message AddRouteRequest {
 // IP unicast route injection
 message AddIpRouteRequest {
     string prefix = 1;      // CIDR format (e.g., "10.0.0.0/24")
-    string next_hop = 2;    // IPv4 or IPv6 address
+    string next_hop = 2;    // IPv4 or IPv6 address, IPv6 or 0.0.0.0 (our own) for IPv6 prefixes
     Origin origin = 3;
     repeated AsPathSegment as_path = 4;
     optional uint32 local_pref = 5;
