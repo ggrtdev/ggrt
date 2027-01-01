@@ -27,7 +27,7 @@ use crate::krib::{
     IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, NhUpdate, RouteLookup,
 };
 use crate::net::IpNetwork;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::mem;
 use std::net::IpAddr;
@@ -134,7 +134,7 @@ impl Krib {
         let (metric, lookups) = match self.nhs.get(&nh) {
             Some(TrackedNh::Resolved(NhState::Reachable { metric, lookups })) => (metric, lookups),
             Some(TrackedNh::Pending { .. }) => return ImportDecision::Wait,
-            Some(TrackedNh::Resolved(NhState::Unreachable | NhState::Loop)) | None => {
+            Some(TrackedNh::Resolved(NhState::Unreachable | NhState::Loop { .. })) | None => {
                 return ImportDecision::Reject
             }
         };
@@ -227,7 +227,7 @@ fn log_state(nh: &Nh, state: &NhState) {
         NhState::Unreachable => {
             warn!(next_hop = ?nh, "next hop is unreachable, not using its routes");
         }
-        NhState::Loop => {
+        NhState::Loop { .. } => {
             warn!(
                 next_hop = ?nh,
                 "routes to the next hop need each other, not using its routes"
@@ -342,10 +342,10 @@ impl BgpServer {
 
     /// Selects again for the prefixes through next hops whose state changed.
     ///
-    /// Routes that need each other are dropped one next hop at a time, until
-    /// there is no loop. Say 10.1.0.0/16 has next hop 10.2.0.1, and 10.2.0.0/16
-    /// has next hop 10.1.0.1. We drop the route with the lowest next hop,
-    /// 10.2.0.0/16. Now 10.1.0.0/16 isn't in a loop anymore, so we keep it.
+    /// Of routes that need each other, we drop those with the lowest next hop.
+    /// Say 10.1.0.0/16 has next hop 10.2.0.1, and 10.2.0.0/16 has next hop
+    /// 10.1.0.1. We drop 10.2.0.0/16. Now 10.1.0.0/16 isn't in a loop anymore,
+    /// so we keep it, and the routes reached through it too.
     ///
     /// If we dropped both, both would look usable again. We would add them
     /// back, and the loop with them.
@@ -355,7 +355,6 @@ impl BgpServer {
             .into_iter()
             .map(|update| (update.nh, update.state))
             .collect();
-        let mut looping = BTreeSet::new();
         let mut changed = HashSet::new();
         for (nh, state) in latest {
             let used = match self.krib.nhs.get(&nh) {
@@ -364,24 +363,15 @@ impl BgpServer {
                 Some(TrackedNh::Resolved(NhState::Reachable { .. })) => true,
                 Some(_) => false,
             };
-            if used && state == NhState::Loop {
-                looping.insert(nh);
+            // Once the lowest is dropped, krib sends the others' new states.
+            if used && matches!(state, NhState::Loop { lowest } if lowest != nh) {
                 continue;
             }
             self.krib.set_nh_state(nh, state);
             changed.insert(nh);
         }
-        // A BTreeSet is sorted.
-        if let Some(lowest) = looping.pop_first() {
-            self.krib.set_nh_state(lowest, NhState::Loop);
-            changed.insert(lowest);
-        }
         let delta = self.reimport_routes(&changed);
         self.apply_delta(delta).await;
-        if !looping.is_empty() {
-            // Dropping the lowest may have ended their loop.
-            self.krib.client.track_nhs(looping.into_iter().collect());
-        }
     }
 
     /// Stops waiting for next hops that krib didn't answer for in time: they
@@ -617,7 +607,9 @@ mod tests {
             (
                 "in a loop",
                 on,
-                Some(TrackedNh::Resolved(NhState::Loop)),
+                Some(TrackedNh::Resolved(NhState::Loop {
+                    lowest: nh("10.255.0.1"),
+                })),
                 "10.0.0.0/24",
                 ImportDecision::Reject,
             ),
@@ -784,7 +776,7 @@ mod tests {
 
         // krib's answers are never read here.
         let second = nh("10.255.0.3");
-        let answered = NhState::Loop;
+        let answered = NhState::Loop { lowest: second };
         server.krib.set_nh_state(second, answered.clone());
         let now = Instant::now();
         for (time, first_expired) in [(now, false), (now + NH_ANSWER_TIMEOUT, true)] {
