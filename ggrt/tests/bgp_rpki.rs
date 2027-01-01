@@ -1500,3 +1500,57 @@ async fn test_rpki_local_routes_validated() {
     cache.send_vrp_withdrawals(&vrps).await;
     poll_received(&["10.0.0.0/24", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"]).await;
 }
+
+/// RFC 6811 Section 2: an AS_PATH that ends in an AS_SET has no origin AS, so
+/// no VRP matches it, not even one for an AS in the set.
+#[tokio::test]
+async fn test_rpki_as_set_origin() {
+    let mut cache = FakeTcpCache::listen().await;
+    let server = start_test_server(BgpConfig {
+        asn: Asn::new(65001).unwrap(),
+        listen_addr: "127.0.0.1:0".to_string(),
+        router_id: Ipv4Addr::new(1, 1, 1, 1),
+        rpki_caches: vec![RpkiCacheConfig {
+            addr: cache.addr(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .await;
+    cache.accept().await;
+    cache.read_reset_query().await;
+    cache.send_vrps(&[vrp4(10, 0, 0, 0, 8, 24, 65004)]).await;
+
+    for (prefix, expected) in [
+        ("10.1.0.0/24", RpkiValidation::RpkiInvalid),
+        ("20.1.0.0/24", RpkiValidation::RpkiNotFound),
+    ] {
+        announce_route(
+            &server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                as_path: vec![as_set(vec![65004])],
+                ..Default::default()
+            })),
+        )
+        .await;
+        poll_until(
+            || async {
+                let Ok(routes) = server
+                    .client
+                    .list_routes(ListRoutesRequest::default())
+                    .await
+                else {
+                    return false;
+                };
+                routes.iter().any(|route| {
+                    route_has_prefix(route, prefix)
+                        && route.paths[0].rpki_validation == i32::from(expected)
+                })
+            },
+            &format!("{prefix} is not {expected:?}"),
+        )
+        .await;
+    }
+}

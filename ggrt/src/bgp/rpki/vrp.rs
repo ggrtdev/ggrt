@@ -14,7 +14,8 @@
 
 //! VRP (Validated ROA Payload) storage and route origin validation per RFC 6811.
 
-use crate::conf::bgp::RpkiValidationConfig;
+use crate::bgp::wire::msg_update_types::{AsPathSegment, AsPathSegmentType};
+use crate::conf::bgp::{Asn, RpkiValidationConfig};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, Prefix, PrefixTrie};
 
 /// A Validated ROA Payload entry.
@@ -27,8 +28,9 @@ pub struct Vrp {
 
 impl Vrp {
     /// Returns true if this VRP covers a route with the given prefix length and origin AS.
-    fn covers(&self, route_prefix_len: u8, origin_as: u32) -> bool {
-        route_prefix_len <= self.max_length && self.origin_as != 0 && origin_as == self.origin_as
+    fn covers(&self, route_prefix_len: u8, origin_as: Option<Asn>) -> bool {
+        route_prefix_len <= self.max_length
+            && origin_as.is_some_and(|asn| asn.get() == self.origin_as)
     }
 }
 
@@ -76,6 +78,19 @@ pub fn rpki_validation_to_config(state: RpkiValidation) -> RpkiValidationConfig 
     }
 }
 
+/// The route origin AS (RFC 6811 Section 2). Our own AS if the AS_PATH is empty
+/// or ends in a confederation segment, None if it ends in an AS_SET.
+pub fn route_origin_as(as_path: &[AsPathSegment], local_asn: Asn) -> Option<Asn> {
+    let Some(last) = as_path.last() else {
+        return Some(local_asn);
+    };
+    match last.segment_type {
+        AsPathSegmentType::AsSequence => last.asn_list.last().copied(),
+        AsPathSegmentType::AsConfedSequence | AsPathSegmentType::AsConfedSet => Some(local_asn),
+        AsPathSegmentType::AsSet => None,
+    }
+}
+
 /// Table of VRPs indexed by prefix for efficient covering-prefix lookups.
 pub struct VrpTable {
     ipv4: PrefixTrie<Ipv4Net, Vec<Vrp>>,
@@ -114,13 +129,8 @@ impl VrpTable {
     ///
     /// Returns Valid if any covering VRP matches the prefix length and origin AS,
     /// Invalid if covering VRPs exist but none match, or NotFound if no VRPs cover
-    /// the prefix.
-    pub fn validate(&self, prefix: IpNetwork, origin_as: u32) -> RpkiValidation {
-        // Routes with AS 0 (AS_SET, confederation) cannot be validated.
-        if origin_as == 0 {
-            return RpkiValidation::NotFound;
-        }
-
+    /// the prefix. A route with no origin AS matches no VRP.
+    pub fn validate(&self, prefix: IpNetwork, origin_as: Option<Asn>) -> RpkiValidation {
         let covering = self.covering_vrps(prefix);
         if covering.is_empty() {
             return RpkiValidation::NotFound;
@@ -218,6 +228,87 @@ mod tests {
     }
 
     #[test]
+    fn test_route_origin_as() {
+        let tests = [
+            (
+                "normal AS_SEQUENCE with two ASNs",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
+                }],
+                Some(65002),
+            ),
+            (
+                "single AS in AS_SEQUENCE",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSequence,
+                    asn_list: vec![Asn::new(65001).unwrap()],
+                }],
+                Some(65001),
+            ),
+            ("empty AS_PATH", vec![], Some(65000)),
+            (
+                "AS_SET as final segment",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsSet,
+                    asn_list: vec![Asn::new(65001).unwrap(), Asn::new(65002).unwrap()],
+                }],
+                None,
+            ),
+            (
+                "AS_CONFED_SEQUENCE as final segment",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsConfedSequence,
+                    asn_list: vec![Asn::new(65001).unwrap()],
+                }],
+                Some(65000),
+            ),
+            (
+                "AS_CONFED_SET as final segment",
+                vec![AsPathSegment {
+                    segment_type: AsPathSegmentType::AsConfedSet,
+                    asn_list: vec![Asn::new(65001).unwrap()],
+                }],
+                Some(65000),
+            ),
+            (
+                "AS_SEQUENCE then AS_SET - last segment is AS_SET",
+                vec![
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSequence,
+                        asn_list: vec![Asn::new(65001).unwrap()],
+                    },
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSet,
+                        asn_list: vec![Asn::new(65002).unwrap()],
+                    },
+                ],
+                None,
+            ),
+            (
+                "AS_SET then AS_SEQUENCE - last segment is AS_SEQUENCE",
+                vec![
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSet,
+                        asn_list: vec![Asn::new(65001).unwrap()],
+                    },
+                    AsPathSegment {
+                        segment_type: AsPathSegmentType::AsSequence,
+                        asn_list: vec![Asn::new(65002).unwrap(), Asn::new(65003).unwrap()],
+                    },
+                ],
+                Some(65003),
+            ),
+        ];
+
+        let local_asn = Asn::new(65000).unwrap();
+        for (name, as_path, expected) in tests {
+            let origin_as = route_origin_as(&as_path, local_asn);
+            assert_eq!(origin_as.map(Asn::get), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn test_vrp_covers() {
         let cases = [
             (
@@ -265,7 +356,11 @@ mod tests {
         ];
 
         for (name, entry, route_len, origin_as, expected) in cases {
-            assert_eq!(entry.covers(route_len, origin_as), expected, "{name}");
+            assert_eq!(
+                entry.covers(route_len, Asn::new(origin_as)),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -329,7 +424,11 @@ mod tests {
             ),
         ];
         for (name, prefix, origin_as, expected) in cases {
-            assert_eq!(table.validate(prefix, origin_as), expected, "{name}");
+            assert_eq!(
+                table.validate(prefix, Asn::new(origin_as)),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -339,21 +438,26 @@ mod tests {
         table.add(&[vrp(v4(10, 0, 0, 0, 8), 24, 0)]);
 
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65001),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65001)),
             RpkiValidation::Invalid,
             "ASN 0 VRP covers but never matches"
         );
     }
 
     #[test]
-    fn test_origin_as_zero() {
+    fn test_validate_no_origin_as() {
         let mut table = VrpTable::new();
         table.add(&[vrp(v4(10, 0, 0, 0, 8), 24, 65001)]);
 
         assert_eq!(
-            table.validate(v4(10, 0, 0, 0, 8), 0),
+            table.validate(v4(10, 0, 0, 0, 8), None),
+            RpkiValidation::Invalid,
+            "no origin AS, covered by a VRP"
+        );
+        assert_eq!(
+            table.validate(v4(11, 0, 0, 0, 8), None),
             RpkiValidation::NotFound,
-            "origin AS 0 is always NotFound"
+            "no origin AS, no covering VRP"
         );
     }
 
@@ -387,7 +491,11 @@ mod tests {
             ),
         ];
         for (name, prefix, origin_as, expected) in cases {
-            assert_eq!(table.validate(prefix, origin_as), expected, "{name}");
+            assert_eq!(
+                table.validate(prefix, Asn::new(origin_as)),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -399,27 +507,27 @@ mod tests {
 
         table.add(&[vrp1.clone(), vrp2.clone()]);
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65001),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65001)),
             RpkiValidation::Valid
         );
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65002),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65002)),
             RpkiValidation::Valid
         );
 
         table.remove(&[vrp1]);
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65001),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65001)),
             RpkiValidation::Invalid
         );
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65002),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65002)),
             RpkiValidation::Valid
         );
 
         table.remove(&[vrp2]);
         assert_eq!(
-            table.validate(v4(10, 1, 0, 0, 16), 65001),
+            table.validate(v4(10, 1, 0, 0, 16), Asn::new(65001)),
             RpkiValidation::NotFound
         );
         assert!(table.is_empty());
@@ -433,14 +541,14 @@ mod tests {
         table.add(&[vrp1.clone(), vrp1.clone()]);
         assert_eq!(table.len(), 1);
         assert_eq!(
-            table.validate(v4(10, 0, 0, 0, 8), 65001),
+            table.validate(v4(10, 0, 0, 0, 8), Asn::new(65001)),
             RpkiValidation::Valid
         );
 
         table.add(&[vrp1]);
         assert_eq!(table.len(), 1);
         assert_eq!(
-            table.validate(v4(10, 0, 0, 0, 8), 65001),
+            table.validate(v4(10, 0, 0, 0, 8), Asn::new(65001)),
             RpkiValidation::Valid
         );
     }
@@ -500,7 +608,11 @@ mod tests {
             ),
         ];
         for (name, prefix, origin_as, expected) in cases {
-            assert_eq!(table.validate(prefix, origin_as), expected, "{name}");
+            assert_eq!(
+                table.validate(prefix, Asn::new(origin_as)),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -524,7 +636,7 @@ mod tests {
         assert!(table.is_empty());
         assert_eq!(table.len(), 0);
         assert_eq!(
-            table.validate(v4(10, 0, 0, 0, 8), 65001),
+            table.validate(v4(10, 0, 0, 0, 8), Asn::new(65001)),
             RpkiValidation::NotFound
         );
     }
