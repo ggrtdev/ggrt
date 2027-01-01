@@ -166,6 +166,8 @@ Some changes to a peer reset its session, see [Commit Constraints](../ggrt/ggsh.
 
 A peer cannot be both `rr-client` and `rs-client`. `rs-client` is also incompatible with receiving multiple paths (route servers use send-only ADD-PATH per RFC 7947).
 
+An `rs-client` gets the AS_PATH unchanged, without our AS. The exception is a route from our own AS with an empty AS_PATH: we add our AS, because an empty AS_PATH doesn't say which AS the route comes from. For example, we are AS 65000 and originate 10.99.1.0/24: clients get it with AS_PATH `65000`.
+
 If the `md5-key-file` is missing, unreadable or empty, we log an error and the peer stays down. After you fix the file:
 
 - We read it each time we connect to the peer, so our next attempt uses the key.
