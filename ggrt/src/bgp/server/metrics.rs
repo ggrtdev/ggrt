@@ -346,8 +346,8 @@ mod tests {
     use std::time::Instant;
     use tokio::sync::mpsc;
 
-    #[test]
-    fn test_emit_periodic_metrics() {
+    #[tokio::test]
+    async fn test_emit_periodic_metrics() {
         let config = BgpConfig::new(Asn::new(65000).unwrap(), Ipv4Addr::new(1, 1, 1, 1))
             .with_listen_addr("127.0.0.1:0".parse().unwrap());
         let dir = TempDir::new().unwrap();

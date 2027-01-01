@@ -64,6 +64,10 @@ A change is checked in full before anything happens. If it's valid, it's
 written to the file and then applied. If it isn't, nothing changes. The
 previous file is kept as `ggrt.conf.prev`.
 
+Routing goes on while a change waits for the disk. The change applies once
+the file is written. Until then, later changes wait, and so do showing and
+checking the config.
+
 ```mermaid
 sequenceDiagram
   participant ggsh

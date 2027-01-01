@@ -64,7 +64,7 @@ pub struct BmpTask {
 }
 
 impl BmpTask {
-    pub fn new(
+    pub(crate) fn new(
         addr: SocketAddr,
         destination: BmpDestination,
         bmp_op_rx: mpsc::UnboundedReceiver<Arc<BmpOp>>,

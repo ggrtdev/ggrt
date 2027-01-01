@@ -160,6 +160,7 @@ impl Default for Policy {
 pub const RESERVED_POLICY_NAMES: &[&str] = &[DEFAULT_PERMIT_ALL, DEFAULT_DENY_ALL];
 
 /// Policy context containing compiled policies and defined sets
+#[derive(Clone)]
 pub struct PolicyContext {
     pub policies: HashMap<String, Arc<Policy>>,
     pub defined_sets: Arc<DefinedSets>,

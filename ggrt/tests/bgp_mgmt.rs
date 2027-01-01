@@ -48,8 +48,12 @@ use ggrt::conf::lang_bgp::{
     StatementBlock,
 };
 use ggrt::telemetry::CaptureSink;
-use std::fs;
+use std::cell::RefCell;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::Command;
 use std::sync::Arc;
 use tokio::net::TcpSocket;
 use tokio::time::timeout;
@@ -1876,6 +1880,148 @@ async fn test_commit_write_failure_changes_nothing() {
     assert!(server.client.get_bmp_servers().await.unwrap().is_empty());
     assert_eq!(server.client.get_config().await.unwrap(), before_text);
     assert!(server.read_conf().bmp_servers.is_empty());
+}
+
+/// Swap `server`'s ggrt.conf for a FIFO, so a config write waits in its read
+/// of the old file. Returns the file's text.
+fn stall_config_writes(server: &TestServer) -> String {
+    let path = server.config_path();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let status = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(status.success());
+    text
+}
+
+/// Wait until a config write reads the FIFO. It stalls until the returned
+/// file is dropped, and reads what's written there.
+async fn stalled_config_write(server: &TestServer) -> File {
+    let open = || {
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(server.config_path())
+            .ok()
+    };
+    let writer = RefCell::new(None);
+    poll_until(
+        || async {
+            *writer.borrow_mut() = open();
+            writer.borrow().is_some()
+        },
+        "no config write started",
+    )
+    .await;
+    writer.into_inner().unwrap()
+}
+
+/// Routing goes on while a config change waits for the disk. Later changes and
+/// config reads wait for it, and a failed write changes nothing.
+#[tokio::test]
+async fn test_stalled_config_write_does_not_block_server() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    let text = stall_config_writes(&server2);
+    let add_bmp = |port: u16| {
+        let bgp = server2.bgp.clone();
+        let addr = format!("127.0.0.1:{}", port).parse().unwrap();
+        tokio::spawn(async move { bgp.add_bmp_server(addr, None).await })
+    };
+
+    let failing = add_bmp(11700);
+    let mut stalled = stalled_config_write(&server2).await;
+    let same_changes = [add_bmp(11701), add_bmp(11701)];
+    let bgp = server2.bgp.clone();
+    let config_read = tokio::spawn(async move { bgp.config().await });
+
+    let routing = async {
+        announce_route(
+            &server1,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: "10.0.0.0/24".to_string(),
+                next_hop: "192.168.1.1".to_string(),
+                ..Default::default()
+            })),
+        )
+        .await;
+        poll_until(
+            || async {
+                let request = ListRoutesRequest::default();
+                let routes = server2.client.list_routes(request).await.unwrap();
+                routes
+                    .iter()
+                    .any(|route| route_has_prefix(route, "10.0.0.0/24"))
+            },
+            "route not learned",
+        )
+        .await;
+        assert!(server2.client.get_bmp_servers().await.unwrap().is_empty());
+    };
+    timeout(Duration::from_secs(60), routing)
+        .await
+        .expect("a stalled config write blocks the server");
+    assert!(!failing.is_finished());
+    assert!(same_changes.iter().all(|change| !change.is_finished()));
+    assert!(!config_read.is_finished());
+
+    // An unparseable file fails the first change.
+    stalled.write_all(b"service bgp {").unwrap();
+    drop(stalled);
+    let err = failing.await.unwrap().unwrap_err();
+    assert!(matches!(err, ApiError::Internal(_)), "{}", err);
+
+    let mut stalled = stalled_config_write(&server2).await;
+    assert!(server2.client.get_bmp_servers().await.unwrap().is_empty());
+    stalled.write_all(text.as_bytes()).unwrap();
+    drop(stalled);
+
+    // The last change sees the one before it.
+    let mut applied = 0;
+    for change in same_changes {
+        match change.await.unwrap() {
+            Ok(()) => applied += 1,
+            Err(err) => assert!(matches!(err, ApiError::AlreadyExists(_)), "{}", err),
+        }
+    }
+    assert_eq!(applied, 1);
+    config_read.await.unwrap().unwrap();
+    let saved = server2.read_conf().bmp_servers;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].addr, "127.0.0.1:11701");
+}
+
+/// The server answers and shutdown sends Cease while many config changes wait for the
+/// disk. Shutdown lets the write finish.
+#[tokio::test]
+async fn test_shutdown_during_stalled_config_write() {
+    let (server1, server2) = setup_two_peered_servers(PeerConfig::default()).await;
+    let text = stall_config_writes(&server2);
+    let add_bmp = |port: u16| {
+        let bgp = server2.bgp.clone();
+        let addr = format!("127.0.0.1:{}", port).parse().unwrap();
+        tokio::spawn(async move { bgp.add_bmp_server(addr, None).await })
+    };
+    let mut changes = vec![add_bmp(11710)];
+    let mut stalled = stalled_config_write(&server2).await;
+    // More than the server's queue holds.
+    changes.extend((0..250).map(|i| add_bmp(11711 + i)));
+    timeout(Duration::from_secs(60), server2.client.get_bmp_servers())
+        .await
+        .expect("waiting config changes block the server")
+        .unwrap();
+
+    let bgp = server2.bgp.clone();
+    let shutdown = tokio::spawn(async move { bgp.shutdown().await });
+    poll_peer_not_established(&server1, &server2.addr.to_string()).await;
+    stalled.write_all(text.as_bytes()).unwrap();
+    drop(stalled);
+
+    shutdown.await.unwrap().unwrap();
+    for change in changes {
+        assert_eq!(change.await.unwrap(), Err(ApiError::Stopped));
+    }
+    let saved = server2.read_conf().bmp_servers;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].addr, "127.0.0.1:11710");
 }
 
 /// A commit that changes only a policy's prefix set applies it to an

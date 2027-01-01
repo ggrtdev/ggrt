@@ -14,7 +14,6 @@
 
 //! Management requests for peers.
 
-use super::config::change_config;
 use super::metrics::STATS_TIMEOUT;
 use super::Error;
 use super::{AdminState, BgpServer, GetPeerResponse, GetPeersResponse, PeerInfo, ResetType};
@@ -22,103 +21,13 @@ use crate::bgp::log::info;
 use crate::bgp::peer::{PeerOp, PeerStatistics};
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::bgp::wire::msg_route_refresh::RouteRefreshSubtype;
-use crate::conf::bgp::{peer_block_from_config, PeerConfig};
-use crate::conf::lang::{push_block, remove_stmts};
-use crate::conf::lang_bgp::{BgpServiceBody, BgpStmt, PeerBlock, PeerKey, PeerSetting};
 use std::net::IpAddr;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 impl BgpServer {
-    pub(super) async fn handle_add_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        mut config: PeerConfig,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        info!(peer_addr = %peer_ip, "adding peer via request");
-        if self.peers.contains_key(&peer_ip) {
-            let _ = response.send(Err(Error::PeerExists(peer_ip)));
-            return;
-        }
-        config.fill_name();
-        let block = peer_block_from_config(&config);
-        let edit = |body: &mut BgpServiceBody| push_block(&mut body.items, BgpStmt::Peer(block));
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    pub(super) async fn handle_remove_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        info!(peer_ip = %peer_ip, "removing peer via request");
-        if !self.peers.contains_key(&peer_ip) {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        }
-        let Some(name) = self.config.find_peer(peer_ip).map(|peer| peer.name.clone()) else {
-            let _ = response.send(Err(Error::PeerNotFound(peer_ip)));
-            return;
-        };
-        let edit = |body: &mut BgpServiceBody| {
-            remove_stmts(
-                &mut body.items,
-                |stmt| matches!(stmt, BgpStmt::Peer(peer) if peer.name == name),
-            );
-        };
-        let _ = response.send(change_config(self, edit).await);
-    }
-
-    pub(super) async fn handle_disable_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.set(PeerKey::AdminDown, PeerSetting::AdminDown(true))
-            })
-            .await;
-        let _ = response.send(result);
-    }
-
-    pub(super) async fn handle_set_peer_graceful_shutdown(
-        &mut self,
-        peer_ip: IpAddr,
-        enabled: bool,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| match enabled {
-                true => block.set(
-                    PeerKey::GracefulShutdown,
-                    PeerSetting::GracefulShutdown(true),
-                ),
-                false => {
-                    block.unset(PeerKey::GracefulShutdown);
-                }
-            })
-            .await;
-        let _ = response.send(result);
-    }
-
-    /// Clear admin-down, and start a session stopped at runtime (e.g. by
-    /// the max-prefix limit) even when the config doesn't change.
-    pub(super) async fn handle_enable_peer(
-        &mut self,
-        peer_ip: IpAddr,
-        response: oneshot::Sender<Result<(), Error>>,
-    ) {
-        let result = self
-            .change_peer_config(peer_ip, |block| {
-                block.unset(PeerKey::AdminDown);
-            })
-            .await;
-        if result.is_err() {
-            let _ = response.send(result);
-            return;
-        }
+    /// Start a peer that is down for any reason, e.g. the max-prefix limit.
+    pub(super) fn start_stopped_peer(&mut self, peer_ip: IpAddr) {
         let stopped = self
             .peers
             .get(&peer_ip)
@@ -130,26 +39,6 @@ impl BgpServer {
                 .is_some_and(|cfg| cfg.passive_mode);
             self.admin_start_peer(peer_ip, passive);
         }
-        let _ = response.send(Ok(()));
-    }
-
-    /// Change a configured peer's `peer` block with `edit`.
-    pub(super) async fn change_peer_config(
-        &mut self,
-        peer_ip: IpAddr,
-        edit: impl FnOnce(&mut PeerBlock),
-    ) -> Result<(), Error> {
-        let name = self
-            .config
-            .find_peer(peer_ip)
-            .map(|peer| peer.name.clone())
-            .ok_or(Error::PeerNotFound(peer_ip))?;
-        let edit = |body: &mut BgpServiceBody| {
-            if let Some(block) = body.peers_mut().find(|block| block.name == name) {
-                edit(block);
-            }
-        };
-        change_config(self, edit).await
     }
 
     pub(super) async fn handle_reset_peer(
@@ -356,35 +245,5 @@ impl BgpServer {
             .filter(|(_, peer_info)| peer_info.established_conn().is_some())
             .map(|(peer_ip, peer_info)| (*peer_ip, peer_info))
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bgp::server::test_helpers::{make_server, peer_ip};
-    use crate::conf::bgp::Asn;
-
-    #[tokio::test]
-    async fn test_add_remove_peer() {
-        let (mut server, _dir) = make_server();
-        let config = PeerConfig {
-            addr: Some("10.0.0.1".parse().unwrap()),
-            asn: Asn::new(65001),
-            passive_mode: true,
-            ..Default::default()
-        };
-        for expected in [Ok(()), Err(Error::PeerExists(peer_ip()))] {
-            let (tx, rx) = oneshot::channel();
-            server.handle_add_peer(peer_ip(), config.clone(), tx).await;
-            assert_eq!(rx.await.unwrap(), expected);
-            assert_eq!(server.peers.len(), 1);
-        }
-        for expected in [Ok(()), Err(Error::PeerNotFound(peer_ip()))] {
-            let (tx, rx) = oneshot::channel();
-            server.handle_remove_peer(peer_ip(), tx).await;
-            assert_eq!(rx.await.unwrap(), expected);
-            assert_eq!(server.peers.len(), 0);
-        }
     }
 }

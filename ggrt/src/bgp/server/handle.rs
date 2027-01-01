@@ -15,6 +15,7 @@
 //! `Server`: the in-process handle to a running BGP server. The gRPC
 //! service is a thin layer over it.
 
+use super::config_task::ConfigOp;
 use super::ops_mgmt::{MgmtOp, PolicyInfoResponse};
 use super::{BgpServer, GetPeerResponse, GetPeersResponse, PolicyDirection, ResetType, Table};
 use crate::bgp::policy::DefinedSetType;
@@ -91,6 +92,7 @@ pub struct ServerInfo {
 #[derive(Clone)]
 pub struct Server {
     mgmt_op_tx: mpsc::Sender<MgmtOp>,
+    config_op_tx: mpsc::Sender<ConfigOp>,
 }
 
 impl Server {
@@ -101,15 +103,23 @@ impl Server {
         BgpServer::from_config(config)?.start().await
     }
 
-    pub(crate) fn new(mgmt_op_tx: mpsc::Sender<MgmtOp>) -> Self {
-        Self { mgmt_op_tx }
+    pub(crate) fn new(
+        mgmt_op_tx: mpsc::Sender<MgmtOp>,
+        config_op_tx: mpsc::Sender<ConfigOp>,
+    ) -> Self {
+        Self {
+            mgmt_op_tx,
+            config_op_tx,
+        }
     }
 
     /// Send Cease to all peers and stop the server. Returns once peer tasks
-    /// have exited (or a timeout passed). Calls on any handle fail with
-    /// `Error::Stopped` afterwards.
+    /// have exited and a config write has finished (or a timeout passed). The
+    /// call that made the change fails with `Error::Stopped`, but the change may
+    /// be saved. Calls on any handle fail with `Error::Stopped` afterwards.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.call(|response| MgmtOp::Shutdown { response }).await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::Shutdown { response })
+            .await
     }
 
     /// Wait until the server is gone, also if it panicked.
@@ -118,15 +128,13 @@ impl Server {
     }
 
     /// Send an op and wait for the server's reply.
-    async fn call<T>(
+    async fn request<Op, T>(
         &self,
-        op: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> MgmtOp,
+        op_tx: &mpsc::Sender<Op>,
+        op: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> Op,
     ) -> Result<T, Error> {
         let (tx, rx) = oneshot::channel();
-        self.mgmt_op_tx
-            .send(op(tx))
-            .await
-            .map_err(|_| Error::Stopped)?;
+        op_tx.send(op(tx)).await.map_err(|_| Error::Stopped)?;
         rx.await.map_err(|_| Error::Stopped)?
     }
 
@@ -139,7 +147,7 @@ impl Server {
         let addr = config
             .ip()
             .ok_or_else(|| Error::InvalidArgument("peer has no address".to_string()))?;
-        self.call(|response| MgmtOp::AddPeer {
+        self.request(&self.config_op_tx, |response| ConfigOp::AddPeer {
             addr,
             config,
             response,
@@ -148,18 +156,27 @@ impl Server {
     }
 
     pub async fn remove_peer(&self, addr: IpAddr) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemovePeer { addr, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::RemovePeer {
+            addr,
+            response,
+        })
+        .await
     }
 
     pub async fn disable_peer(&self, addr: IpAddr) -> Result<(), Error> {
-        self.call(|response| MgmtOp::DisablePeer { addr, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::DisablePeer {
+            addr,
+            response,
+        })
+        .await
     }
 
     pub async fn enable_peer(&self, addr: IpAddr) -> Result<(), Error> {
-        self.call(|response| MgmtOp::EnablePeer { addr, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::EnablePeer {
+            addr,
+            response,
+        })
+        .await
     }
 
     /// Reset a peer. `afi` / `safi` narrow a soft reset to some families.
@@ -170,7 +187,7 @@ impl Server {
         afi: Option<Afi>,
         safi: Option<Safi>,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::ResetPeer {
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::ResetPeer {
             addr,
             reset_type,
             afi,
@@ -185,16 +202,19 @@ impl Server {
         addr: IpAddr,
         enabled: bool,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::SetPeerGracefulShutdown {
-            addr,
-            enabled,
-            response,
+        self.request(&self.config_op_tx, |response| {
+            ConfigOp::SetPeerGracefulShutdown {
+                addr,
+                enabled,
+                response,
+            }
         })
         .await
     }
 
     pub async fn peers(&self) -> Result<Vec<GetPeersResponse>, Error> {
-        self.call(|response| MgmtOp::GetPeers { response }).await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetPeers { response })
+            .await
     }
 
     pub async fn peers_stream(&self) -> Result<UnboundedReceiverStream<GetPeersResponse>, Error> {
@@ -204,8 +224,11 @@ impl Server {
     }
 
     pub async fn peer(&self, addr: IpAddr) -> Result<GetPeerResponse, Error> {
-        self.call(|response| MgmtOp::GetPeer { addr, response })
-            .await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetPeer {
+            addr,
+            response,
+        })
+        .await
     }
 
     /// Originate a route, replacing any we originate for the same key. It is
@@ -218,14 +241,17 @@ impl Server {
     /// Originate several routes. They are saved to the config in one change:
     /// if it fails, none of them is added.
     pub async fn add_routes(&self, routes: Vec<(RouteKey, PathAttrs)>) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddRoutes { routes, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::AddRoutes {
+            routes,
+            response,
+        })
+        .await
     }
 
     /// Stop originating a route and remove its `originate` or
     /// `originate-ls` entry from the config.
     pub async fn remove_route(&self, key: RouteKey) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemoveRoute {
+        self.request(&self.config_op_tx, |response| ConfigOp::RemoveRoute {
             key: Box::new(key),
             response,
         })
@@ -238,7 +264,7 @@ impl Server {
         table: Table,
         afi_safi: Option<AfiSafi>,
     ) -> Result<Vec<Route>, Error> {
-        self.call(|response| MgmtOp::GetRoutes {
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetRoutes {
             table,
             afi_safi,
             response,
@@ -265,7 +291,9 @@ impl Server {
 
     pub async fn server_info(&self) -> Result<ServerInfo, Error> {
         let (listen_addr, listen_port, num_routes, num_paths) = self
-            .call(|response| MgmtOp::GetServerInfo { response })
+            .request(&self.mgmt_op_tx, |response| MgmtOp::GetServerInfo {
+                response,
+            })
             .await?;
         Ok(ServerInfo {
             listen_addr,
@@ -280,7 +308,7 @@ impl Server {
         addr: SocketAddr,
         statistics_timeout: Option<u64>,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddBmpServer {
+        self.request(&self.config_op_tx, |response| ConfigOp::AddBmpServer {
             addr,
             statistics_timeout,
             response,
@@ -289,18 +317,26 @@ impl Server {
     }
 
     pub async fn remove_bmp_server(&self, addr: SocketAddr) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemoveBmpServer { addr, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::RemoveBmpServer {
+            addr,
+            response,
+        })
+        .await
     }
 
     pub async fn bmp_servers(&self) -> Result<Vec<String>, Error> {
-        self.call(|response| MgmtOp::GetBmpServers { response })
-            .await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetBmpServers {
+            response,
+        })
+        .await
     }
 
     pub async fn add_defined_set(&self, set: DefinedSetConfig) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddDefinedSet { set, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::AddDefinedSet {
+            set,
+            response,
+        })
+        .await
     }
 
     pub async fn remove_defined_set(
@@ -308,7 +344,7 @@ impl Server {
         set_type: DefinedSetType,
         name: String,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemoveDefinedSet {
+        self.request(&self.config_op_tx, |response| ConfigOp::RemoveDefinedSet {
             set_type,
             name,
             response,
@@ -322,7 +358,7 @@ impl Server {
         set_type: Option<DefinedSetType>,
         name: Option<String>,
     ) -> Result<Vec<DefinedSetConfig>, Error> {
-        self.call(|response| MgmtOp::ListDefinedSets {
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::ListDefinedSets {
             set_type,
             name,
             response,
@@ -338,7 +374,7 @@ impl Server {
         statements: Vec<StatementConfig>,
         default_action: Option<ActionsConfig>,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddPolicy {
+        self.request(&self.config_op_tx, |response| ConfigOp::AddPolicy {
             name,
             statements,
             default_action,
@@ -348,14 +384,20 @@ impl Server {
     }
 
     pub async fn remove_policy(&self, name: String) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemovePolicy { name, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::RemovePolicy {
+            name,
+            response,
+        })
+        .await
     }
 
     /// Policies, optionally only the one named `name`.
     pub async fn policies(&self, name: Option<String>) -> Result<Vec<PolicyInfoResponse>, Error> {
-        self.call(|response| MgmtOp::ListPolicies { name, response })
-            .await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::ListPolicies {
+            name,
+            response,
+        })
+        .await
     }
 
     pub async fn set_policy_assignment(
@@ -365,30 +407,40 @@ impl Server {
         direction: PolicyDirection,
         policy_names: Vec<String>,
     ) -> Result<(), Error> {
-        self.call(|response| MgmtOp::SetPolicyAssignment {
-            peer_addr,
-            family,
-            direction,
-            policy_names,
-            response,
+        self.request(&self.config_op_tx, |response| {
+            ConfigOp::SetPolicyAssignment {
+                peer_addr,
+                family,
+                direction,
+                policy_names,
+                response,
+            }
         })
         .await
     }
 
     pub async fn add_rpki_cache(&self, config: RpkiCacheConfig) -> Result<(), Error> {
-        self.call(|response| MgmtOp::AddRpkiCache { config, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::AddRpkiCache {
+            config,
+            response,
+        })
+        .await
     }
 
     pub async fn remove_rpki_cache(&self, addr: SocketAddr) -> Result<(), Error> {
-        self.call(|response| MgmtOp::RemoveRpkiCache { addr, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::RemoveRpkiCache {
+            addr,
+            response,
+        })
+        .await
     }
 
     /// RPKI caches and the total VRP count across them.
     pub async fn rpki_caches(&self) -> Result<(Vec<RpkiCacheState>, usize), Error> {
-        self.call(|response| MgmtOp::GetRpkiCaches { response })
-            .await
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetRpkiCaches {
+            response,
+        })
+        .await
     }
 
     /// Origin validation for `prefix` from `origin_as`, with the covering VRPs.
@@ -397,7 +449,7 @@ impl Server {
         prefix: IpNetwork,
         origin_as: u32,
     ) -> Result<(RpkiValidation, Vec<Vrp>), Error> {
-        self.call(|response| MgmtOp::GetRpkiValidation {
+        self.request(&self.mgmt_op_tx, |response| MgmtOp::GetRpkiValidation {
             prefix,
             origin_as,
             response,
@@ -407,13 +459,20 @@ impl Server {
 
     /// The running config as `service bgp { ... }` text, with its hash.
     pub async fn config(&self) -> Result<ConfigSnapshot, Error> {
-        self.call(|response| MgmtOp::GetConfig { response }).await
+        self.request(&self.config_op_tx, |response| ConfigOp::GetConfig {
+            response,
+        })
+        .await
     }
 
-    /// Replace the whole config. Fails with `Error::Conflict` if the running
-    /// config doesn't have the expected hash. Returns the running config's hash.
+    /// Replace the whole config, or only check the new one. Fails with
+    /// `Error::Conflict` if the running config doesn't have the expected hash.
+    /// Returns the running config's hash.
     pub async fn apply_config(&self, change: ConfigChange) -> Result<String, Error> {
-        self.call(|response| MgmtOp::ApplyConfig { change, response })
-            .await
+        self.request(&self.config_op_tx, |response| ConfigOp::ApplyConfig {
+            change,
+            response,
+        })
+        .await
     }
 }
