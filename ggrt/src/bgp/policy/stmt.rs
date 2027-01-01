@@ -644,8 +644,9 @@ impl Condition {
                 .map(|ip| ip == *neighbor)
                 .unwrap_or(false),
             Condition::NeighborSet(set, match_opt) => {
+                // A local route has no source peer, so it is in no set.
                 let Some(peer_ip) = path.source().peer_ip() else {
-                    return false;
+                    return matches!(match_opt, MatchOptionConfig::Invert);
                 };
                 match match_opt {
                     MatchOptionConfig::Any => set.neighbors.contains(&peer_ip),
@@ -1569,6 +1570,24 @@ mod tests {
 
         assert!(policy.accept(&ls_key, &mut path));
         assert!(!policy.accept(&ipv4_key, &mut path));
+    }
+
+    #[test]
+    fn test_neighbor_set_local_route() {
+        let set = Arc::new(NeighborSet {
+            name: "s".to_string(),
+            neighbors: vec![test_ip(1)],
+        });
+        let path = create_path(RouteSource::Local);
+        let cases = [
+            (MatchOptionConfig::Any, false),
+            (MatchOptionConfig::All, false),
+            (MatchOptionConfig::Invert, true),
+        ];
+        for (opt, expected) in cases {
+            let cond = Condition::NeighborSet(set.clone(), opt);
+            assert_eq!(cond.matches(&test_prefix_key(), &path), expected, "{opt:?}");
+        }
     }
 
     #[test]
