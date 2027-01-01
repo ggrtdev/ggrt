@@ -2141,9 +2141,10 @@ async fn test_four_octet_asn_propagation() {
     assert!(new_update.as4_aggregator().is_none());
 }
 
-/// RFC 6793: Test server ignores malformed AS4_PATH (longer than AS_PATH)
+/// RFC 6793 Section 4.2.3: when AS4_PATH from an OLD speaker is merged into AS_PATH, and when
+/// it is ignored
 #[tokio::test]
-async fn test_four_octet_asn_malformed_as4_path() {
+async fn test_four_octet_asn_received_as4_path() {
     let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
     for addr in ["127.0.0.1", "127.0.0.2"] {
         add_passive_peer(&mut config, addr);
@@ -2155,75 +2156,98 @@ async fn test_four_octet_asn_malformed_as4_path() {
         apply_permit_all(&server, addr).await;
     }
 
-    let mut fake_peer =
+    let mut old_speaker =
         FakePeer::connect_and_handshake(None, &server, 65002, Ipv4Addr::new(2, 2, 2, 2), None)
             .await;
-
     let mut receiver = FakePeer::connect_and_handshake(
         Some("127.0.0.2"),
         &server,
-        65003,
+        4200000003,
         Ipv4Addr::new(3, 3, 3, 3),
-        None,
+        Some(vec![build_capability_4byte_asn(4200000003)]),
     )
     .await;
 
-    // AS_PATH: [65002, AS_TRANS] (2 ASNs)
-    // AS4_PATH: [65002, 4200000001, 4200000002] (3 ASNs - malformed! longer than AS_PATH)
-    // Expected: AS4_PATH discarded, AS_TRANS remains
-    let mut as_path_value = Vec::new();
-    as_path_value.push(2); // AS_SEQUENCE
-    as_path_value.push(2); // 2 ASNs
-    as_path_value.extend_from_slice(&65002u16.to_be_bytes());
-    as_path_value.extend_from_slice(&AS_TRANS.to_be_bytes());
+    let optional_transitive = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
+    let aggregator = |asn: u16| {
+        let value = [&asn.to_be_bytes()[..], &[1, 2, 3, 4]].concat();
+        build_attr_bytes(optional_transitive, attr_type_code::AGGREGATOR, 6, &value)
+    };
+    let as4_aggregator = {
+        let value = [&4200000011u32.to_be_bytes()[..], &[1, 2, 3, 4]].concat();
+        build_attr_bytes(
+            optional_transitive,
+            attr_type_code::AS4_AGGREGATOR,
+            8,
+            &value,
+        )
+    };
 
-    let mut as4_path_value = Vec::new();
-    as4_path_value.push(2); // AS_SEQUENCE
-    as4_path_value.push(3); // 3 ASNs - malformed!
-    as4_path_value.extend_from_slice(&65002u32.to_be_bytes());
-    as4_path_value.extend_from_slice(&4200000001u32.to_be_bytes());
-    as4_path_value.extend_from_slice(&4200000002u32.to_be_bytes());
+    // AS_PATH is always [65002, AS_TRANS, AS_TRANS, 64500].
+    let as4_path = vec![4200000010, 4200000011, 64500];
+    let merged = vec![65001, 65002, 4200000010, 4200000011, 64500];
+    let not_merged = vec![65001, 65002, AS_TRANS as u32, AS_TRANS as u32, 64500];
 
-    fake_peer
-        .send_raw(&build_raw_update(
-            &[],
-            &[
-                &attr_origin_igp(),
-                &build_attr_bytes(
-                    attr_flags::TRANSITIVE,
-                    attr_type_code::AS_PATH,
-                    as_path_value.len() as u8,
-                    &as_path_value,
-                ),
-                &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
-                &build_attr_bytes(
-                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE,
-                    attr_type_code::AS4_PATH,
-                    as4_path_value.len() as u8,
-                    &as4_path_value,
-                ),
-            ],
-            &[24, 10, 0, 0],
-            None,
-        ))
-        .await;
+    // (name, AS4_PATH, aggregator attributes, expected AS_PATH)
+    let cases = [
+        (
+            "AS4_PATH longer than AS_PATH",
+            vec![65002, 4200000010, 4200000011, 4200000012, 64500],
+            vec![],
+            &not_merged,
+        ),
+        (
+            "2-byte AGGREGATOR only",
+            as4_path.clone(),
+            aggregator(64999),
+            &merged,
+        ),
+        (
+            "2-byte AGGREGATOR and AS4_AGGREGATOR",
+            as4_path.clone(),
+            [aggregator(64999), as4_aggregator.clone()].concat(),
+            &not_merged,
+        ),
+        (
+            "AS_TRANS AGGREGATOR and AS4_AGGREGATOR",
+            as4_path,
+            [aggregator(AS_TRANS), as4_aggregator].concat(),
+            &merged,
+        ),
+    ];
 
-    // Verify receiver gets UPDATE with AS4_PATH discarded
-    let update = receiver.read_update().await;
+    for (idx, (name, as4_path, aggregator_attrs, expected)) in cases.into_iter().enumerate() {
+        let mut as4_path_value = vec![2, as4_path.len() as u8]; // AS_SEQUENCE
+        as4_path_value.extend(as4_path.iter().flat_map(|asn: &u32| asn.to_be_bytes()));
 
-    // AS_PATH: server AS prepended + AS_TRANS remains (malformed AS4_PATH was discarded)
-    let as_path = update.as_path().expect("UPDATE should have AS_PATH");
-    assert_eq!(
-        as_path[0].asn_list,
-        vec![
-            Asn::new(65001).unwrap(),
-            Asn::new(65002).unwrap(),
-            Asn::new(AS_TRANS as u32).unwrap()
-        ]
-    );
+        old_speaker
+            .send_raw(&build_raw_update(
+                &[],
+                &[
+                    &attr_origin_igp(),
+                    &attr_as_path_2byte(vec![65002, AS_TRANS, AS_TRANS, 64500]),
+                    &attr_nh(Ipv4Addr::new(192, 168, 1, 1)),
+                    &aggregator_attrs,
+                    &build_attr_bytes(
+                        optional_transitive,
+                        attr_type_code::AS4_PATH,
+                        as4_path_value.len() as u8,
+                        &as4_path_value,
+                    ),
+                ],
+                &[24, 10, 0, idx as u8],
+                None,
+            ))
+            .await;
 
-    // AS4_PATH: discarded (was malformed - longer than AS_PATH)
-    assert!(update.as4_path().is_none());
+        let update = receiver.read_update().await;
+        let as_path = update.as_path().expect("UPDATE should have AS_PATH");
+        let asns: Vec<u32> = as_path
+            .iter()
+            .flat_map(|segment| segment.asn_list.iter().map(|asn| asn.get()))
+            .collect();
+        assert_eq!(&asns, expected, "{name}");
+    }
 }
 
 /// RFC 6793: Test server ignores malformed AS4_AGGREGATOR (invalid length)
