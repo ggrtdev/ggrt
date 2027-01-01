@@ -54,8 +54,9 @@ details.
 
 ### Tasks and channels
 
-krib's task holds all of krib's routes and interfaces. Everything else runs in
-other tasks and sends it messages:
+krib's task holds all of krib's routes and interfaces. It runs on its own thread,
+so BGP sessions stay up while it writes a large table, also on a machine with one
+CPU. Everything else runs in other tasks and sends it messages:
 
 ```mermaid
 flowchart TD
@@ -659,8 +660,9 @@ We delete other withdrawn routes only after we write the new ones.
 
 When we stop or crash, our routes and next hop objects stay in the kernel, and
 traffic keeps flowing (RFC 4724 Section 4.1). With `retain-fib false`, a stop
-deletes them. When krib finds them at the next start, it keeps them until BGP
-has its routes again. BGP first waits for the routes of its peers
+deletes them. The daemon waits up to 5 minutes for it. When krib finds routes of
+ours at the next start, it keeps them until BGP has its routes again. BGP first
+waits for the routes of its peers
 ([Graceful Restart](../bgp/graceful-restart.md#when-we-restart)):
 
 1. krib marks the routes it finds as stale, and keeps using the next hop

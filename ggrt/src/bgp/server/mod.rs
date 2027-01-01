@@ -65,6 +65,7 @@ use crate::net::{bind_listener_socket, IpNetwork, LISTEN_BACKLOG};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::net::{set_outgoing_ttl, TTL_MAX};
 use crate::telemetry::Telemetry;
+use crate::thread::TaskThread;
 use krib::{wait_until, Krib};
 use ops::ServerOp;
 use ops_mgmt::MgmtOp;
@@ -73,7 +74,6 @@ use ops_update::validate_origin;
 use peer::{PeerStop, PeerStopKind};
 use restart::RestartManager;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -86,8 +86,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, Notify};
-use tokio::task::{self, JoinHandle};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
 /// Parse a CIDR prefix and forwarding next-hop address into runtime types.
@@ -351,7 +351,7 @@ impl BgpServer {
     pub async fn run(mut self) -> Result<(), Error> {
         let listener = self.bind()?;
         self.init().await?;
-        ServerThread::spawn(self.serve(listener)).wait().await;
+        TaskThread::spawn(self.serve(listener)).wait().await;
         Ok(())
     }
 
@@ -368,7 +368,7 @@ impl BgpServer {
         // management channel open.
         let (unused_tx, _) = mpsc::channel(1);
         drop(mem::replace(&mut self.mgmt_ops.tx, unused_tx));
-        tokio::spawn(ServerThread::spawn(self.serve(listener)).wait());
+        tokio::spawn(TaskThread::spawn(self.serve(listener)).wait());
         Ok(bgp)
     }
 
@@ -627,44 +627,6 @@ impl BgpListener {
     }
 }
 
-/// The server loop on a thread of its own, so a slow op doesn't stall the
-/// peers on the runtime workers. Its sockets, timers and spawned tasks stay on
-/// the current runtime.
-struct ServerThread {
-    stop: Arc<Notify>,
-    thread: JoinHandle<()>,
-}
-
-impl ServerThread {
-    fn spawn(server: impl Future<Output = ()> + Send + 'static) -> Self {
-        let runtime = Handle::current();
-        let stop = Arc::new(Notify::new());
-        let stopped = stop.clone();
-        let thread = task::spawn_blocking(move || {
-            runtime.block_on(async {
-                tokio::select! {
-                    _ = stopped.notified() => {}
-                    _ = server => {}
-                }
-            });
-        });
-        Self { stop, thread }
-    }
-
-    /// Wait for the server to stop.
-    async fn wait(mut self) {
-        let _ = (&mut self.thread).await;
-    }
-}
-
-/// A runtime waits for this thread when it shuts down, and the server never
-/// stops on its own: stop it here.
-impl Drop for ServerThread {
-    fn drop(&mut self) {
-        self.stop.notify_one();
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::config_task::ConfigOp;
@@ -779,10 +741,8 @@ mod tests {
     use super::test_helpers::make_server;
     use super::*;
     use crate::bgp::policy::{Policy, DEFAULT_DENY_ALL, DEFAULT_PERMIT_ALL};
-    use std::future::pending;
     use std::net::Ipv4Addr;
-    use tokio::runtime::Builder as RuntimeBuilder;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn test_from_config() {
@@ -875,50 +835,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_server_thread_stops() {
-        // (name, worker threads, whether the future finishes by itself)
-        let tests = [
-            ("finishes, current thread", 0, true),
-            ("finishes, multi thread", 2, true),
-            ("runtime dropped, current thread", 0, false),
-            ("runtime dropped, multi thread", 2, false),
-        ];
-        for (name, workers, finishes) in tests {
-            let runtime = match workers {
-                0 => RuntimeBuilder::new_current_thread().enable_all().build(),
-                _ => RuntimeBuilder::new_multi_thread()
-                    .worker_threads(workers)
-                    .enable_all()
-                    .build(),
-            }
-            .unwrap();
-            let alive = Arc::new(());
-            let held = alive.clone();
-            let future = async move {
-                let _held = held;
-                sleep(Duration::from_millis(10)).await;
-                if !finishes {
-                    pending::<()>().await;
-                }
-            };
-            runtime.block_on(async {
-                let task = tokio::spawn(ServerThread::spawn(future).wait());
-                if finishes {
-                    task.await.unwrap();
-                }
-            });
-            drop(runtime);
-            assert_eq!(Arc::strong_count(&alive), 1, "{name}: still running");
-        }
-    }
-
     #[tokio::test]
     async fn test_stopped_after_server_panic() {
         let (mgmt_op_tx, mgmt_op_rx) = mpsc::channel(1);
         let (config_op_tx, _) = mpsc::channel(1);
         let bgp = Server::new(mgmt_op_tx, config_op_tx);
-        let thread = ServerThread::spawn(async move {
+        let thread = TaskThread::spawn(async move {
             let _mgmt_op_rx = mgmt_op_rx;
             panic!("server panic");
         });
