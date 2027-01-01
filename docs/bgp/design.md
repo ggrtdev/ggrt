@@ -195,7 +195,8 @@ flowchart TD
    becomes reachable, the path moves on to step 5. We don't wait for krib to
    send the state of a new next hop: until it does, the peer's old path stays
    in use.
-5. It goes into the Loc-RIB, and the route's paths are ranked again.
+5. It goes into the Loc-RIB. Once all routes of the UPDATE are in, each changed
+   route's paths are ranked again.
 6. If the best path changed, krib gets the new one. For each peer, we set the
    default next hop and MED, and then its export policy decides what to send
    it. Its Adj-RIB-Out records what was sent, so we
