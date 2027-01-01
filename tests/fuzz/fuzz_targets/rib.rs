@@ -29,6 +29,7 @@ use ggrt::bgp::table::{
     DEFAULT_LOCAL_PREF,
 };
 use ggrt::bgp::wire::comm::{Community, LLGR_STALE};
+use ggrt::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use ggrt::bgp::wire::msg_update_types::{
     AsPathSegment, AsPathSegmentType, NextHopAddr, Origin, PathId,
 };
@@ -509,6 +510,20 @@ fn check_sync(rib: &Rib, step: usize) {
             listed == found && adj_rib_in.len() == found.len(),
             "step {step}, peer {peer}: listed {listed:?}, found {found:?}"
         );
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            let family = AfiSafi::new(afi, Safi::Unicast);
+            let path_count: usize = adj_rib_in
+                .get_routes(Some(family))
+                .iter()
+                .map(|route| route.paths.len())
+                .sum();
+            check!(
+                "peer-keys",
+                adj_rib_in.path_count(&family) == path_count,
+                "step {step}, peer {peer}, {family}: path count {}, found {path_count} paths",
+                adj_rib_in.path_count(&family)
+            );
+        }
     }
 }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bgp::table::rib::PeerKeys;
+use crate::bgp::table::rib::AdjRibInKeys;
 use crate::bgp::table::{PerFamily, Route, RouteKey, RouteTable};
 use crate::bgp::wire::mp::AfiSafi;
 use std::net::IpAddr;
@@ -23,11 +23,15 @@ use std::net::IpAddr;
 pub struct AdjRibIn<'a> {
     table: &'a RouteTable,
     peer_ip: IpAddr,
-    keys: Option<&'a PeerKeys>,
+    keys: Option<&'a AdjRibInKeys>,
 }
 
 impl<'a> AdjRibIn<'a> {
-    pub(super) fn new(table: &'a RouteTable, peer_ip: IpAddr, keys: Option<&'a PeerKeys>) -> Self {
+    pub(super) fn new(
+        table: &'a RouteTable,
+        peer_ip: IpAddr,
+        keys: Option<&'a AdjRibInKeys>,
+    ) -> Self {
         Self {
             table,
             peer_ip,
@@ -50,7 +54,7 @@ impl<'a> AdjRibIn<'a> {
         let Some(keys) = self.keys else {
             return vec![];
         };
-        keys.keys(afi_safi)
+        keys.route_keys(afi_safi)
             .filter_map(|key| self.get(key))
             .collect()
     }
@@ -64,14 +68,19 @@ impl<'a> AdjRibIn<'a> {
         self.len() == 0
     }
 
-    /// Route count for one family.
-    pub fn family_count(&self, family: &AfiSafi) -> usize {
-        self.family_counts().get(family).copied().unwrap_or(0)
+    /// Path count for one family. With ADD-PATH a route may have several.
+    pub fn path_count(&self, family: &AfiSafi) -> usize {
+        self.keys
+            .map(AdjRibInKeys::path_counts)
+            .unwrap_or_default()
+            .get(family)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Route count per family. Zero counts included.
     pub fn family_counts(&self) -> PerFamily<usize> {
-        self.keys.map(PeerKeys::counts).unwrap_or_default()
+        self.keys.map(AdjRibInKeys::counts).unwrap_or_default()
     }
 }
 
@@ -211,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn test_family_count() {
+    fn test_counts_per_family() {
         let nlri = build_ls_nlri(
             LsNlriType::Node,
             LsProtocolId::IsIsL1,
@@ -225,7 +234,8 @@ mod tests {
             None,
         );
         let mut routes = vec![
-            announce(1, 1, None, 10),
+            announce(1, 1, Some(PathId::from(1)), 10),
+            announce(1, 1, Some(PathId::from(2)), 10),
             PendingRoute::Announce(RoutePath {
                 key: RouteKey::LinkState(Box::new(nlri)),
                 path: create_test_path(peer(1), Ipv4Addr::new(192, 0, 2, 1)),
@@ -241,16 +251,22 @@ mod tests {
         );
 
         let adj_rib_in = rib.adj_in(peer(1));
+        // (afi, safi, route count, path count)
         let cases = vec![
-            (Afi::Ipv4, Safi::Unicast, 1),
-            (Afi::Ipv6, Safi::Unicast, 0),
-            (Afi::LinkState, Safi::LinkState, 1),
+            (Afi::Ipv4, Safi::Unicast, 1, 2),
+            (Afi::Ipv6, Safi::Unicast, 0, 0),
+            (Afi::LinkState, Safi::LinkState, 1, 1),
         ];
-        for (afi, safi, expected) in cases {
+        for (afi, safi, route_count, path_count) in cases {
             let family = AfiSafi::new(afi, safi);
             assert_eq!(
-                adj_rib_in.family_count(&family),
-                expected,
+                adj_rib_in.family_counts().get(&family),
+                Some(&route_count),
+                "family={family}"
+            );
+            assert_eq!(
+                adj_rib_in.path_count(&family),
+                path_count,
                 "family={family}"
             );
         }

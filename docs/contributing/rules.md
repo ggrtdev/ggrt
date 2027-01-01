@@ -29,8 +29,11 @@ write tests is in [Testing](testing.md).
 
 ## Naming
 
-- A name says what the value is. A counter of sessions is `session_num`, not
+- A name says what the value is. The number of a session is `session_num`, not
   `session`.
+- `_count` is how many there are, `_num` is which one: `path_count` is the number
+  of paths, `session_num` is the number of this session. Don't use `_num` for an
+  amount.
 - Give special values a name. Write `if self.had_session()`, not
   `if self.session_num == 0`.
 - Use short names for files, modules, functions and variables, and always the
