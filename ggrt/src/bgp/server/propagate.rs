@@ -23,7 +23,7 @@ use crate::bgp::table::{
 };
 use crate::bgp::wire::mp::{Afi, AfiSafi, Safi};
 use crate::conf::bgp::{is_supported_family, Asn, PeerConfig};
-use crate::krib::{InterfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
+use crate::krib::{IfaceIndex, KribChange, ProtocolRoute, RouteProtocol, Weight};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ impl BgpServer {
     }
 
     /// Kernel index of the interface a peer's last session ran on.
-    pub(super) fn session_iface(&self, peer_ip: IpAddr) -> Option<InterfaceIndex> {
+    pub(super) fn session_iface(&self, peer_ip: IpAddr) -> Option<IfaceIndex> {
         self.peers.get(&peer_ip)?.last_iface
     }
 
@@ -320,7 +320,7 @@ fn local_nhs(
 fn krib_change(
     key: &RouteKey,
     best: Option<&Arc<Path>>,
-    iface: Option<InterfaceIndex>,
+    iface: Option<IfaceIndex>,
 ) -> Option<KribChange> {
     let RouteKey::Prefix(prefix) = *key else {
         return None;
@@ -342,7 +342,7 @@ mod tests {
     use crate::bgp::table::{PathAttrs, RouteSource};
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::bgp::wire::msg_update::NextHopAddr;
-    use crate::krib::NextHop;
+    use crate::krib::Nh;
     use crate::net::IpNetwork;
 
     #[test]
@@ -350,8 +350,8 @@ mod tests {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
         let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
-        let eth1 = || InterfaceIndex::new(3);
-        let on_eth1 = NextHop::LinkLocal(link_local, InterfaceIndex::new(3).unwrap());
+        let eth1 = || IfaceIndex::new(3);
+        let on_eth1 = Nh::LinkLocal(link_local, IfaceIndex::new(3).unwrap());
         let path = |nh, multihop| {
             let peer_ip = "192.0.2.9".parse().unwrap();
             let bgp_id = Ipv4Addr::new(192, 0, 2, 9);
@@ -387,13 +387,13 @@ mod tests {
                 "ipv4",
                 path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), false),
                 None,
-                set(NextHop::Direct("192.0.2.1".parse().unwrap())),
+                set(Nh::Direct("192.0.2.1".parse().unwrap())),
             ),
             (
                 "ipv6",
                 path(NextHopAddr::Ipv6(global), false),
                 eth1(),
-                set(NextHop::Direct(IpAddr::V6(global))),
+                set(Nh::Direct(IpAddr::V6(global))),
             ),
             (
                 "link-local on the session's interface",
@@ -405,7 +405,7 @@ mod tests {
                 "link-local without an interface uses the global",
                 path(NextHopAddr::Ipv6WithLinkLocal(global, link_local), false),
                 None,
-                set(NextHop::Direct(IpAddr::V6(global))),
+                set(Nh::Direct(IpAddr::V6(global))),
             ),
             (
                 "link-local with an unspecified global",
@@ -441,19 +441,19 @@ mod tests {
                 "ipv4 from a multihop peer",
                 path(NextHopAddr::Ipv4(Ipv4Addr::new(192, 0, 2, 1)), true),
                 None,
-                set(NextHop::Recursive("192.0.2.1".parse().unwrap())),
+                set(Nh::Recursive("192.0.2.1".parse().unwrap())),
             ),
             (
                 "ipv6 from a multihop peer",
                 path(NextHopAddr::Ipv6(global), true),
                 eth1(),
-                set(NextHop::Recursive(IpAddr::V6(global))),
+                set(Nh::Recursive(IpAddr::V6(global))),
             ),
             (
                 "global and link-local from a multihop peer",
                 path(NextHopAddr::Ipv6WithLinkLocal(global, link_local), true),
                 eth1(),
-                set(NextHop::Recursive(IpAddr::V6(global))),
+                set(Nh::Recursive(IpAddr::V6(global))),
             ),
             (
                 "only link-local from a multihop peer",

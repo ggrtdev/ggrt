@@ -8,9 +8,49 @@ kernel. It is one task with two parts:
 
 - **Interfaces**: links and addresses. krib keeps the only copy;
   protocols ask krib for them.
-- **Rib**: one table with every protocol's routes and the kernel's. krib
+- **Routes**: one table, the rib, with every protocol's routes and the kernel's. krib
   selects a route per prefix, resolves its next hops and installs it in
   the kernel. Installs are on only with a `service krib { }` block.
+
+### The main idea: a reconcile loop
+
+The kernel can end up with other routes than we want. BGP changes a route, another
+program deletes one of ours, an interface goes down, or the kernel refuses a write.
+Handling each case in its own way is complex, and a case we miss leaves a wrong route.
+
+So krib keeps two things, for routes and for [next hop groups](#next-hop-groups):
+
+- **Intended**: what we want in the kernel. It follows from the protocols' routes and
+  what their next hops resolve to.
+- **Observed**: what the kernel has, as far as we know.
+
+krib runs one loop that makes observed match intended:
+
+```mermaid
+flowchart TD
+  wait["Wait for a route change, a kernel event or the end of a backoff"] --> update["Update intended and observed"]
+  update --> compare{"intended == observed?"}
+  compare -->|yes| wait
+  compare -->|no| write["Write the difference to the kernel"]
+  write -->|accepted| observed["Update observed"]
+  write -->|refused| retry["Back off: leave it out for a while"]
+  observed --> wait
+  retry --> wait
+```
+
+Say BGP sends `10.0.0.0/24`, and its next hop resolves to `192.0.2.1`:
+
+| What happens | Intended | Observed | What the loop does |
+|---|---|---|---|
+| BGP sends the route | `via 192.0.2.1` | nothing | adds it |
+| The kernel accepts it | `via 192.0.2.1` | `via 192.0.2.1` | nothing |
+| Another program deletes it | `via 192.0.2.1` | nothing | adds it again |
+| The kernel refuses it | `via 192.0.2.1` | nothing | retries until the kernel accepts it |
+| BGP withdraws it | nothing | `via 192.0.2.1` | deletes it |
+
+It doesn't matter why the two differ: the loop does the same each time. To be fast, it
+compares only what may have changed, not the whole table. [Writes](#writes) has the
+details.
 
 ### Tasks and channels
 
@@ -21,51 +61,66 @@ other tasks and sends it messages:
 flowchart TD
   ggsh["ggsh"] <-->|gRPC| grpc["gRPC service"]
   grpc -->|ConfigOp| config["config task: service krib in ggrt.conf"]
-  config -->|"KribOp: retain-fib"| krib["krib task: interfaces, rib"]
+  config -->|"KribOp: retain-fib, fib-sync-interval"| krib["krib task: interfaces, routes"]
   grpc -->|"KribOp: list routes, next hops"| krib
   bgp["BGP (OSPF, static later)"] -->|"KribOp: best routes, next hops to track"| krib
   krib -->|"KribEvent: next hop states, interfaces"| bgp
-  watcher["kernel watcher"] -->|"KernelEvent: routes, interfaces"| krib
+  monitor["kernel monitor"] -->|"what the event socket received"| krib
   krib <-->|"write socket: writes, full reads of routes"| kernel["kernel"]
-  kernel -->|"event socket: changes by others"| watcher
+  kernel -->|"event socket: changes by others"| monitor
 ```
 
 | Channel | From | To | Carries |
 |---|---|---|---|
 | `KribOp` | BGP, gRPC, config task | krib task | Requests: best routes to install, next hops to track, routes to list. |
-| `KernelEvent` | kernel watcher | krib task | Changes to interfaces, others' routes and our next hop groups. |
+| `NetlinkEvent`, on FreeBSD `KernelEvent` | kernel monitor | krib task | What the event socket received: changes to interfaces, others' routes and our next hop groups. The monitor only passes it on, so that the socket doesn't overflow while krib is busy. |
 | `KribEvent` | krib task | BGP, one channel per `watch()` | New states of tracked next hops, and all interfaces when one changes. BGP watches only with `service krib`. |
 | `ConfigOp` | gRPC | config task | Reads and commits of `service krib`. A task of its own, so that a slow disk doesn't hold up routes. |
 | Reply | the task that was asked | whoever asked | One answer. The question carries the channel for it. |
 
-- The first four are unbounded, so sending never waits. Only a question waits,
+- All but the replies are unbounded, so sending never waits. Only a question waits,
   for its reply.
 - The sockets are netlink on Linux. FreeBSD has only the event socket, which is a
   routing socket. On both, krib reads interfaces with `getifaddrs`.
+- On Linux, the krib task turns the messages into `KernelEvent`s. It also follows
+  which interfaces are down or have no carrier, and sets the state of each next hop
+  from that. Say eth1's cable is unplugged while krib reads all routes: krib handles
+  the messages that came meanwhile before it sets the states, so the next hops on eth1
+  are `NoCarrier`. If the message comes later, krib corrects them then.
 
 ### Inside the krib task
 
 These are plain function calls, not channels. For example, BGP sends
-`10.0.0.0/24` with next hop `10.255.0.1`. The rib finds the gateway `192.0.2.1`
+`10.0.0.0/24` with next hop `10.255.0.1`. The route manager finds the gateway `192.0.2.1`
 for it, and the task writes the route to the kernel:
 
 ```mermaid
 flowchart TD
   ops["KribOp"] --> routes
   kernel_events["KernelEvent"] --> routes
-  subgraph rib["Rib: decides what to write"]
-    routes["route table: ours and the kernel's"] --> resolver["resolver: next hop to gateways"]
-    resolver --> nhs["next hop table"]
-    nhs --> groups["group table"]
+  subgraph task["krib task: makes all writes"]
+    subgraph route_mgr["RouteManager: decides which routes to write"]
+      routes["route table: ours and the kernel's"] --> resolver["resolver: next hop to gateways"]
+      resolver --> nhs["next hop table"]
+    end
+    route_mgr -->|GroupEvent| nhg_mgr["NhGroupManager: decides which groups and next hops to write"]
+    nhg_mgr -->|GroupUpdate| route_mgr
   end
   nhs -->|changed states| events["KribEvent"]
-  groups -->|group writes| mgr["NextHopManager: ids of next hop objects"]
-  routes -->|route writes| trait["Kernel trait: Linux, FreeBSD, memory (tests)"]
-  mgr --> trait
+  route_mgr -->|route writes| trait["Kernel trait: Linux, FreeBSD, memory (tests)"]
+  nhg_mgr -->|group writes| trait
 ```
 
 [Writes](#writes) has the order of these steps, and
 [Next hop groups](#next-hop-groups) says what a group is.
+
+- Neither manager makes kernel calls or knows the other. The krib task passes
+  messages between them, makes the writes and reports the results:
+
+  | Message | Says |
+  |---|---|
+  | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first route in the kernel started to use group 210000001, or the last one stopped. |
+  | `GroupUpdate` | The group's id in the kernel, e.g. 210000001. Or that it has none, or that the kernel refused it. |
 
 - Protocols reach krib only through `KribClient`: plain data on a
   channel, no shared state.
@@ -102,12 +157,11 @@ How our routes look in the kernel.
 - krib keeps links and addresses, read again on every link or address
   event. They change rarely.
 - A link is up when it is admin up and has carrier.
-- If the event socket drops messages (`ENOBUFS`), krib reads everything
-  again.
+- If the event socket drops messages (`ENOBUFS`), krib reads them again too.
 
 ## Rib
 
-The rib holds one table: every route for a prefix, the protocols' and the
+The rib is one table: every route for a prefix, the protocols' and the
 kernel's, and whether ours is in the kernel.
 
 What a protocol sends:
@@ -121,18 +175,18 @@ enum KribChange {
 struct ProtocolRoute {
     protocol: RouteProtocol,
     prefix: IpNetwork,
-    nhs: BTreeMap<NextHop, Weight>,   // several for ECMP
+    nhs: BTreeMap<Nh, Weight>,        // several for ECMP
 }
 
 enum RouteProtocol { Bgp }            // OSPF, static later
 
-enum NextHop {
+enum Nh {
     Direct(IpAddr),                   // on a connected subnet
     Recursive(IpAddr),                // reached through other routes
-    LinkLocal(Ipv6Addr, InterfaceIndex), // on this interface
+    LinkLocal(Ipv6Addr, IfaceIndex),  // on this interface
 }
 
-struct InterfaceIndex(NonZeroU32);    // the kernel's index of an interface, never 0
+struct IfaceIndex(NonZeroU32);        // the kernel's index of an interface, never 0
 
 struct Weight(u16);                   // share of traffic, 1 to 256
 ```
@@ -147,12 +201,13 @@ struct RouteTable {
 
 struct Destination {                  // one per prefix
     routes: Vec<Route>,               // lowest metric first, ours first when equal
-    install_state: InstallState,      // where our route stands in the kernel
+    observed: ObservedInstall,        // our route as the kernel has it
+    install_err: Option<KernelError>, // why the kernel refused our last write
 }
 
 enum Route {
     // from a protocol: we select among these and install one
-    Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NextHopGroup> },
+    Protocol { protocol: RouteProtocol, metric: u32, group: Arc<NhGroup> },
     // already in the kernel: only used to resolve next hops. Boxed, or every
     // protocol route would take as much memory as one of these
     Kernel(Box<KernelRouteInfo>),
@@ -161,40 +216,52 @@ enum Route {
 struct KernelRouteInfo {
     metric: u32,
     connected: bool,                  // directly on one of our links, see Connected subnets
-    kind: FibRouteKind,
-    nhs: Vec<FibNextHop>,
+    kind: ObservedRouteKind,
+    nhs: Vec<ObservedNh>,
     other_attrs: Box<[u8]>,           // what we don't use, e.g. the source address
 }
 
-struct NextHopGroup {                 // shared by routes with the same next hops
-    nhs: BTreeMap<NextHop, Weight>,
+struct NhGroup {                      // shared by routes with the same next hops
+    nhs: BTreeMap<Nh, Weight>,
 }
 
-enum FibRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
+enum ObservedRouteKind { Unicast, Blackhole, Unreachable, Prohibit }
 
 struct Gateway {                      // via 192.0.2.1 dev eth0
     addr: IpAddr,
-    ifindex: InterfaceIndex,
+    ifindex: IfaceIndex,
     onlink: bool,                     // on the link even if no connected subnet covers it
 }
 
 enum Via {
     Gateway(Gateway),                 // to a router: via 192.0.2.1 dev eth0
-    Interface(InterfaceIndex),        // straight out of the interface: dev eth0
+    Iface(IfaceIndex),                // straight out of the interface: dev eth0
 }
 
-struct FibNextHop {
+struct ObservedNh {
     via: Via,
     weight: Weight,
+    state: ObservedNhState,
 }
 
-struct NextHopGroupId(NonZeroU32);    // the kernel's id of a next hop group
+enum ObservedNhState {
+    Live,
+    NoCarrier,                        // interface up without carrier: not used, but the route stays
+    Dead,                             // interface down or without IPv4 address
+}
 
-enum InstallState {                   // of our route. Others' routes don't have one
-    NotInstalled,
-    Stale(Box<FibRoute>),             // in the kernel, from before a restart
-    Installed(Option<NextHopGroupId>), // with the group it points to, if any
-    Failed(KernelError),              // the kernel refused it
+struct NhGroupId(NonZeroU32);         // the kernel's id of a next hop group
+
+enum ObservedInstall {                // our route in the kernel, as far as we know
+    Missing,
+    Unknown,                          // the kernel may have deleted it
+    Installed(ObservedNhs),
+    Stale(Box<ObservedRoute>),        // from before a restart
+}
+
+enum ObservedNhs {                    // of our route in the kernel
+    Group(NhGroupId),                 // points to this next hop group
+    Inline(Arc<Vec<ObservedNh>>),      // has its own next hops
 }
 
 enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
@@ -227,30 +294,141 @@ krib follows every route in the main table, connected subnets included.
   removed, its route goes away, the other one stays, and next hops in that
   subnet are still reachable.
 - Ours are in the table already, as `Route::Protocol`. When the kernel
-  reports one of them, we don't store it a second time: `install_state` says
-  whether the kernel has it.
+  reports one of them, we don't store it a second time: `observed` says
+  what the kernel has.
 - Each route is unicast with next hops, or blackhole, unreachable or
   prohibit. Other tables and cached routes are left out.
 
-**Updates** come as kernel events. krib reads every route again when
-interfaces change, after lost events, and when an event doesn't tell which of
-several routes with the same prefix and metric changed.
+### FIB sync
 
-A read of a big table is slow, and krib does nothing else meanwhile. So it first
-goes through all waiting events and then reads the routes once. Say three links
-change at once while the kernel has 500,000 of our routes: krib reads them once,
-not three times.
+We look up next hops in our own copy of the kernel's routes, so it has to match the
+kernel. Most changes come as kernel events. But Linux doesn't send one for every
+change, and events can get lost. So we also read all routes from time to time, and
+correct our copy. We don't read them on every change: a read of 500,000 routes takes
+seconds, and krib does nothing else meanwhile.
 
-It has to read them when interfaces change because the kernel changes IPv4
-routes without a message when a link goes down or loses its last IPv4 address.
-Say eth1 loses its address, and `192.168.2.1` was reached through it:
+```mermaid
+flowchart TD
+  kernel["Kernel"] -->|"event"| kind{"What happened?"}
+  kind -->|"a route changed"| copy["Our copy of the kernel's routes"]
+  kind -->|"a link or address changed"| work["Work out which routes Linux deleted"]
+  work --> copy
+  kind -->|"events were lost"| read["Read all routes"]
+  timer["At startup, then every 10 minutes"] --> read
+  read --> check{"Was anything deleted, or did an interface change, during the read?"}
+  check -->|"no: complete"| full["Add, update and remove routes"]
+  check -->|"yes: incomplete"| part["Add and update routes, but remove none"]
+  full --> copy
+  part --> copy
+  copy --> resolve["Resolve the next hops that this affects, and write our routes that changed"]
+  resolve --> kernel
+```
 
-| Route | What the kernel does without a message |
+#### When an interface changes
+
+When a link or address changes, Linux deletes routes and sends no event for
+IPv4 ones. Say eth1 loses its only IPv4 address, and `192.168.2.1` was reached
+through it:
+
+| Route | What Linux does without an event |
 |---|---|
 | `10.6.0.0/24` via `192.168.2.1` | deletes it |
-| `10.5.0.1/32` via `192.168.1.1` on eth0 and `192.168.2.1` on eth1 | keeps it, but marks `192.168.2.1` as `dead` until eth1 has its address back |
+| `10.5.0.1/32` via `192.168.1.1` on eth0 and `192.168.2.1` on eth1 | keeps it, but marks `192.168.2.1` as `dead` until eth1 has an address again |
 
-**If someone else deletes or changes our route**, we put it back. Say we
+krib does the same to its copy:
+
+| Change | Next hops on the interface |
+|---|---|
+| Link set down | Dead until it is up again |
+| Last IPv4 address deleted | IPv4 routes: dead until it has one again |
+| Carrier lost, e.g. cable unplugged | The route stays, but we don't use these next hops until carrier is back |
+| Interface deleted | Gone. An IPv4 route goes even if it has others |
+
+A route goes once all its next hops are dead. If it is ours, we write it again once
+its next hop resolves. We also resolve again the next hops that are reached through
+the interface.
+
+Without carrier, Linux by default still sends traffic to these next hops, and it is
+lost. We never use them, whatever `ignore_routes_with_linkdown` is.
+
+Routes that point to a next hop object (`ip route add 10.6.0.0/24 nhid 5`) are
+different. When eth1 is set down or loses carrier, Linux deletes the object, and
+doesn't bring it back when eth1 recovers. So we remove the next hop for good.
+
+When an IPv6 address is deleted, Linux takes it out of the routes that have it as
+their source address (`src`), also without an event. If such a route is deleted
+later, the event doesn't match ours exactly. We remove ours if it is the only one with
+that prefix, metric and next hops.
+
+This doesn't cover everything. The next complete read corrects these:
+
+- Older Linux versions also send no event when they delete an IPv4 route because
+  its source address (`src`) is deleted.
+- A read doesn't show us IPv6 next hops that are dead. If eth1 is down when we first
+  read a route through eth0 and eth1, we use only eth0, also after eth1 comes up.
+
+#### When a route is replaced
+
+When a route is replaced, the kernel's event doesn't say which one it replaced.
+That matters only if several have the same prefix and metric. Say eth0 and eth1 are
+both in `192.0.2.0/24`, and someone runs `ip route replace 192.0.2.0/24 dev eth2`. We
+add the route on eth2, and keep the other two, although one of them is gone. The next
+complete read removes it.
+
+#### Full reads
+
+**When events were lost**, we log a warning, and read the interfaces, our next hop
+groups and all routes at once, also with `fib-sync-interval 0`. But we wait until a
+minute after the last read: events get lost when a lot changes, and more can get lost
+while we read. Say we read at 10:00:00 and lose events at 10:00:05 and 10:00:20: we
+read once, at 10:01:00.
+
+**When we read all routes again**, every 10 minutes (`fib-sync-interval`) or after
+lost events, we compare them with our copy and correct it. If something was wrong, we
+log a warning and count it in `KribRouteRepairCount` (see
+[metrics](../ggrt/metrics.md)). We don't count a prefix if we have yet to handle an
+event about it. If that event is an interface change that can affect next hops, we
+count nothing for this read. Until the next complete read, we may use a wrong route.
+
+#### Incomplete reads
+
+A read can miss routes that are still there. Linux sends a long list in
+chunks, and finds its place again by counting. Say the kernel has six IPv6 routes,
+A to F, and A and B are deleted during the read:
+
+| Step | The kernel has | We get |
+|---|---|---|
+| Linux sends the first chunk, and notes "3 sent" | A B C D E F | A B C |
+| A and B are deleted | C D E F | |
+| Linux skips the first 3, and sends the rest | C D E F | F |
+
+D and E are missing, and Linux doesn't tell. If we took D for gone, we would
+delete the BGP routes whose next hop is inside it. IPv4 is safer, because Linux
+counts only the routes with the same address, like `10.0.0.0/24` and
+`10.0.0.0/16`.
+
+Nothing would tell us to put D back. D didn't change, so no event comes for it,
+and we can't see that the read was bad: it looks just like one where D is really
+gone. We would stay wrong until the next read.
+
+So we listen for the kernel's events during each read. If one says that a route or
+next hop object was deleted, or that an interface or address changed, the read is
+incomplete: it may have missed routes. If there was none, it is complete. Only a
+complete read removes routes from our copy. After an incomplete read:
+
+- We use the routes it has, and keep those that we know and it lacks. Ours still
+  count as installed, so we delete them when BGP withdraws them.
+  If one of them is really gone and we missed that, we keep using it until the next
+  complete read, and traffic through it may be lost. Removing them would be worse: we
+  would drop routes that work, only because the read skipped them.
+- We don't repeat it early, and wait for the next one 10 minutes later. The same
+  goes for a read that failed.
+- At startup it may lack [stale routes](#startup-and-shutdown). We keep or delete
+  them when a later read has them.
+
+#### When someone changes our route
+
+If someone else deletes or changes our route, we put it back. Say we
 installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 
 | Someone runs | krib |
@@ -260,9 +438,6 @@ installed `10.0.0.0/24 via 192.0.2.1 proto 210 metric 20`:
 
 A route someone adds at another metric is a separate route next to ours.
 We leave it alone, and the kernel uses the one with the lower metric.
-
-**When an interface goes up or down**, we resolve again the next hops that
-are reached through it.
 
 ### Connected subnets
 
@@ -317,7 +492,7 @@ Ours has then changed too, so routes with a next hop inside it may need the
 same:
 
 ```
-nhs = the next hops inside the prefixes in to_resolve
+nhs = to_resolve, e.g. the next hops inside a changed prefix
 if any of them resolves differently now: nhs = all next hops
 for each next hop in nhs:
   resolve it again
@@ -325,7 +500,7 @@ for each next hop in nhs:
 ```
 
 The table can have a million routes, so we don't search all of it on every
-change. The rib keeps lookups instead. When OSPF moves
+change. The route manager keeps lookups instead. When OSPF moves
 `10.255.0.0/16`, we need two answers:
 
 | Question | Lookup | Answer |
@@ -358,21 +533,22 @@ With [next hop objects](#next-hop-objects), a next hop that resolves
 differently usually doesn't change the routes. krib changes the group
 instead.
 
-krib repeats these steps:
+Each round of the [loop](#the-main-idea-a-reconcile-loop) has these steps:
 
-1. Handle every kernel event that is waiting, and read again what they don't
-   tell.
+1. Handle every kernel event that is waiting, and read the interfaces and our
+   next hop groups again if they may have changed. Read the routes if it is time.
 2. Handle every request that is waiting, such as route changes from BGP. They
    come after the events, so an answer about the kernel's routes or interfaces
    is up to date.
 3. Resolve the next hops that those changes affect.
-4. Write one batch to the kernel, the first of these that has any:
+4. Write one batch to the kernel, the first of these that has any. What the kernel
+   refused recently is left out until its backoff is over:
    1. Next hop groups that changed, up to 1000. Routes point to them, so they
       go first.
    2. Routes, up to 1000.
    3. Deletes of next hop groups that no route uses anymore.
 
-The rib picks the batch, and the task only writes it and reports the results.
+The route manager picks the batch, and the task only writes it and reports the results.
 Without next hop objects there are no groups to write: when a group's gateways
 change, its routes are written instead.
 
@@ -381,24 +557,50 @@ takes a while. By stopping after each batch, krib sees new changes in
 between. If BGP changes `10.0.0.0/24` five times before its turn comes, we
 write it once, with the last route.
 
-| Selected and resolved | In the kernel | Write |
-|---|---|---|
-| yes | no | add |
-| yes | yes | replace |
-| no, or a connected subnet | yes | delete |
+For each prefix that changed, we compare the route we intend with the one the
+kernel has (`observed`), and write only if they differ:
 
-**When the kernel refuses a new route**, we log it and set the prefix's
-`install_state` to `Failed`. While it is `Failed`, next hops can't go through
-that route. We don't keep writing the same route. We write again only when
-something is different:
-
-| What happens | What we do | `install_state` |
+| We intend | The kernel has | Write |
 |---|---|---|
-| We write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses | | `Failed` |
-| BGP sends another next hop, or the gateway changes to `192.168.1.7` | write `10.5.0.0/16 via 192.168.1.7`: the kernel refused the old gateway, not this one | `Installed` if the kernel accepts it, else still `Failed` |
-| An interface changes, or we lost kernel events | write every failed route again, as the change may have fixed it | `Failed` until the kernel accepts it |
-| The kernel refused because it couldn't reach `192.168.1.1`, and then a route that covers `192.168.1.1` changes | write the same route again: the kernel may reach `192.168.1.1` now. See [below](#a-gateway-behind-another-gateway) | `Failed` until the kernel accepts it |
-| BGP withdraws the route, or its next hop no longer resolves | nothing to write | `NotInstalled` |
+| `via 192.0.2.1` | nothing | add |
+| `via 192.0.2.1` | `via 192.0.2.1` | nothing |
+| `via 192.0.2.1` | `via 192.0.2.9` | replace |
+| `via 192.0.2.1` | unknown | replace |
+| no route | `via 192.0.2.1`, or unknown | delete |
+| no route | `via 192.0.2.1` from before a restart | nothing until the protocols have sent their routes, then delete |
+
+We intend no route if no protocol has one, if its next hops don't resolve, if the
+kernel refused its [next hop group](#next-hop-groups), or if the prefix is a connected
+subnet. For a refused group or a connected subnet, we delete a route from before a
+restart right away.
+
+What the kernel has is unknown after an interface goes down: Linux deletes routes
+through it without an event. So we write those again.
+
+**When the kernel refuses a write**, what we intend and what the kernel has still
+differ, so we write again until they match. We can't always know when the kernel would
+accept a write, so we don't wait for an event that may have fixed it.
+
+Say BGP sends `10.5.0.0/16` with next hop `192.168.1.1`, and the kernel refuses it:
+
+| Time | What happens | The route is |
+|---|---|---|
+| 0s | we write `10.5.0.0/16 via 192.168.1.1`, and the kernel refuses it | `Failed` |
+| 1s | we write it again, and the kernel refuses it | `Failed` |
+| 3s | we write it again, and the kernel accepts it | `Installed` |
+
+- We wait 1 second before the first retry, then 2, 4, 8 and 16, and then 32 each time.
+- Each route and next hop group has its own backoff. If `10.5.0.0/16` has failed for
+  minutes and `10.6.0.0/16` fails for the first time, we retry `10.6.0.0/16` after 1
+  second. Once the kernel accepts a write, the next failure starts at 1 second again.
+- A change doesn't wait for the backoff. If BGP sends another next hop, or the gateway
+  changes to `192.168.1.7`, we write the route right away.
+- If BGP withdraws the route, or its next hop no longer resolves, there is nothing to
+  write, and the route is no longer `Failed`.
+- We store the error in the prefix's `install_err`. Next hops can't go through a
+  `Failed` route.
+- We log and count a failure when the route becomes `Failed` or the error changes, not
+  on every retry. We log a failed delete each time.
 
 **When it refuses to replace a route**, we also delete the old one. Say we
 installed `10.0.0.0/24 via 192.0.2.1`, and the gateway moves to `192.0.2.9`:
@@ -442,16 +644,14 @@ the kernel would refuse gateways in it, like `2001:db8:1::12`.
 
 We delete other withdrawn routes only after we write the new ones.
 
-**If the kernel has refused a gateway already**, the route is `Failed`, and it
-would stay that way even once the kernel can reach the gateway again. Say another
-program has added `2001:db8::1/128 via 2001:db8::2`:
+**If another program has added such a route**, we can't delete it. Say it has added
+`2001:db8::1/128 via 2001:db8::2`:
 
-1. We write `2001:db8:5::/48 via 2001:db8::1`, and the kernel refuses it.
-2. The other program deletes the `/128`. The kernel would accept our route now.
-3. We write `2001:db8:5::/48 via 2001:db8::1` again.
-
-We do this whenever another program adds, changes or deletes a route that covers
-the gateway, or we delete one of ours that covers it.
+1. We write `2001:db8:5::/48 via 2001:db8::1`, and the kernel refuses it. The route is
+   `Failed`, and we keep retrying.
+2. The other program deletes the `/128`.
+3. The next retry writes `2001:db8:5::/48 via 2001:db8::1`, and the kernel accepts it.
+   That is at most 32 seconds later.
 
 ### Startup and shutdown
 
@@ -611,6 +811,20 @@ table each time a group changes.
   The kernel allows that. We don't merge them, as every route of one would have
   to be rewritten to point to the other.
 
+**Writing only what differs.** Like for routes, krib compares the group it intends
+with the one the kernel has, by the group's id:
+
+| We intend | The kernel has | Write |
+|---|---|---|
+| `192.0.2.1` | nothing | create |
+| `192.0.2.1` | `192.0.2.1` | nothing |
+| `192.0.2.9` | `192.0.2.1` | replace |
+| no group | `192.0.2.1` | delete, once no route uses it |
+
+What the kernel has changes only when it accepts a write, or when we read our groups
+from it. Next hops have no comparison of their own: we create those a group needs
+before we write the group, and delete those that no group has anymore.
+
 **Writing them.**
 
 - We write next hops first, then groups, then routes. We delete a group after
@@ -619,32 +833,38 @@ table each time a group changes.
   program has an id already, we take the next one.
 - If the kernel refuses a group, no route that points to it can be installed.
   All of them become `Failed`, and we delete any that are in the kernel, as
-  they would still use the old gateway. We try the group again when its gateways
-  change, on every interface event, and when a route that covers one of its
-  gateways changes, as [above](#a-gateway-behind-another-gateway).
+  they would still use the old gateway. We retry the group like a
+  [route](#writes), and write its routes once the kernel accepts it.
+- If the kernel refuses one of the group's next hops, the group counts as refused.
 
 **What we remember.** krib thinks in gateways, such as `192.0.2.1` on `eth0`,
 but a group in the kernel lists its next hops by id. So krib keeps a record of
 what we have in the kernel:
 
 ```rust
-struct InstalledNextHops {
-    nh_by_gateway: HashMap<Gateway, InstalledNextHop>,
-    gateways_by_group: HashMap<NextHopGroupId, Vec<Gateway>>,
+struct NhGroupManager {
+    nhs: HashMap<Gateway, NhEntry>,
+    observed: HashMap<NhGroupId, ObservedGroup>,
+    // and the groups we intend
 }
 
-struct InstalledNextHop {
-    id: NextHopId,                    // the kernel's id of this next hop
-    groups: usize,                    // how many groups have it: at 0 we delete it
+struct ObservedGroup {
+    resolved: ResolvedGroup,          // gateways and weights
+    used: bool,                       // whether routes in the kernel use it
+}
+
+struct NhEntry {
+    id: NhId,                         // the kernel's id of this next hop
+    group_num: usize,                 // how many groups have it: at 0 we delete it
 }
 ```
 
 In the example above, after OSPF moves `10.255.0.1` to `192.0.2.9`:
 
-1. `192.0.2.9` isn't in `nh_by_gateway`, so we create a next hop for it, with
+1. `192.0.2.9` isn't in `nhs`, so we create a next hop for it, with
    id 210000002. If another group had one already, we would use that id.
 2. We replace group 210000001, which now lists 210000002.
-3. `gateways_by_group` says that the group had `192.0.2.1` before. No other
+3. `observed` says that the group had `192.0.2.1` before. No other
    group has it, so we delete that next hop from the kernel.
 
 After a link or address event, we read our next hops and groups from the kernel
@@ -899,8 +1119,8 @@ One change can make us resolve many next hops, and we remember the answers
 while we do. Say `10.5.0.1` and `10.6.0.1` both go through `10.9.0.1`: we
 resolve `10.9.0.1` for the first one, and use the same answer for the second.
 
-We compare each answer with the one the rib saved last time. If it is the
-same, there is nothing to do. If it is different, the rib saves the new one.
+We compare each answer with the one saved last time. If it is the
+same, there is nothing to do. If it is different, we save the new one.
 If the gateways changed, we write every route that uses this next hop again.
 If the next hop is tracked and its state changed, we tell BGP.
 
@@ -910,32 +1130,38 @@ so next time we start with it empty.
 ## Kernel trait
 
 The `Kernel` trait hides the OS. Above it krib deals only in
-`KernelRoute`, `FibRoute` and `KernelError`.
+`IntendedRoute`, `ObservedRoute` and `KernelError`.
 
 ```rust
 pub trait Kernel: Send + 'static {
-    async fn add_routes(&mut self, metric: u32, routes: &[KernelRoute]) -> Vec<Result<(), KernelError>>;
+    async fn add_routes(&mut self, metric: u32, routes: &[IntendedRoute]) -> Vec<Result<(), KernelError>>;
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError>;
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError>;
     // next hops and groups; Unsupported by default
-    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError>;
-    async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError>;
-    async fn create_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
-    async fn replace_nh_group(&mut self, id: NextHopGroupId, members: &[(NextHopId, Weight)]) -> Result<(), KernelError>;
-    async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError>;
-    async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError>;
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError>;
-    fn subscribe(&mut self, kernel_event_tx: mpsc::UnboundedSender<KernelEvent>) -> Result<(), KernelError>;
+    async fn nh_objects(&mut self) -> Result<Vec<NhObject>, KernelError>;
+    async fn create_nh(&mut self, id: NhId, gateway: &Gateway) -> Result<(), KernelError>;
+    async fn create_nh_group(&mut self, id: NhGroupId, members: &[(NhId, Weight)]) -> Result<(), KernelError>;
+    async fn replace_nh_group(&mut self, id: NhGroupId, members: &[(NhId, Weight)]) -> Result<(), KernelError>;
+    async fn delete_nh(&mut self, id: NhId) -> Result<(), KernelError>;
+    async fn delete_nh_group(&mut self, id: NhGroupId) -> Result<(), KernelError>;
+    fn route_outcome(iface_change: IfaceChange, prefix: &IpNetwork, nh_id: Option<NhObjectId>) -> RouteOutcome;
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError>;
+    async fn wait_for_events(&mut self);
+    async fn take_events(&mut self) -> Vec<KernelEvent>;
+}
+
+pub struct FibSnapshot {
+    pub routes: Vec<ObservedRoute>,
+    pub complete: bool,     // if not, routes in the kernel may be missing
 }
 
 pub enum KernelEvent {
-    InterfacesChanged,
-    InterfaceDeleted(InterfaceIndex), // its index may be another link's by now
-    RouteAdded(FibRoute),   // by another process
-    RouteReplaced(FibRoute), // took the place of one with its prefix and metric
-    RouteDeleted(FibRoute),
-    RoutesLost,             // ENOBUFS: read everything again
-    NextHopGroupsChanged,   // another process changed ours: read them again
+    IfaceChanged(IfaceIndex, IfaceChange), // its link or its addresses
+    RouteAdded(ObservedRoute), // by another process
+    RouteReplaced(ObservedRoute), // took the place of one with its prefix and metric
+    RouteDeleted(ObservedRoute),
+    EventsLost,             // ENOBUFS
+    NhGroupsChanged,        // another process changed ours
 }
 ```
 
@@ -944,6 +1170,10 @@ pub enum KernelEvent {
 - A kernel supports all the next hop calls or none. It only creates, replaces
   and deletes what it is told to. Picking ids, sharing next hops between groups
   and deleting unused ones is the same for every OS, and done by krib.
+- What happens to routes when an interface changes depends on the OS.
+  The route manager asks `route_outcome`. Say eth1 loses its last IPv4 address: for the next hops
+  of IPv4 routes on eth1, Linux answers `NhsDead`, and for those of IPv6 routes
+  `None`.
 - With `nh_objects`, krib finds out at startup how to write routes. If it works,
   routes point to groups, and one write moves all routes of a group. If it
   fails, each route has its own gateways, and krib writes every route again
@@ -1111,7 +1341,7 @@ next hop can be reached and at what metric, so BGP subscribes to the next
 hop of every path it receives.
 
 ```rust
-pub enum NextHopState {
+pub enum NhState {
     Unreachable,
     Loop,
     Reachable {
@@ -1121,19 +1351,19 @@ pub enum NextHopState {
     },
 }
 
-pub struct NextHopUpdate {
-    pub nh: NextHop,
-    pub state: NextHopState,
+pub struct NhUpdate {
+    pub nh: Nh,
+    pub state: NhState,
 }
 
 pub enum KribEvent {
-    NextHopUpdates(Vec<NextHopUpdate>),
-    InterfacesChanged(Vec<InterfaceInfo>),
+    NhUpdates(Vec<NhUpdate>),
+    IfacesChanged(Vec<IfaceInfo>),
 }
 
 impl KribClient {
-    pub fn track_nhs(&self, nhs: Vec<NextHop>);
-    pub fn untrack_nhs(&self, nhs: Vec<NextHop>);
+    pub fn track_nhs(&self, nhs: Vec<Nh>);
+    pub fn untrack_nhs(&self, nhs: Vec<Nh>);
     pub fn watch(&self) -> mpsc::UnboundedReceiver<KribEvent>;
 }
 ```
@@ -1267,6 +1497,8 @@ We log a warning when we don't use a route for this reason.
 - `metric <n>`: default 20, not 0. Can't change while the daemon runs.
 - `retain-fib <bool>`: default true. Can change while the daemon runs. When BGP
   stops, it asks krib for the value in use.
+- `fib-sync-interval <seconds>`: default 600, 0 for never, and not 1 to 59. Can
+  change while the daemon runs.
 - krib has its own `GetConfig` and `ApplyConfig` calls for its block.
 
 What comes next: [krib future work](future-work.md).

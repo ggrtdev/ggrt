@@ -32,8 +32,7 @@ use ggrt::conf::bgp::{
     RestartTime,
 };
 use ggrt::krib::{
-    Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute, MemoryKernel,
-    Weight,
+    Gateway, IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Kernel, MemoryKernel, Weight,
 };
 use ggrt::net::IpNetwork;
 use std::collections::HashSet;
@@ -1891,12 +1890,12 @@ async fn test_eor_sent_for_each_session_family() {
 async fn test_restart_with_graceful_restart_disabled_for_peer() {
     // Our route from before the restart, which makes us defer route selection.
     let old_prefix: IpNetwork = "10.9.0.0/24".parse().unwrap();
-    let old_route = KernelRoute {
+    let old_route = IntendedRoute {
         prefix: old_prefix,
-        nhs: KernelNextHops::Inline(vec![KernelNextHop {
+        nhs: IntendedNhs::Inline(vec![IntendedNh {
             gateway: Gateway {
                 addr: "192.0.2.9".parse().unwrap(),
-                ifindex: InterfaceIndex::new(1).unwrap(),
+                ifindex: IfaceIndex::new(1).unwrap(),
                 onlink: false,
             },
             weight: Weight::ONE,

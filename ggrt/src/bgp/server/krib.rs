@@ -22,8 +22,7 @@ use crate::bgp::peer::PeerOp;
 use crate::bgp::table::{ImportDecision, Path, PendingRoute, RouteDelta, RouteKey, RouteSource};
 use crate::bgp::wire::msg_update::NextHopAddr;
 use crate::krib::{
-    InterfaceIndex, InterfaceInfo, KribClient, KribEvent, NextHop, NextHopState, NextHopUpdate,
-    RouteLookup,
+    IfaceIndex, IfaceInfo, KribClient, KribEvent, Nh, NhState, NhUpdate, RouteLookup,
 };
 use crate::net::IpNetwork;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -45,20 +44,20 @@ const NH_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pending -- deadline ----------------> Resolved(Unreachable)
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TrackedNextHop {
+pub(super) enum TrackedNh {
     /// krib hasn't told us its state yet.
     Pending {
         deadline: Instant,
     },
-    Resolved(NextHopState),
+    Resolved(NhState),
 }
 
 /// The client, and what krib sent us.
 pub(super) struct Krib {
     pub client: KribClient,
-    pub nhs: HashMap<NextHop, TrackedNextHop>,
+    pub nhs: HashMap<Nh, TrackedNh>,
     /// Next hops by deadline, earliest first. They may be resolved already.
-    deadlines: VecDeque<(Instant, NextHop)>,
+    deadlines: VecDeque<(Instant, Nh)>,
     pub krib_event_rx: mpsc::UnboundedReceiver<KribEvent>,
 }
 
@@ -75,16 +74,16 @@ impl Krib {
     }
 
     /// Saves and logs what krib said about a next hop.
-    fn set_nh_state(&mut self, nh: NextHop, state: NextHopState) {
+    fn set_nh_state(&mut self, nh: Nh, state: NhState) {
         log_state(&nh, &state);
-        self.nhs.insert(nh, TrackedNextHop::Resolved(state));
+        self.nhs.insert(nh, TrackedNh::Resolved(state));
     }
 
     /// Subscribes to new next hops.
-    fn track_new(&mut self, nhs: Vec<NextHop>) {
+    fn track_new(&mut self, nhs: Vec<Nh>) {
         let deadline = Instant::now() + NH_ANSWER_TIMEOUT;
         for nh in &nhs {
-            self.nhs.insert(*nh, TrackedNextHop::Pending { deadline });
+            self.nhs.insert(*nh, TrackedNh::Pending { deadline });
             self.deadlines.push_back((deadline, *nh));
         }
         self.client.track_nhs(nhs);
@@ -93,7 +92,7 @@ impl Krib {
     /// Whether krib still has to tell us the state of a next hop.
     pub fn has_pending_nhs(&self) -> bool {
         let mut nhs = self.nhs.values();
-        nhs.any(|nh| matches!(nh, TrackedNextHop::Pending { .. }))
+        nhs.any(|nh| matches!(nh, TrackedNh::Pending { .. }))
     }
 
     /// When to stop waiting for the next hop that is pending the longest.
@@ -102,10 +101,10 @@ impl Krib {
     }
 
     /// The next hops that krib didn't answer for in time.
-    fn take_expired(&mut self, now: Instant) -> Vec<NextHop> {
+    fn take_expired(&mut self, now: Instant) -> Vec<Nh> {
         let mut expired = Vec::new();
         while let Some((deadline, nh)) = self.deadlines.pop_front_if(|(at, _)| *at <= now) {
-            if self.nhs.get(&nh) == Some(&TrackedNextHop::Pending { deadline }) {
+            if self.nhs.get(&nh) == Some(&TrackedNh::Pending { deadline }) {
                 expired.push(nh);
             }
         }
@@ -117,7 +116,7 @@ impl Krib {
     /// interface of the peer's session.
     pub fn import_decision(
         &self,
-        iface: Option<InterfaceIndex>,
+        iface: Option<IfaceIndex>,
         key: &RouteKey,
         path: &Path,
     ) -> ImportDecision {
@@ -131,12 +130,11 @@ impl Krib {
             return ImportDecision::Reject;
         };
         let (metric, lookups) = match self.nhs.get(&nh) {
-            Some(TrackedNextHop::Resolved(NextHopState::Reachable { metric, lookups })) => {
-                (metric, lookups)
+            Some(TrackedNh::Resolved(NhState::Reachable { metric, lookups })) => (metric, lookups),
+            Some(TrackedNh::Pending { .. }) => return ImportDecision::Wait,
+            Some(TrackedNh::Resolved(NhState::Unreachable | NhState::Loop)) | None => {
+                return ImportDecision::Reject
             }
-            Some(TrackedNextHop::Pending { .. }) => return ImportDecision::Wait,
-            Some(TrackedNextHop::Resolved(NextHopState::Unreachable | NextHopState::Loop))
-            | None => return ImportDecision::Reject,
         };
         if makes_loop(prefix, self.metric(), lookups) {
             warn!(%prefix, next_hop = ?nh, "route not used: installing it makes a loop");
@@ -194,8 +192,8 @@ fn makes_loop(prefix: &IpNetwork, metric: u32, lookups: &[RouteLookup]) -> bool 
 pub(super) fn forwarding_nh(
     source: RouteSource,
     nh: NextHopAddr,
-    iface: Option<InterfaceIndex>,
-) -> Option<NextHop> {
+    iface: Option<IfaceIndex>,
+) -> Option<Nh> {
     if source.is_local() {
         return None;
     }
@@ -214,26 +212,26 @@ pub(super) fn forwarding_nh(
     };
     let link_local = link_local
         .zip(iface)
-        .map(|(addr, iface)| NextHop::LinkLocal(addr, iface));
+        .map(|(addr, iface)| Nh::LinkLocal(addr, iface));
     if source.is_multihop() {
-        global.map(NextHop::Recursive).or(link_local)
+        global.map(Nh::Recursive).or(link_local)
     } else {
-        link_local.or(global.map(NextHop::Direct))
+        link_local.or(global.map(Nh::Direct))
     }
 }
 
-fn log_state(nh: &NextHop, state: &NextHopState) {
+fn log_state(nh: &Nh, state: &NhState) {
     match state {
-        NextHopState::Unreachable => {
+        NhState::Unreachable => {
             warn!(next_hop = ?nh, "next hop is unreachable, not using its routes");
         }
-        NextHopState::Loop => {
+        NhState::Loop => {
             warn!(
                 next_hop = ?nh,
                 "routes to the next hop need each other, not using its routes"
             );
         }
-        NextHopState::Reachable { metric, .. } => {
+        NhState::Reachable { metric, .. } => {
             info!(next_hop = ?nh, metric, "next hop is reachable")
         }
     }
@@ -279,10 +277,10 @@ impl BgpServer {
 
     /// Subscribes to the next hops that aren't tracked yet, and unsubscribes
     /// from those that no received path has anymore.
-    fn track_nhs(&mut self, nhs: impl IntoIterator<Item = NextHop>) {
+    fn track_nhs(&mut self, nhs: impl IntoIterator<Item = Nh>) {
         // First, as one of `nhs` may be tracked but unused.
         self.untrack_unused_nhs();
-        let new: Vec<NextHop> = nhs
+        let new: Vec<Nh> = nhs
             .into_iter()
             .filter(|nh| !self.krib.nhs.contains_key(nh))
             .collect();
@@ -302,14 +300,14 @@ impl BgpServer {
         if self.krib.nhs.len() <= routes.len() {
             return;
         }
-        let used: HashSet<NextHop> = routes
+        let used: HashSet<Nh> = routes
             .keys()
             .filter_map(|(source, nh)| {
                 let iface = self.session_iface(source.peer_ip()?);
                 forwarding_nh(*source, *nh, iface)
             })
             .collect();
-        let unused: Vec<NextHop> = self
+        let unused: Vec<Nh> = self
             .krib
             .nhs
             .keys()
@@ -330,8 +328,8 @@ impl BgpServer {
         let mut next = Some(event);
         while let Some(event) = next {
             match event {
-                KribEvent::NextHopUpdates(changed) => updates.extend(changed),
-                KribEvent::InterfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
+                KribEvent::NhUpdates(changed) => updates.extend(changed),
+                KribEvent::IfacesChanged(ifaces) => self.handle_iface_changes(&ifaces).await,
             }
             next = self.krib.krib_event_rx.try_recv().ok();
         }
@@ -349,9 +347,9 @@ impl BgpServer {
     ///
     /// If we dropped both, both would look usable again. We would add them
     /// back, and the loop with them.
-    async fn handle_nh_changes(&mut self, updates: Vec<NextHopUpdate>) {
+    async fn handle_nh_changes(&mut self, updates: Vec<NhUpdate>) {
         // The last state of each is the current one.
-        let latest: HashMap<NextHop, NextHopState> = updates
+        let latest: HashMap<Nh, NhState> = updates
             .into_iter()
             .map(|update| (update.nh, update.state))
             .collect();
@@ -360,11 +358,11 @@ impl BgpServer {
         for (nh, state) in latest {
             let used = match self.krib.nhs.get(&nh) {
                 None => continue,
-                Some(TrackedNextHop::Resolved(known)) if *known == state => continue,
-                Some(TrackedNextHop::Resolved(NextHopState::Reachable { .. })) => true,
+                Some(TrackedNh::Resolved(known)) if *known == state => continue,
+                Some(TrackedNh::Resolved(NhState::Reachable { .. })) => true,
                 Some(_) => false,
             };
-            if used && state == NextHopState::Loop {
+            if used && state == NhState::Loop {
                 looping.insert(nh);
                 continue;
             }
@@ -373,7 +371,7 @@ impl BgpServer {
         }
         // A BTreeSet is sorted.
         if let Some(lowest) = looping.pop_first() {
-            self.krib.set_nh_state(lowest, NextHopState::Loop);
+            self.krib.set_nh_state(lowest, NhState::Loop);
             changed.insert(lowest);
         }
         let delta = self.reimport_routes(&changed);
@@ -390,7 +388,7 @@ impl BgpServer {
         let expired = self.krib.take_expired(now);
         for nh in &expired {
             warn!(next_hop = ?nh, "no answer from krib for the next hop");
-            self.krib.set_nh_state(*nh, NextHopState::Unreachable);
+            self.krib.set_nh_state(*nh, NhState::Unreachable);
         }
         let delta = self.reimport_routes(&expired.into_iter().collect());
         self.apply_delta(delta).await;
@@ -398,7 +396,7 @@ impl BgpServer {
 
     /// Runs import again for the routes with these next hops. Those that pass
     /// go into the Loc-RIB, the others are taken out.
-    fn reimport_routes(&mut self, nhs: &HashSet<NextHop>) -> RouteDelta {
+    fn reimport_routes(&mut self, nhs: &HashSet<Nh>) -> RouteDelta {
         if nhs.is_empty() {
             return RouteDelta::new();
         }
@@ -420,7 +418,7 @@ impl BgpServer {
     }
 
     /// Resets the sessions whose interface is gone.
-    async fn handle_iface_changes(&mut self, ifaces: &[InterfaceInfo]) {
+    async fn handle_iface_changes(&mut self, ifaces: &[IfaceInfo]) {
         let peers: Vec<IpAddr> = self.peers.keys().copied().collect();
         for peer_addr in peers {
             if !self.keeps_iface(ifaces, peer_addr) {
@@ -432,7 +430,7 @@ impl BgpServer {
     /// Whether the peer's session, or its stale routes if it is down, can stay on
     /// its interface. Not if the interface was deleted, or if the session found it
     /// by our address and it lost that.
-    fn keeps_iface(&self, ifaces: &[InterfaceInfo], peer_addr: IpAddr) -> bool {
+    fn keeps_iface(&self, ifaces: &[IfaceInfo], peer_addr: IpAddr) -> bool {
         let Some(peer) = self.peers.get(&peer_addr) else {
             return true;
         };
@@ -467,11 +465,7 @@ impl BgpServer {
     /// Say the session moves from eth0 to eth1. A route with next hop fe80::2
     /// was installed through fe80::2 on eth0. We install it again through
     /// fe80::2 on eth1.
-    pub(super) async fn set_session_iface(
-        &mut self,
-        peer_ip: IpAddr,
-        iface: Option<InterfaceIndex>,
-    ) {
+    pub(super) async fn set_session_iface(&mut self, peer_ip: IpAddr, iface: Option<IfaceIndex>) {
         let Some(peer) = self.peers.get_mut(&peer_ip) else {
             return;
         };
@@ -516,6 +510,7 @@ mod tests {
     use crate::bgp::test_helpers::create_test_path_with;
     use crate::conf::bgp::{Asn, BgpConfig};
     use crate::krib::{start as start_krib, MemoryKernel, RouteInstall};
+    use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
@@ -525,8 +520,8 @@ mod tests {
         RouteKey::Prefix(prefix.parse().unwrap())
     }
 
-    fn nh(addr: &str) -> NextHop {
-        NextHop::Recursive(addr.parse().unwrap())
+    fn nh(addr: &str) -> Nh {
+        Nh::Recursive(addr.parse().unwrap())
     }
 
     /// A path from a multihop peer.
@@ -545,7 +540,7 @@ mod tests {
     }
 
     async fn krib_client(route_install: RouteInstall) -> KribClient {
-        start_krib(MemoryKernel::new(), route_install)
+        start_krib(MemoryKernel::new(), route_install, Telemetry::default())
             .await
             .unwrap()
     }
@@ -583,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn test_import_decision() {
         let reachable = |prefix: &str| {
-            Some(TrackedNextHop::Resolved(NextHopState::Reachable {
+            Some(TrackedNh::Resolved(NhState::Reachable {
                 metric: 15,
                 lookups: vec![RouteLookup {
                     addr: "10.255.0.1".parse().unwrap(),
@@ -593,12 +588,13 @@ mod tests {
             }))
         };
         let accept = |igp_metric| ImportDecision::Accept { igp_metric };
-        let pending = TrackedNextHop::Pending {
+        let pending = TrackedNh::Pending {
             deadline: Instant::now(),
         };
         let on = RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         };
         // (name, installs, the next hop 10.255.0.1, route, decision)
         let cases = [
@@ -612,14 +608,14 @@ mod tests {
             (
                 "unreachable",
                 on,
-                Some(TrackedNextHop::Resolved(NextHopState::Unreachable)),
+                Some(TrackedNh::Resolved(NhState::Unreachable)),
                 "10.0.0.0/24",
                 ImportDecision::Reject,
             ),
             (
                 "in a loop",
                 on,
-                Some(TrackedNextHop::Resolved(NextHopState::Loop)),
+                Some(TrackedNh::Resolved(NhState::Loop)),
                 "10.0.0.0/24",
                 ImportDecision::Reject,
             ),
@@ -672,8 +668,8 @@ mod tests {
     #[tokio::test]
     async fn test_stale_routes_iface() {
         let local_addr: IpAddr = "192.0.2.1".parse().unwrap();
-        let iface = |idx, name: &str, addrs: &[IpAddr]| InterfaceInfo {
-            index: InterfaceIndex::new(idx).unwrap(),
+        let iface = |idx, name: &str, addrs: &[IpAddr]| IfaceInfo {
+            index: IfaceIndex::new(idx).unwrap(),
             name: name.to_string(),
             addrs: addrs.to_vec(),
             up: true,
@@ -704,14 +700,14 @@ mod tests {
                 asn: Asn::new(65001).unwrap(),
                 local_addr: Some(local_addr),
             });
-            peer.last_iface = InterfaceIndex::new(3);
+            peer.last_iface = IfaceIndex::new(3);
             server.peers.insert(PEER_IP, peer);
 
             for ifaces in changes {
                 server.handle_iface_changes(&ifaces).await;
             }
             let found = server.session_iface(PEER_IP);
-            assert_eq!(found, expected.and_then(InterfaceIndex::new), "{}", name);
+            assert_eq!(found, expected.and_then(IfaceIndex::new), "{}", name);
         }
     }
 
@@ -724,6 +720,7 @@ mod tests {
             krib_client(RouteInstall::On {
                 metric: 20,
                 retain_fib: false,
+                fib_sync_interval: None,
             })
             .await,
         );
@@ -778,22 +775,22 @@ mod tests {
                 |_| {},
                 |_, _| ImportDecision::Accept { igp_metric: 0 },
             );
-            let mut tracked: Vec<NextHop> = server.krib.nhs.keys().copied().collect();
+            let mut tracked: Vec<Nh> = server.krib.nhs.keys().copied().collect();
             tracked.sort();
             assert_eq!(tracked, expected, "{}", name);
         }
 
         // krib's answers are never read here.
         let second = nh("10.255.0.3");
-        let answered = NextHopState::Loop;
+        let answered = NhState::Loop;
         server.krib.set_nh_state(second, answered.clone());
         let now = Instant::now();
         for (time, first_expired) in [(now, false), (now + NH_ANSWER_TIMEOUT, true)] {
             server.expire_pending_nhs(time).await;
-            let unreachable = TrackedNextHop::Resolved(NextHopState::Unreachable);
+            let unreachable = TrackedNh::Resolved(NhState::Unreachable);
             let first = &server.krib.nhs[&nh("10.255.0.1")];
             assert_eq!(*first == unreachable, first_expired);
-            let answered = TrackedNextHop::Resolved(answered.clone());
+            let answered = TrackedNh::Resolved(answered.clone());
             assert_eq!(server.krib.nhs[&second], answered);
         }
         assert_eq!(server.krib.pending_nh_deadline(), None);

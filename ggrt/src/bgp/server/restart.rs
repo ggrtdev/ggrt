@@ -269,21 +269,22 @@ mod tests {
     use crate::bgp::wire::msg_update::NextHopAddr;
     use crate::conf::bgp::{Asn, GracefulRestartConfig, RestartTime};
     use crate::krib::{
-        self, Gateway, InterfaceIndex, Kernel, KernelNextHop, KernelNextHops, KernelRoute,
-        MemoryKernel, RouteInstall, Weight,
+        self, Gateway, IfaceIndex, IntendedNh, IntendedNhs, IntendedRoute, Kernel, MemoryKernel,
+        RouteInstall, Weight,
     };
+    use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use tokio::sync::mpsc;
 
     /// A krib that found a route of ours in the kernel.
     async fn restarted_krib() -> krib::KribClient {
         let mut kernel = MemoryKernel::new();
-        let leftover = KernelRoute {
+        let leftover = IntendedRoute {
             prefix: "10.9.0.0/24".parse().unwrap(),
-            nhs: KernelNextHops::Inline(vec![KernelNextHop {
+            nhs: IntendedNhs::Inline(vec![IntendedNh {
                 gateway: Gateway {
                     addr: "192.0.2.9".parse().unwrap(),
-                    ifindex: InterfaceIndex::new(1).unwrap(),
+                    ifindex: IfaceIndex::new(1).unwrap(),
                     onlink: false,
                 },
                 weight: Weight::ONE,
@@ -295,7 +296,9 @@ mod tests {
             RouteInstall::On {
                 metric: 20,
                 retain_fib: false,
+                fib_sync_interval: None,
             },
+            Telemetry::default(),
         )
         .await
         .unwrap()

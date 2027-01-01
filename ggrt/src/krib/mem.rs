@@ -16,31 +16,34 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
-use super::iface::InterfaceInfo;
+use super::iface::{IfaceIndex, IfaceInfo};
 use super::kernel::{
-    fib_route, FibRoute, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId, NextHopId,
-    NextHopObject, Via,
+    linux_route_outcome, AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError,
+    KernelEvent, LinkChange, NhGroupId, NhId, NhObject, NhObjectId, ObservedNhState, ObservedRoute,
+    RouteOutcome, Via,
 };
-use super::{KernelNextHop, KernelNextHops, KernelRoute, Weight};
+use super::{IntendedNh, IntendedNhs, IntendedRoute, Weight};
+use crate::channel::{Inbox, UnboundedChannel};
 use crate::net::IpNetwork;
 
 #[derive(Default)]
 struct MemoryState {
     /// Our routes and their metrics.
-    routes: HashMap<IpNetwork, (KernelRoute, u32)>,
+    routes: HashMap<IpNetwork, (IntendedRoute, u32)>,
     /// Other programs' routes, by prefix and metric.
-    others: HashMap<(IpNetwork, u32), FibRoute>,
+    others: HashMap<(IpNetwork, u32), ObservedRoute>,
     errors: HashMap<IpNetwork, KernelError>,
-    ifaces: Vec<InterfaceInfo>,
+    ifaces: Vec<IfaceInfo>,
     subscribers: Vec<mpsc::UnboundedSender<KernelEvent>>,
     /// Our next hops and groups. None if not supported.
-    nh_objects: Option<MemoryNextHops>,
+    nh_objects: Option<MemoryNhs>,
     /// Ids of other programs' next hops and groups.
     taken_nh_ids: HashSet<NonZeroU32>,
     /// By gateway, why its next hop is refused.
@@ -48,18 +51,33 @@ struct MemoryState {
     nh_group_error: Option<KernelError>,
     /// Routes written since the start.
     route_writes: usize,
+    /// While reads are incomplete, the prefixes they skip.
+    skipped: Option<Vec<IpNetwork>>,
 }
 
 #[derive(Default)]
-struct MemoryNextHops {
-    nhs: HashMap<NextHopId, Gateway>,
-    groups: HashMap<NextHopGroupId, Vec<(NextHopId, Weight)>>,
+struct MemoryNhs {
+    nhs: HashMap<NhId, Gateway>,
+    groups: HashMap<NhGroupId, Vec<(NhId, Weight)>>,
 }
 
-/// Kernel routes kept in memory. Clones share the same state.
-#[derive(Clone, Default)]
+/// Kernel routes kept in memory. Clones share the same state, and each gets every
+/// event from when it was created.
 pub struct MemoryKernel {
     state: Arc<Mutex<MemoryState>>,
+    kernel_events: Inbox<KernelEvent>,
+}
+
+impl Default for MemoryKernel {
+    fn default() -> Self {
+        Self::with_state(Arc::default())
+    }
+}
+
+impl Clone for MemoryKernel {
+    fn clone(&self) -> Self {
+        Self::with_state(Arc::clone(&self.state))
+    }
 }
 
 impl MemoryKernel {
@@ -67,24 +85,34 @@ impl MemoryKernel {
         Self::default()
     }
 
+    fn with_state(state: Arc<Mutex<MemoryState>>) -> Self {
+        let kernel_events = UnboundedChannel::new();
+        let kernel = MemoryKernel {
+            state,
+            kernel_events: Inbox::new(kernel_events.rx),
+        };
+        kernel.lock().subscribers.push(kernel_events.tx);
+        kernel
+    }
+
     /// A kernel that has next hop groups.
     pub fn with_nh_groups() -> Self {
         let kernel = Self::default();
-        kernel.lock().nh_objects = Some(MemoryNextHops::default());
+        kernel.lock().nh_objects = Some(MemoryNhs::default());
         kernel
     }
 
     /// The next hop groups we wrote.
-    pub fn nh_groups(&self) -> HashMap<NextHopGroupId, Vec<KernelNextHop>> {
+    pub fn nh_groups(&self) -> HashMap<NhGroupId, Vec<IntendedNh>> {
         let state = self.lock();
-        let Some(MemoryNextHops { nhs, groups }) = &state.nh_objects else {
+        let Some(MemoryNhs { nhs, groups }) = &state.nh_objects else {
             return HashMap::new();
         };
         let groups = groups.iter().map(|(id, members)| {
             let members = members.iter().filter_map(|(nh_id, weight)| {
                 let gateway = *nhs.get(nh_id)?;
                 let weight = *weight;
-                Some(KernelNextHop { gateway, weight })
+                Some(IntendedNh { gateway, weight })
             });
             (*id, members.collect())
         });
@@ -131,7 +159,7 @@ impl MemoryKernel {
     }
 
     /// Installed routes.
-    pub fn routes(&self) -> HashMap<IpNetwork, KernelRoute> {
+    pub fn routes(&self) -> HashMap<IpNetwork, IntendedRoute> {
         let state = self.lock();
         let routes = state.routes.iter();
         routes
@@ -140,13 +168,13 @@ impl MemoryKernel {
     }
 
     /// The next hops of each installed route, from its group if it has one.
-    pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<KernelNextHop>> {
+    pub fn route_nhs(&self) -> HashMap<IpNetwork, Vec<IntendedNh>> {
         let groups = self.nh_groups();
         let routes = self.routes().into_iter();
         routes
             .map(|(prefix, route)| match route.nhs {
-                KernelNextHops::Group(id) => (prefix, groups.get(&id).cloned().unwrap_or_default()),
-                KernelNextHops::Inline(nhs) => (prefix, nhs),
+                IntendedNhs::Group(id) => (prefix, groups.get(&id).cloned().unwrap_or_default()),
+                IntendedNhs::Inline(nhs) => (prefix, nhs),
             })
             .collect()
     }
@@ -166,13 +194,13 @@ impl MemoryKernel {
     pub fn delete_route_by_other(&self, prefix: &IpNetwork) {
         let mut state = self.lock();
         if let Some((route, metric)) = state.routes.remove(prefix) {
-            let deleted = fib_route(&route, metric);
+            let deleted = ObservedRoute::from_intended(&route, metric);
             state.notify(KernelEvent::RouteDeleted(deleted));
         }
     }
 
     /// Adds or replaces another program's route, with an event if `notify`.
-    pub fn add_other_route(&self, route: FibRoute, notify: bool) {
+    pub fn add_other_route(&self, route: ObservedRoute, notify: bool) {
         let mut state = self.lock();
         let replaced = state
             .others
@@ -195,14 +223,20 @@ impl MemoryKernel {
         }
     }
 
-    /// Tells subscribers that another program changed our next hop groups.
-    pub fn nh_groups_changed(&self) {
-        self.lock().notify(KernelEvent::NextHopGroupsChanged);
+    /// Makes reads of the routes incomplete and skip these prefixes, or complete
+    /// again with `None`.
+    pub fn skip_in_reads(&self, prefixes: Option<Vec<IpNetwork>>) {
+        self.lock().skipped = prefixes;
     }
 
-    /// Tells subscribers that route events were lost, as on `ENOBUFS`.
-    pub fn lose_route_events(&self) {
-        self.lock().notify(KernelEvent::RoutesLost);
+    /// Tells subscribers that another program changed our next hop groups.
+    pub fn nh_groups_changed(&self) {
+        self.lock().notify(KernelEvent::NhGroupsChanged);
+    }
+
+    /// Tells subscribers that events were lost, as on `ENOBUFS`.
+    pub fn lose_events(&self) {
+        self.lock().notify(KernelEvent::EventsLost);
     }
 
     /// Fails every add of `prefix` with `error`, or stops failing with `None`.
@@ -215,11 +249,46 @@ impl MemoryKernel {
         };
     }
 
-    /// Replaces the interfaces and tells subscribers.
-    pub fn set_ifaces(&self, ifaces: Vec<InterfaceInfo>) {
+    /// Replaces the interfaces and tells subscribers. One that isn't up has lost
+    /// its carrier.
+    pub fn set_ifaces(&self, ifaces: Vec<IfaceInfo>) {
         let mut state = self.lock();
-        state.ifaces = ifaces;
-        state.notify(KernelEvent::InterfacesChanged);
+        let before = mem::replace(&mut state.ifaces, ifaces.clone());
+        let has_ipv4 = |iface: &IfaceInfo| iface.addrs.iter().any(IpAddr::is_ipv4);
+        for old in &before {
+            let Some(new) = ifaces.iter().find(|iface| iface.index == old.index) else {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::Deleted));
+                continue;
+            };
+            if old.up && !new.up {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierDown));
+            } else if !old.up && new.up {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::CarrierUp));
+            } else if old.name != new.name {
+                state.iface_changed(old.index, IfaceChange::Link(LinkChange::Other));
+            }
+            if has_ipv4(old) && !has_ipv4(new) {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::NoIpv4Left));
+            } else if !has_ipv4(old) && has_ipv4(new) {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::Ipv4Added));
+            } else if old.addrs != new.addrs {
+                state.iface_changed(old.index, IfaceChange::Addr(AddrChange::Other));
+            }
+        }
+        for new in &ifaces {
+            if !before.iter().any(|iface| iface.index == new.index) {
+                state.iface_changed(new.index, IfaceChange::Link(LinkChange::Other));
+            }
+        }
+    }
+
+    /// Tells subscribers that an interface went through `changes` and is again as
+    /// it was.
+    pub fn flap_iface(&self, ifindex: IfaceIndex, changes: &[IfaceChange]) {
+        let mut state = self.lock();
+        for change in changes {
+            state.iface_changed(ifindex, *change);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -258,6 +327,10 @@ impl MemoryState {
         }
     }
 
+    fn iface_changed(&mut self, ifindex: IfaceIndex, change: IfaceChange) {
+        self.notify(KernelEvent::IfaceChanged(ifindex, change));
+    }
+
     fn notify(&mut self, event: KernelEvent) {
         self.subscribers
             .retain(|kernel_event_tx| kernel_event_tx.send(event.clone()).is_ok());
@@ -266,8 +339,8 @@ impl MemoryState {
     /// Fails if another next hop or group has the id.
     fn check_nh_id(&self, id: NonZeroU32) -> Result<(), KernelError> {
         let ours = self.nh_objects.as_ref().is_some_and(|objects| {
-            objects.nhs.contains_key(&NextHopId::from(id))
-                || objects.groups.contains_key(&NextHopGroupId::from(id))
+            objects.nhs.contains_key(&NhId::from(id))
+                || objects.groups.contains_key(&NhGroupId::from(id))
         });
         if ours || self.taken_nh_ids.contains(&id) {
             return Err(KernelError::Exists);
@@ -277,8 +350,8 @@ impl MemoryState {
 
     fn write_nh_group(
         &mut self,
-        id: NextHopGroupId,
-        members: &[(NextHopId, Weight)],
+        id: NhGroupId,
+        members: &[(NhId, Weight)],
     ) -> Result<(), KernelError> {
         if let Some(error) = &self.nh_group_error {
             return Err(error.clone());
@@ -296,8 +369,8 @@ impl MemoryState {
 
     /// Deletes next hops, also from the groups that have them, like Linux. A
     /// group left empty goes away, and the routes that use it.
-    fn delete_nhs(&mut self, delete: impl Fn(&NextHopId, &Gateway) -> bool) {
-        let Some(MemoryNextHops { nhs, groups }) = &mut self.nh_objects else {
+    fn delete_nhs(&mut self, delete: impl Fn(&NhId, &Gateway) -> bool) {
+        let Some(MemoryNhs { nhs, groups }) = &mut self.nh_objects else {
             return;
         };
         nhs.retain(|id, gateway| !delete(id, gateway));
@@ -309,7 +382,7 @@ impl MemoryState {
     }
 
     fn delete_routes_without_group(&mut self) {
-        let Some(MemoryNextHops { groups, .. }) = &self.nh_objects else {
+        let Some(MemoryNhs { groups, .. }) = &self.nh_objects else {
             return;
         };
         self.routes.retain(|_, (route, _)| {
@@ -325,7 +398,7 @@ impl Kernel for MemoryKernel {
     async fn add_routes(
         &mut self,
         metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         let mut state = self.lock();
         routes
@@ -336,12 +409,12 @@ impl Kernel for MemoryKernel {
                 }
                 let objects = state.nh_objects.as_ref();
                 match &route.nhs {
-                    KernelNextHops::Group(id) => {
+                    IntendedNhs::Group(id) => {
                         if !objects.is_some_and(|objects| objects.groups.contains_key(id)) {
                             return Err(KernelError::Io(libc::EINVAL));
                         }
                     }
-                    KernelNextHops::Inline(nhs) => {
+                    IntendedNhs::Inline(nhs) => {
                         for nh in nhs {
                             state.check_gateway(&nh.gateway)?;
                         }
@@ -378,30 +451,47 @@ impl Kernel for MemoryKernel {
             .collect()
     }
 
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
         let state = self.lock();
         let ours = state
             .routes
             .values()
-            .map(|(route, metric)| fib_route(route, *metric));
-        Ok(ours.chain(state.others.values().cloned()).collect())
+            .map(|(route, metric)| ObservedRoute::from_intended(route, *metric));
+        let mut routes: Vec<ObservedRoute> = ours.chain(state.others.values().cloned()).collect();
+        let no_carrier = |ifindex: IfaceIndex| {
+            let mut ifaces = state.ifaces.iter();
+            ifaces.any(|iface| iface.index == ifindex && !iface.up)
+        };
+        for nh in routes.iter_mut().flat_map(|route| &mut route.nhs) {
+            if nh.is_live() && no_carrier(nh.via.ifindex()) {
+                nh.state = ObservedNhState::NoCarrier;
+            }
+        }
+        let skipped = state.skipped.as_deref().unwrap_or_default();
+        Ok(FibSnapshot {
+            routes: routes
+                .into_iter()
+                .filter(|route| !skipped.contains(&route.prefix))
+                .collect(),
+            complete: state.skipped.is_none(),
+        })
     }
 
-    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+    async fn nh_objects(&mut self) -> Result<Vec<NhObject>, KernelError> {
         let state = self.lock();
         let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
         let nhs = objects
             .nhs
             .iter()
-            .map(|(id, gateway)| NextHopObject::NextHop(*id, *gateway));
+            .map(|(id, gateway)| NhObject::Nh(*id, *gateway));
         let groups = objects
             .groups
             .iter()
-            .map(|(id, members)| NextHopObject::Group(*id, members.clone()));
+            .map(|(id, members)| NhObject::Group(*id, members.clone()));
         Ok(nhs.chain(groups).collect())
     }
 
-    async fn create_nh(&mut self, id: NextHopId, gateway: &Gateway) -> Result<(), KernelError> {
+    async fn create_nh(&mut self, id: NhId, gateway: &Gateway) -> Result<(), KernelError> {
         let mut state = self.lock();
         state.check_nh_id(id.into())?;
         if let Some(error) = state.gateway_errors.get(&gateway.addr) {
@@ -415,8 +505,8 @@ impl Kernel for MemoryKernel {
 
     async fn create_nh_group(
         &mut self,
-        id: NextHopGroupId,
-        members: &[(NextHopId, Weight)],
+        id: NhGroupId,
+        members: &[(NhId, Weight)],
     ) -> Result<(), KernelError> {
         let mut state = self.lock();
         state.check_nh_id(id.into())?;
@@ -425,8 +515,8 @@ impl Kernel for MemoryKernel {
 
     async fn replace_nh_group(
         &mut self,
-        id: NextHopGroupId,
-        members: &[(NextHopId, Weight)],
+        id: NhGroupId,
+        members: &[(NhId, Weight)],
     ) -> Result<(), KernelError> {
         let mut state = self.lock();
         let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
@@ -436,7 +526,7 @@ impl Kernel for MemoryKernel {
         state.write_nh_group(id, members)
     }
 
-    async fn delete_nh(&mut self, id: NextHopId) -> Result<(), KernelError> {
+    async fn delete_nh(&mut self, id: NhId) -> Result<(), KernelError> {
         let mut state = self.lock();
         let objects = state.nh_objects.as_ref().ok_or(KernelError::Unsupported)?;
         if !objects.nhs.contains_key(&id) {
@@ -447,7 +537,7 @@ impl Kernel for MemoryKernel {
     }
 
     /// Deletes the routes that use it too, like Linux.
-    async fn delete_nh_group(&mut self, id: NextHopGroupId) -> Result<(), KernelError> {
+    async fn delete_nh_group(&mut self, id: NhGroupId) -> Result<(), KernelError> {
         let mut state = self.lock();
         let objects = state.nh_objects.as_mut().ok_or(KernelError::Unsupported)?;
         objects.groups.remove(&id).ok_or(KernelError::NotFound)?;
@@ -455,15 +545,23 @@ impl Kernel for MemoryKernel {
         Ok(())
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
+    fn route_outcome(
+        iface_change: IfaceChange,
+        prefix: &IpNetwork,
+        nh_id: Option<NhObjectId>,
+    ) -> RouteOutcome {
+        linux_route_outcome(iface_change, prefix, nh_id)
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
         Ok(self.lock().ifaces.clone())
     }
 
-    fn subscribe(
-        &mut self,
-        kernel_event_tx: mpsc::UnboundedSender<KernelEvent>,
-    ) -> Result<(), KernelError> {
-        self.lock().subscribers.push(kernel_event_tx);
-        Ok(())
+    async fn wait_for_events(&mut self) {
+        self.kernel_events.wait().await;
+    }
+
+    async fn take_events(&mut self) -> Vec<KernelEvent> {
+        self.kernel_events.take()
     }
 }

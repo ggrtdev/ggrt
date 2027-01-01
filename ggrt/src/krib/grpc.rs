@@ -26,8 +26,8 @@ use tonic::{Request, Response, Status, Streaming};
 use self::proto::krib_service_server::KribService;
 use super::config::{ConfigClient, ConfigError};
 use super::{
-    FibNextHop, FibRouteKind, InterfaceIndex, InterfaceName, KribClient, NextHop, NextHopInfo,
-    ResolvedNextHop, RouteInfo, RouteProtocol, RouteState, Via,
+    IfaceIndex, IfaceName, KribClient, Nh, NhInfo, ObservedNh, ObservedRouteKind, ResolvedNh,
+    RouteInfo, RouteProtocol, RouteState, Via,
 };
 use crate::conf::grpc::proto::{ApplyConfigRequest, ApplyConfigResponse, GetConfigRequest};
 use crate::conf::grpc::{change_from_stream, config_to_stream, ConfigStream};
@@ -54,10 +54,10 @@ impl KribGrpcService {
     }
 
     /// None if krib has stopped.
-    async fn iface_names(&self) -> Option<InterfaceNames> {
+    async fn iface_names(&self) -> Option<IfaceNames> {
         let ifaces = self.krib.ifaces().await?;
         let names = ifaces.into_iter().map(|iface| (iface.index, iface.name));
-        Some(InterfaceNames(names.collect()))
+        Some(IfaceNames(names.collect()))
     }
 }
 
@@ -170,11 +170,11 @@ fn addr_and_length(prefix: &IpNetwork) -> (IpAddr, u8) {
 }
 
 /// The interfaces' names by index.
-struct InterfaceNames(HashMap<InterfaceIndex, InterfaceName>);
+struct IfaceNames(HashMap<IfaceIndex, IfaceName>);
 
-impl InterfaceNames {
+impl IfaceNames {
     /// `ifindex 7` if the interface is gone.
-    fn name(&self, ifindex: InterfaceIndex) -> InterfaceName {
+    fn name(&self, ifindex: IfaceIndex) -> IfaceName {
         match self.0.get(&ifindex) {
             Some(name) => name.clone(),
             None => format!("ifindex {}", ifindex.get()),
@@ -182,7 +182,7 @@ impl InterfaceNames {
     }
 }
 
-fn route_to_proto(route: &RouteInfo, iface_names: &InterfaceNames) -> proto::Route {
+fn route_to_proto(route: &RouteInfo, iface_names: &IfaceNames) -> proto::Route {
     let (state, error) = match &route.state {
         RouteState::Installed => (proto::RouteState::Installed, None),
         RouteState::Pending => (proto::RouteState::Pending, None),
@@ -194,10 +194,10 @@ fn route_to_proto(route: &RouteInfo, iface_names: &InterfaceNames) -> proto::Rou
         RouteState::Skipped => (proto::RouteState::Skipped, None),
     };
     let kind = match route.kind {
-        FibRouteKind::Unicast => proto::RouteKind::Unicast,
-        FibRouteKind::Blackhole => proto::RouteKind::Blackhole,
-        FibRouteKind::Unreachable => proto::RouteKind::Unreachable,
-        FibRouteKind::Prohibit => proto::RouteKind::Prohibit,
+        ObservedRouteKind::Unicast => proto::RouteKind::Unicast,
+        ObservedRouteKind::Blackhole => proto::RouteKind::Blackhole,
+        ObservedRouteKind::Unreachable => proto::RouteKind::Unreachable,
+        ObservedRouteKind::Prohibit => proto::RouteKind::Prohibit,
     };
     let protocol = route.protocol.map(|protocol| match protocol {
         RouteProtocol::Bgp => proto::RouteProtocol::Bgp,
@@ -218,11 +218,11 @@ fn route_to_proto(route: &RouteInfo, iface_names: &InterfaceNames) -> proto::Rou
     }
 }
 
-fn nh_to_proto(nh: &NextHop, iface_names: &InterfaceNames) -> proto::NextHop {
+fn nh_to_proto(nh: &Nh, iface_names: &IfaceNames) -> proto::NextHop {
     let (addr, kind, interface) = match nh {
-        NextHop::Direct(addr) => (*addr, proto::NextHopKind::Direct, None),
-        NextHop::Recursive(addr) => (*addr, proto::NextHopKind::Recursive, None),
-        NextHop::LinkLocal(addr, ifindex) => (
+        Nh::Direct(addr) => (*addr, proto::NextHopKind::Direct, None),
+        Nh::Recursive(addr) => (*addr, proto::NextHopKind::Recursive, None),
+        Nh::LinkLocal(addr, ifindex) => (
             IpAddr::V6(*addr),
             proto::NextHopKind::LinkLocal,
             Some(iface_names.name(*ifindex)),
@@ -235,10 +235,10 @@ fn nh_to_proto(nh: &NextHop, iface_names: &InterfaceNames) -> proto::NextHop {
     }
 }
 
-fn gateway_to_proto(nh: &FibNextHop, iface_names: &InterfaceNames) -> proto::Gateway {
+fn gateway_to_proto(nh: &ObservedNh, iface_names: &IfaceNames) -> proto::Gateway {
     let addr = match nh.via {
         Via::Gateway(gateway) => Some(gateway.addr.to_string()),
-        Via::Interface(_) => None,
+        Via::Iface(_) => None,
     };
     proto::Gateway {
         addr,
@@ -247,30 +247,27 @@ fn gateway_to_proto(nh: &FibNextHop, iface_names: &InterfaceNames) -> proto::Gat
     }
 }
 
-fn nh_info_to_proto(info: &NextHopInfo, iface_names: &InterfaceNames) -> proto::NextHopStatus {
+fn nh_info_to_proto(info: &NhInfo, iface_names: &IfaceNames) -> proto::NextHopStatus {
     let (state, metric, lookup) = match &info.resolved {
         None => (proto::NextHopState::Pending, None, None),
-        Some(ResolvedNextHop::Reachable {
+        Some(ResolvedNh::Reachable {
             metric, lookups, ..
         }) => (
             proto::NextHopState::Reachable,
             Some(*metric),
             lookups.first(),
         ),
-        Some(ResolvedNextHop::Blackhole { metric, lookups }) => (
+        Some(ResolvedNh::Blackhole { metric, lookups }) => (
             proto::NextHopState::Blackhole,
             Some(*metric),
             lookups.first(),
         ),
-        Some(ResolvedNextHop::Unreachable) => (proto::NextHopState::Unreachable, None, None),
-        Some(ResolvedNextHop::Loop) => (proto::NextHopState::Loop, None, None),
+        Some(ResolvedNh::Unreachable) => (proto::NextHopState::Unreachable, None, None),
+        Some(ResolvedNh::Loop) => (proto::NextHopState::Loop, None, None),
     };
-    let gateways = info.resolved.as_ref().and_then(ResolvedNextHop::gateways);
+    let gateways = info.resolved.as_ref().and_then(ResolvedNh::gateways);
     let gateways = gateways.into_iter().flatten().map(|(gateway, weight)| {
-        let nh = FibNextHop {
-            via: Via::Gateway(*gateway),
-            weight: *weight,
-        };
+        let nh = ObservedNh::new(Via::Gateway(*gateway), *weight);
         gateway_to_proto(&nh, iface_names)
     });
     proto::NextHopStatus {
@@ -292,9 +289,10 @@ mod tests {
 
     use crate::krib::iface::iface_index;
     use crate::krib::{
-        self, FibRoute, InterfaceInfo, KernelError, KribChange, MemoryKernel, ProtocolRoute,
+        self, IfaceInfo, KernelError, KribChange, MemoryKernel, ObservedRoute, ProtocolRoute,
         RouteInstall, Weight,
     };
+    use crate::telemetry::Telemetry;
 
     fn net(prefix: &str) -> IpNetwork {
         prefix.parse().unwrap()
@@ -305,27 +303,26 @@ mod tests {
     }
 
     /// A route of another program, straight out of eth0 without a gateway.
-    fn other_route(prefix: &str, metric: u32, kind: FibRouteKind) -> FibRoute {
+    fn other_route(prefix: &str, metric: u32, kind: ObservedRouteKind) -> ObservedRoute {
         let nhs = match kind {
-            FibRouteKind::Unicast => vec![FibNextHop {
-                via: Via::Interface(iface_index(2)),
-                weight: Weight::ONE,
-            }],
+            ObservedRouteKind::Unicast => {
+                vec![ObservedNh::new(Via::Iface(iface_index(2)), Weight::ONE)]
+            }
             _ => Vec::new(),
         };
-        FibRoute {
+        ObservedRoute {
             prefix: net(prefix),
             metric,
             ours: false,
-            connected: kind == FibRouteKind::Unicast,
+            connected: kind == ObservedRouteKind::Unicast,
             kind,
             nhs,
-            nh_group: None,
+            nh_id: None,
             other_attrs: Box::default(),
         }
     }
 
-    fn bgp_route(prefix: &str, nhs: &[NextHop]) -> KribChange {
+    fn bgp_route(prefix: &str, nhs: &[Nh]) -> KribChange {
         KribChange::Set(ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix: net(prefix),
@@ -341,15 +338,15 @@ mod tests {
     /// krib with eth0 on 192.0.2.0/24, and routes in several states.
     async fn service() -> KribGrpcService {
         let kernel = MemoryKernel::new();
-        kernel.set_ifaces(vec![InterfaceInfo {
+        kernel.set_ifaces(vec![IfaceInfo {
             index: iface_index(2),
             name: "eth0".to_string(),
             addrs: vec![addr("192.0.2.10")],
             up: true,
         }]);
         for route in [
-            other_route("192.0.2.0/24", 0, FibRouteKind::Unicast),
-            other_route("203.0.113.0/24", 5, FibRouteKind::Blackhole),
+            other_route("192.0.2.0/24", 0, ObservedRouteKind::Unicast),
+            other_route("203.0.113.0/24", 5, ObservedRouteKind::Blackhole),
         ] {
             kernel.add_other_route(route, false);
         }
@@ -357,21 +354,21 @@ mod tests {
         let install = RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         };
-        let krib = krib::start(kernel, install).await.unwrap();
+        let krib = krib::start(kernel, install, Telemetry::default())
+            .await
+            .unwrap();
         krib.update(vec![
             bgp_route(
                 "10.0.0.0/24",
-                &[
-                    NextHop::Direct(addr("192.0.2.1")),
-                    NextHop::Direct(addr("192.0.2.2")),
-                ],
+                &[Nh::Direct(addr("192.0.2.1")), Nh::Direct(addr("192.0.2.2"))],
             ),
-            bgp_route("10.0.1.0/24", &[NextHop::Recursive(addr("10.255.0.9"))]),
-            bgp_route("10.0.2.0/24", &[NextHop::Direct(addr("192.0.2.1"))]),
-            bgp_route("10.0.3.0/24", &[NextHop::Recursive(addr("203.0.113.1"))]),
-            bgp_route("10.0.4.0/24", &[NextHop::Recursive(addr("10.0.0.1"))]),
-            bgp_route("192.0.2.0/24", &[NextHop::Direct(addr("192.0.2.1"))]),
+            bgp_route("10.0.1.0/24", &[Nh::Recursive(addr("10.255.0.9"))]),
+            bgp_route("10.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
+            bgp_route("10.0.3.0/24", &[Nh::Recursive(addr("203.0.113.1"))]),
+            bgp_route("10.0.4.0/24", &[Nh::Recursive(addr("10.0.0.1"))]),
+            bgp_route("192.0.2.0/24", &[Nh::Direct(addr("192.0.2.1"))]),
         ]);
         // Handled only once everything before it is written.
         krib.converged();
@@ -483,16 +480,19 @@ mod tests {
     #[tokio::test]
     async fn test_stale_route() {
         let kernel = MemoryKernel::new();
-        let stale = FibRoute {
+        let stale = ObservedRoute {
             ours: true,
-            ..other_route("10.0.5.0/24", 20, FibRouteKind::Unicast)
+            ..other_route("10.0.5.0/24", 20, ObservedRouteKind::Unicast)
         };
         kernel.add_other_route(stale, false);
         let install = RouteInstall::On {
             metric: 20,
             retain_fib: true,
+            fib_sync_interval: None,
         };
-        let krib = krib::start(kernel, install).await.unwrap();
+        let krib = krib::start(kernel, install, Telemetry::default())
+            .await
+            .unwrap();
         let service = with_krib(krib);
         assert_eq!(
             routes(&service, None, None).await,

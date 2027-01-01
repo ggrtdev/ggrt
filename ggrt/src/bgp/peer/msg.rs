@@ -768,6 +768,7 @@ mod tests {
     use crate::bgp::wire::DEFAULT_FORMAT;
     use crate::conf::bgp::{AfiSafiConfig, LlgrConfig, StaleTime};
     use crate::krib::{self, MemoryKernel, RouteInstall};
+    use crate::telemetry::Telemetry;
     use std::net::Ipv4Addr;
     use thin_vec::{thin_vec, ThinVec};
 
@@ -855,9 +856,12 @@ mod tests {
         let install = RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         };
         let mut peer = create_test_peer_with_state(BgpState::Idle).await;
-        peer.krib = krib::start(MemoryKernel::new(), install).await.unwrap();
+        peer.krib = krib::start(MemoryKernel::new(), install, Telemetry::default())
+            .await
+            .unwrap();
         peer.session_num = SessionNum(1);
 
         let none = AfiSafiMask::NONE;

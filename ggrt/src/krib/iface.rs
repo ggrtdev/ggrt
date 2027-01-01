@@ -14,7 +14,7 @@
 
 //! The kernel's interfaces and their addresses, and lookups in them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -31,12 +31,12 @@ const UP_FLAGS: c_uint = (IFF_UP | IFF_RUNNING) as c_uint;
 
 /// An interface's index in the kernel, never 0. A rename keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InterfaceIndex(NonZeroU32);
+pub struct IfaceIndex(NonZeroU32);
 
-impl InterfaceIndex {
+impl IfaceIndex {
     /// None if `index` is 0: the kernel's "no interface".
     pub fn new(index: u32) -> Option<Self> {
-        NonZeroU32::new(index).map(InterfaceIndex)
+        NonZeroU32::new(index).map(IfaceIndex)
     }
 
     pub fn get(self) -> u32 {
@@ -45,19 +45,19 @@ impl InterfaceIndex {
 }
 
 /// An interface's name, e.g. `eth1`.
-pub type InterfaceName = String;
+pub type IfaceName = String;
 
 /// A network interface and its addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterfaceInfo {
-    pub index: InterfaceIndex,
-    pub name: InterfaceName,
+pub struct IfaceInfo {
+    pub index: IfaceIndex,
+    pub name: IfaceName,
     pub addrs: Vec<IpAddr>,
     /// Admin up, with carrier.
     pub up: bool,
 }
 
-impl InterfaceInfo {
+impl IfaceInfo {
     /// The first link-local IPv6 address.
     pub fn link_local(&self) -> Option<Ipv6Addr> {
         self.addrs.iter().find_map(|addr| match addr {
@@ -67,15 +67,55 @@ impl InterfaceInfo {
     }
 }
 
+/// The kernel's interfaces, by index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IfaceTable(BTreeMap<IfaceIndex, IfaceInfo>);
+
+impl IfaceTable {
+    pub fn iter(&self) -> impl Iterator<Item = &IfaceInfo> {
+        self.0.values()
+    }
+
+    pub fn to_vec(&self) -> Vec<IfaceInfo> {
+        self.iter().cloned().collect()
+    }
+
+    /// Returns false if there was no such interface.
+    pub fn remove(&mut self, ifindex: IfaceIndex) -> bool {
+        self.0.remove(&ifindex).is_some()
+    }
+
+    pub fn is_up(&self, ifindex: IfaceIndex) -> bool {
+        self.0.get(&ifindex).is_some_and(|iface| iface.up)
+    }
+
+    /// The interfaces that are up.
+    pub fn up(&self) -> HashSet<IfaceIndex> {
+        let up = self.iter().filter(|iface| iface.up);
+        up.map(|iface| iface.index).collect()
+    }
+}
+
+impl From<Vec<IfaceInfo>> for IfaceTable {
+    fn from(ifaces: Vec<IfaceInfo>) -> Self {
+        IfaceTable(
+            ifaces
+                .into_iter()
+                .map(|iface| (iface.index, iface))
+                .collect(),
+        )
+    }
+}
+
 /// Every interface by index, with its addresses in the kernel's order.
-pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
+pub(super) fn read_ifaces() -> io::Result<Vec<IfaceInfo>> {
     let mut list: *mut ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, freed below.
     if unsafe { getifaddrs(&mut list) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let mut ifaces: BTreeMap<InterfaceIndex, InterfaceInfo> = BTreeMap::new();
+    let mut ifaces: BTreeMap<IfaceIndex, IfaceInfo> = BTreeMap::new();
     let mut current = list;
     while !current.is_null() {
         // SAFETY: `current` is an entry of the list getifaddrs returned.
@@ -90,10 +130,10 @@ pub(super) fn read_ifaces() -> io::Result<Vec<InterfaceInfo>> {
         // index of eth0.
         // SAFETY: `name` is a NUL-terminated string.
         let index = unsafe { if_nametoindex(name.as_ptr()) };
-        let Some(index) = InterfaceIndex::new(index) else {
+        let Some(index) = IfaceIndex::new(index) else {
             continue;
         };
-        let iface = ifaces.entry(index).or_insert_with(|| InterfaceInfo {
+        let iface = ifaces.entry(index).or_insert_with(|| IfaceInfo {
             index,
             name: name_str.to_string(),
             addrs: Vec::new(),
@@ -135,8 +175,8 @@ unsafe fn ip_addr(entry: &ifaddrs) -> Option<IpAddr> {
 
 /// The index, which must be valid.
 #[cfg(test)]
-pub(super) fn iface_index(index: u32) -> InterfaceIndex {
-    InterfaceIndex::new(index).unwrap()
+pub(super) fn iface_index(index: u32) -> IfaceIndex {
+    IfaceIndex::new(index).unwrap()
 }
 
 #[cfg(test)]
@@ -155,15 +195,15 @@ mod tests {
 
     #[test]
     fn test_iface_index() {
-        assert_eq!(InterfaceIndex::new(0), None);
+        assert_eq!(IfaceIndex::new(0), None);
         for index in [1, u32::MAX] {
-            assert_eq!(InterfaceIndex::new(index).unwrap().get(), index);
+            assert_eq!(IfaceIndex::new(index).unwrap().get(), index);
         }
     }
 
     #[test]
     fn test_link_local() {
-        let iface = |addrs: &[&str]| InterfaceInfo {
+        let iface = |addrs: &[&str]| IfaceInfo {
             index: iface_index(2),
             name: "eth0".to_string(),
             addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),

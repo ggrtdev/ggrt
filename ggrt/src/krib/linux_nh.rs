@@ -21,8 +21,8 @@ use std::num::NonZeroU32;
 
 use libc::{AF_INET, AF_INET6, AF_UNSPEC, NLM_F_ACK, NLM_F_REQUEST};
 
-use super::iface::InterfaceIndex;
-use super::kernel::{Gateway, NextHopGroupId, NextHopId, NextHopObject};
+use super::iface::IfaceIndex;
+use super::kernel::{Gateway, NhGroupId, NhId, NhObject};
 use super::linux::{ip_addr, RTNH_F_ONLINK, RTPROT_GGRT};
 use super::linux_netlink::{parse_rtattrs, push_attr, read_u32, write_header, NLMSG_HDRLEN};
 use super::Weight;
@@ -42,7 +42,7 @@ pub(super) const NHMSG_LEN: usize = 8;
 const NEXTHOP_GRP_LEN: usize = 8;
 
 /// A write of a next hop: its gateway and interface.
-pub(super) fn encode_nh(id: NextHopId, gateway: &Gateway, flags: u16) -> Vec<u8> {
+pub(super) fn encode_nh(id: NhId, gateway: &Gateway, flags: u16) -> Vec<u8> {
     let family = match gateway.addr {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
@@ -60,11 +60,7 @@ pub(super) fn encode_nh(id: NextHopId, gateway: &Gateway, flags: u16) -> Vec<u8>
 
 /// A write of a group. Each member is a `struct nexthop_grp`: the next hop's
 /// id, then the weight minus one.
-pub(super) fn encode_group(
-    id: NextHopGroupId,
-    members: &[(NextHopId, Weight)],
-    flags: u16,
-) -> Vec<u8> {
+pub(super) fn encode_group(id: NhGroupId, members: &[(NhId, Weight)], flags: u16) -> Vec<u8> {
     let mut buf = encode_nhmsg(id.into(), AF_UNSPEC as u8, RTPROT_GGRT, 0);
     let mut group = Vec::with_capacity(members.len() * NEXTHOP_GRP_LEN);
     for (member, weight) in members {
@@ -99,7 +95,7 @@ pub(super) fn is_ours(payload: &[u8]) -> bool {
 }
 
 /// A next hop or group of ours, from an `RTM_NEWNEXTHOP` payload.
-pub(super) fn decode_nh(payload: &[u8]) -> Option<NextHopObject> {
+pub(super) fn decode_nh(payload: &[u8]) -> Option<NhObject> {
     if !is_ours(payload) {
         return None;
     }
@@ -111,7 +107,7 @@ pub(super) fn decode_nh(payload: &[u8]) -> Option<NextHopObject> {
     for (attr_type, data) in parse_rtattrs(&payload[NHMSG_LEN..]) {
         match attr_type {
             NHA_ID if data.len() >= 4 => id = NonZeroU32::new(read_u32(data)),
-            NHA_OIF if data.len() >= 4 => ifindex = InterfaceIndex::new(read_u32(data)),
+            NHA_OIF if data.len() >= 4 => ifindex = IfaceIndex::new(read_u32(data)),
             NHA_GATEWAY => gateway = ip_addr(data),
             NHA_GROUP => {
                 let (members, _) = data.as_chunks::<NEXTHOP_GRP_LEN>();
@@ -130,14 +126,14 @@ pub(super) fn decode_nh(payload: &[u8]) -> Option<NextHopObject> {
     }
     let id = id?;
     Some(match group {
-        Some(members) => NextHopObject::Group(id.into(), members),
+        Some(members) => NhObject::Group(id.into(), members),
         None => {
             let gateway = Gateway {
                 addr: gateway?,
                 ifindex: ifindex?,
                 onlink: nh_flags & u32::from(RTNH_F_ONLINK) != 0,
             };
-            NextHopObject::NextHop(id.into(), gateway)
+            NhObject::Nh(id.into(), gateway)
         }
     })
 }
@@ -155,12 +151,12 @@ mod tests {
         }
     }
 
-    fn nh_id(id: u32) -> NextHopId {
+    fn nh_id(id: u32) -> NhId {
         NonZeroU32::new(id).unwrap().into()
     }
 
-    fn group_id(id: u32) -> NextHopGroupId {
-        NextHopGroupId::new(id).unwrap()
+    fn group_id(id: u32) -> NhGroupId {
+        NhGroupId::new(id).unwrap()
     }
 
     #[test]
@@ -228,7 +224,7 @@ mod tests {
         other[NLMSG_HDRLEN + 2] = 3;
         let round_trip = |gateway: Gateway| {
             let buf = encode_nh(nh_id(7), &gateway, 0);
-            (buf, Some(NextHopObject::NextHop(nh_id(7), gateway)))
+            (buf, Some(NhObject::Nh(nh_id(7), gateway)))
         };
         let members = vec![(nh_id(8), Weight::ONE), (nh_id(9), Weight::MAX)];
         let cases = [
@@ -239,7 +235,7 @@ mod tests {
                 "group",
                 (
                     encode_group(group_id(7), &members, 0),
-                    Some(NextHopObject::Group(group_id(7), members)),
+                    Some(NhObject::Group(group_id(7), members)),
                 ),
             ),
             ("another program's", (other, None)),
