@@ -22,24 +22,25 @@ use ggrt::bgp::wire::msg::{read_bgp_message_bytes, MessageType};
 use ggrt::bgp::wire::msg_notification::{BgpError, CeaseSubcode};
 use ggrt::conf::bgp::PeerConfig as ConfPeerConfig;
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
-    KernelNextHop, KernelNextHops, KernelRoute, KribChange, MemoryKernel, NextHop, ProtocolRoute,
+    self, Gateway, IfaceIndex, IfaceInfo, IntendedNh, IntendedNhs, IntendedRoute, Kernel,
+    KribChange, MemoryKernel, Nh, ObservedNh, ObservedRoute, ObservedRouteKind, ProtocolRoute,
     RouteInstall, RouteProtocol, Via, Weight,
 };
 use ggrt::net::IpNetwork;
+use ggrt::telemetry::Telemetry;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-fn lo_index() -> InterfaceIndex {
-    InterfaceIndex::new(1).unwrap()
+fn lo_index() -> IfaceIndex {
+    IfaceIndex::new(1).unwrap()
 }
 
 /// A kernel with lo up, on 127.0.0.0/8.
 fn kernel_with_lo() -> MemoryKernel {
     let kernel = MemoryKernel::new();
-    kernel.set_ifaces(vec![InterfaceInfo {
+    kernel.set_ifaces(vec![IfaceInfo {
         index: lo_index(),
         name: "lo".to_string(),
         addrs: vec!["127.0.0.1".parse().unwrap()],
@@ -74,14 +75,14 @@ async fn setup_with(
     (server, peer, kernel)
 }
 
-fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute> {
+fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, IntendedRoute> {
     prefixes
         .iter()
         .map(|prefix| {
             let prefix: IpNetwork = prefix.parse().unwrap();
-            let route = KernelRoute {
+            let route = IntendedRoute {
                 prefix,
-                nhs: KernelNextHops::Inline(vec![KernelNextHop {
+                nhs: IntendedNhs::Inline(vec![IntendedNh {
                     gateway: Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex: lo_index(),
@@ -95,7 +96,7 @@ fn installed(prefixes: &[&str], gateway: &str) -> HashMap<IpNetwork, KernelRoute
         .collect()
 }
 
-async fn poll_kernel(kernel: &MemoryKernel, expected: HashMap<IpNetwork, KernelRoute>) {
+async fn poll_kernel(kernel: &MemoryKernel, expected: HashMap<IpNetwork, IntendedRoute>) {
     poll_until(
         || async { kernel.routes() == expected },
         &format!("kernel routes {:?}, want {:?}", kernel.routes(), expected),
@@ -188,7 +189,7 @@ async fn test_routes_are_kept_after_a_crash() {
     let mut kernel = kernel_with_lo();
     let mut leftover = installed(&["10.0.0.0/24"], "127.0.0.2");
     leftover.extend(installed(&["10.0.1.0/24", "10.0.2.0/24"], "127.0.0.9"));
-    let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+    let routes: Vec<IntendedRoute> = leftover.values().cloned().collect();
     assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 3]);
     let writes = kernel.route_writes();
 
@@ -225,7 +226,7 @@ async fn test_reset_peer_sends_eor_again() {
         let mut kernel = kernel_with_lo();
         // Only the first peer has 10.0.0.0/24, and nobody has 10.0.1.0/24.
         let leftover = installed(&["10.0.0.0/24", "10.0.1.0/24"], addrs[0]);
-        let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+        let routes: Vec<IntendedRoute> = leftover.values().cloned().collect();
         assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 2]);
 
         let mut config = bgp_config(65001, "127.0.0.1:0", Ipv4Addr::new(1, 1, 1, 1), 300);
@@ -294,7 +295,7 @@ async fn test_reset_peer_sends_eor_again() {
 async fn test_recursive_route_is_kept_after_a_restart() {
     let mut kernel = kernel_with_lo();
     let leftover = installed(&["10.0.0.0/24", "20.0.0.0/24"], "127.0.0.2");
-    let routes: Vec<KernelRoute> = leftover.values().cloned().collect();
+    let routes: Vec<IntendedRoute> = leftover.values().cloned().collect();
     assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(()); 2]);
     let writes = kernel.route_writes();
 
@@ -388,7 +389,7 @@ async fn test_restart_flags() {
     for has_leftover in [false, true] {
         let mut kernel = kernel_with_lo();
         if has_leftover {
-            let routes: Vec<KernelRoute> = installed(&["10.0.0.0/24"], "127.0.0.2")
+            let routes: Vec<IntendedRoute> = installed(&["10.0.0.0/24"], "127.0.0.2")
                 .into_values()
                 .collect();
             assert_eq!(kernel.add_routes(20, &routes).await, vec![Ok(())]);
@@ -442,14 +443,16 @@ async fn test_routes_deleted_once_every_client_is_gone() {
         RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         },
+        Telemetry::default(),
     )
     .await
     .unwrap();
     krib.update(vec![KribChange::Set(ProtocolRoute {
         protocol: RouteProtocol::Bgp,
         prefix: "10.0.0.0/24".parse().unwrap(),
-        nhs: BTreeMap::from([(NextHop::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
+        nhs: BTreeMap::from([(Nh::Direct("127.0.0.2".parse().unwrap()), Weight::ONE)]),
     })]);
     poll_kernel(&kernel, installed(&["10.0.0.0/24"], "127.0.0.2")).await;
 
@@ -458,9 +461,9 @@ async fn test_routes_deleted_once_every_client_is_gone() {
     poll_kernel(&kernel, HashMap::new()).await;
 }
 
-fn iface(idx: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
-    InterfaceInfo {
-        index: InterfaceIndex::new(idx).unwrap(),
+fn iface(idx: u32, name: &str, addrs: &[&str]) -> IfaceInfo {
+    IfaceInfo {
+        index: IfaceIndex::new(idx).unwrap(),
         name: name.to_string(),
         addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
         up: true,
@@ -650,14 +653,14 @@ async fn connect_link_local_peer(server: &TestServer) -> FakePeer {
 }
 
 /// 2001:db9::/32 via fe80::2 on interface `idx`.
-fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, KernelRoute> {
+fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, IntendedRoute> {
     let prefix: IpNetwork = "2001:db9::/32".parse().unwrap();
-    let route = KernelRoute {
+    let route = IntendedRoute {
         prefix,
-        nhs: KernelNextHops::Inline(vec![KernelNextHop {
+        nhs: IntendedNhs::Inline(vec![IntendedNh {
             gateway: Gateway {
                 addr: "fe80::2".parse().unwrap(),
-                ifindex: InterfaceIndex::new(idx).unwrap(),
+                ifindex: IfaceIndex::new(idx).unwrap(),
                 onlink: false,
             },
             weight: Weight::ONE,
@@ -667,12 +670,12 @@ fn link_local_route_on(idx: u32) -> HashMap<IpNetwork, KernelRoute> {
 }
 
 /// The kernel's route to 127.0.0.2, out of interface `idx`.
-fn peer_route_on(idx: u32) -> FibRoute {
-    FibRoute {
-        nhs: vec![FibNextHop {
-            via: Via::Interface(InterfaceIndex::new(idx).unwrap()),
-            weight: Weight::ONE,
-        }],
+fn peer_route_on(idx: u32) -> ObservedRoute {
+    ObservedRoute {
+        nhs: vec![ObservedNh::new(
+            Via::Iface(IfaceIndex::new(idx).unwrap()),
+            Weight::ONE,
+        )],
         ..other_route("127.0.0.2/32", None)
     }
 }
@@ -683,24 +686,24 @@ async fn peer_state(server: &TestServer) -> Option<BgpState> {
 }
 
 /// Another program's route out of interface 1, through `gateway` if any.
-fn other_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
-    FibRoute {
+fn other_route(prefix: &str, gateway: Option<&str>) -> ObservedRoute {
+    ObservedRoute {
         prefix: prefix.parse().unwrap(),
         metric: 0,
         ours: false,
         connected: gateway.is_none(),
-        kind: FibRouteKind::Unicast,
-        nhs: vec![FibNextHop {
-            via: gateway.map_or(Via::Interface(lo_index()), |gateway| {
+        kind: ObservedRouteKind::Unicast,
+        nhs: vec![ObservedNh::new(
+            gateway.map_or(Via::Iface(lo_index()), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
                     onlink: false,
                 })
             }),
-            weight: Weight::ONE,
-        }],
-        nh_group: None,
+            Weight::ONE,
+        )],
+        nh_id: None,
         other_attrs: Box::default(),
     }
 }
@@ -754,9 +757,9 @@ async fn test_ibgp_nh_resolves_through_kernel_routes() {
 
     let installed_via = |gateway: &str| {
         let prefix: IpNetwork = "10.0.0.0/24".parse().unwrap();
-        let route = KernelRoute {
+        let route = IntendedRoute {
             prefix,
-            nhs: KernelNextHops::Inline(vec![KernelNextHop {
+            nhs: IntendedNhs::Inline(vec![IntendedNh {
                 gateway: Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: lo_index(),
@@ -798,7 +801,7 @@ async fn test_link_local_in_global_field_not_looked_up() {
             iface(6, "eth1", &addrs(6)),
         ]);
         kernel.add_other_route(peer_route_on(6), false);
-        let on_eth0 = FibRoute {
+        let on_eth0 = ObservedRoute {
             nhs: peer_route_on(5).nhs,
             ..other_route("fe80::/64", None)
         };
@@ -953,11 +956,11 @@ async fn poll_best(
 
 #[tokio::test]
 async fn test_best_path_follows_nh_state() {
-    let first = |metric| FibRoute {
+    let first = |metric| ObservedRoute {
         metric,
         ..other_route("10.255.0.1/32", Some("127.0.0.8"))
     };
-    let second = |metric| FibRoute {
+    let second = |metric| ObservedRoute {
         metric,
         ..other_route("10.255.0.2/32", Some("127.0.0.9"))
     };
@@ -988,7 +991,7 @@ async fn test_best_path_follows_nh_state() {
     )
     .await;
 
-    let delete = |route: FibRoute| kernel.delete_other_route(route.prefix, route.metric, true);
+    let delete = |route: ObservedRoute| kernel.delete_other_route(route.prefix, route.metric, true);
     type Change<'a> = Box<dyn Fn() + 'a>;
     // (name, change in the kernel, origin AS of the best path)
     let steps: Vec<(&str, Change, Option<u32>)> = vec![
@@ -1014,8 +1017,8 @@ async fn test_best_path_follows_nh_state() {
         (
             "a blackhole next hop is still advertised",
             Box::new(|| {
-                let blackhole = FibRoute {
-                    kind: FibRouteKind::Blackhole,
+                let blackhole = ObservedRoute {
+                    kind: ObservedRouteKind::Blackhole,
                     nhs: Vec::new(),
                     ..second(0)
                 };
@@ -1073,12 +1076,12 @@ async fn announce_both(peer: &mut FakePeer, ipv4_nh: &str, ipv6_nh: &str) {
 
 #[tokio::test]
 async fn test_best_path_follows_direct_nh() {
-    let eth1 = InterfaceIndex::new(2).unwrap();
+    let eth1 = IfaceIndex::new(2).unwrap();
     let kernel = kernel_with_lo();
     let set_eth1 = |up| {
         kernel.set_ifaces(vec![
             iface(1, "lo", &["127.0.0.1", "2001:db8:9::1"]),
-            InterfaceInfo {
+            IfaceInfo {
                 up,
                 ..iface(2, "eth1", &["10.1.0.1", "2001:db8:1::1"])
             },
@@ -1088,7 +1091,7 @@ async fn test_best_path_follows_direct_nh() {
     kernel.add_other_route(other_route("2001:db8:9::/64", None), false);
     let subnets = ["10.1.0.0/24", "2001:db8:1::/64"].map(|prefix| {
         let mut connected = other_route(prefix, None);
-        connected.nhs[0].via = Via::Interface(eth1);
+        connected.nhs[0].via = Via::Iface(eth1);
         connected
     });
     for subnet in &subnets {

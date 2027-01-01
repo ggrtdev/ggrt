@@ -61,7 +61,7 @@ pub const LISTEN_BACKLOG: u32 = 1024;
 pub const BGP_PORT: u16 = 179;
 
 /// IP network prefix (IPv4 or IPv6)
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub enum IpNetwork {
     V4(Ipv4Net),
     V6(Ipv6Net),
@@ -122,7 +122,7 @@ impl std::fmt::Display for IpNetwork {
 }
 
 /// IPv4 network prefix
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub struct Ipv4Net {
     pub addr: Ipv4Addr,
     pub prefix_length: u8,
@@ -136,7 +136,7 @@ impl Ipv4Net {
 }
 
 /// IPv6 network prefix
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub struct Ipv6Net {
     pub addr: Ipv6Addr,
     pub prefix_length: u8,

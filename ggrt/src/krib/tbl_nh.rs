@@ -21,74 +21,74 @@ use std::sync::Arc;
 
 use tracing::debug;
 
-use super::resolve::ResolvedNextHop;
-use super::rib::unlink;
-use super::tbl_route::NextHopGroup;
-use super::{InterfaceIndex, NextHop, NextHopInfo, NextHopUpdate};
+use super::mgr_route::unlink;
+use super::resolve::ResolvedNh;
+use super::tbl_route::NhGroup;
+use super::{IfaceIndex, Nh, NhInfo, NhUpdate};
 use crate::net::{IpNetwork, Ipv4Net, Ipv6Net, PrefixTrie};
 
 /// A next hop in use.
 #[derive(Default)]
-struct NextHopEntry {
+struct NhEntry {
     /// What it resolves to. None until it is resolved.
-    resolved: Option<ResolvedNextHop>,
+    resolved: Option<ResolvedNh>,
     /// Groups that have it.
-    groups: HashSet<Arc<NextHopGroup>>,
+    groups: HashSet<Arc<NhGroup>>,
 }
 
 /// The next hops of every group in use, and those a protocol tracks.
 #[derive(Default)]
-pub struct NextHopTable {
-    nhs: HashMap<NextHop, NextHopEntry>,
+pub struct NhTable {
+    nhs: HashMap<Nh, NhEntry>,
     /// Next hops whose state a protocol wants to know.
-    tracked: HashSet<NextHop>,
+    tracked: HashSet<Nh>,
     /// Addresses of direct and recursive next hops, to find those inside a
     /// prefix.
     ipv4: PrefixTrie<Ipv4Net, ()>,
     ipv6: PrefixTrie<Ipv6Net, ()>,
     /// By interface index, link-local next hops on it.
-    link_local: HashMap<InterfaceIndex, HashSet<NextHop>>,
-    /// Next hops to resolve that are new, or whose interface went up or
-    /// down.
-    to_resolve: HashSet<NextHop>,
+    link_local: HashMap<IfaceIndex, HashSet<Nh>>,
     /// Tracked next hops that are new or whose state changed, to tell the
     /// protocol.
-    changed: HashSet<NextHop>,
+    changed: HashSet<Nh>,
 }
 
-impl NextHopTable {
-    /// Adds a next hop of `group`. A new one has to be resolved.
-    pub fn add(&mut self, nh: NextHop, group: &Arc<NextHopGroup>) {
-        let resolved = self.get_or_insert(nh);
-        resolved.groups.insert(Arc::clone(group));
+impl NhTable {
+    /// Adds a next hop of `group`. Returns whether it is new.
+    pub fn add(&mut self, nh: Nh, group: &Arc<NhGroup>) -> bool {
+        let is_new = !self.nhs.contains_key(&nh);
+        let entry = self.get_or_insert(nh);
+        entry.groups.insert(Arc::clone(group));
+        is_new
     }
 
-    /// Tracks a next hop, and tells the protocol its state. A new one has to
-    /// be resolved.
-    pub fn track(&mut self, nh: NextHop) {
+    /// Tracks a next hop, and tells the protocol its state. Returns whether it
+    /// is new.
+    pub fn track(&mut self, nh: Nh) -> bool {
+        let is_new = !self.nhs.contains_key(&nh);
         self.get_or_insert(nh);
         self.tracked.insert(nh);
         self.changed.insert(nh);
+        is_new
     }
 
     /// No protocol tracks `nh` anymore. Removes it if no group has it.
-    pub fn untrack(&mut self, nh: &NextHop) {
+    pub fn untrack(&mut self, nh: &Nh) {
         self.tracked.remove(nh);
         self.changed.remove(nh);
         self.remove_if_unused(nh);
     }
 
-    fn get_or_insert(&mut self, nh: NextHop) -> &mut NextHopEntry {
+    fn get_or_insert(&mut self, nh: Nh) -> &mut NhEntry {
         if !self.nhs.contains_key(&nh) {
-            self.to_resolve.insert(nh);
             match nh {
-                NextHop::Direct(addr) | NextHop::Recursive(addr) => {
+                Nh::Direct(addr) | Nh::Recursive(addr) => {
                     match IpNetwork::host(addr) {
                         IpNetwork::V4(host) => self.ipv4.insert(host, ()),
                         IpNetwork::V6(host) => self.ipv6.insert(host, ()),
                     };
                 }
-                NextHop::LinkLocal(_, ifindex) => {
+                Nh::LinkLocal(_, ifindex) => {
                     self.link_local.entry(ifindex).or_default().insert(nh);
                 }
             }
@@ -97,14 +97,14 @@ impl NextHopTable {
     }
 
     /// `group` no longer has `nh`. Removes it if nothing else uses it.
-    pub fn remove(&mut self, nh: &NextHop, group: &Arc<NextHopGroup>) {
+    pub fn remove(&mut self, nh: &Nh, group: &Arc<NhGroup>) {
         if let Some(resolved) = self.nhs.get_mut(nh) {
             resolved.groups.remove(group);
             self.remove_if_unused(nh);
         }
     }
 
-    fn remove_if_unused(&mut self, nh: &NextHop) {
+    fn remove_if_unused(&mut self, nh: &Nh) {
         let unused = self
             .nhs
             .get(nh)
@@ -113,10 +113,9 @@ impl NextHopTable {
             return;
         }
         self.nhs.remove(nh);
-        self.to_resolve.remove(nh);
         match nh {
-            NextHop::Direct(addr) | NextHop::Recursive(addr) => {
-                let in_use = [NextHop::Direct(*addr), NextHop::Recursive(*addr)]
+            Nh::Direct(addr) | Nh::Recursive(addr) => {
+                let in_use = [Nh::Direct(*addr), Nh::Recursive(*addr)]
                     .iter()
                     .any(|same_addr| self.nhs.contains_key(same_addr));
                 if in_use {
@@ -127,12 +126,12 @@ impl NextHopTable {
                     IpNetwork::V6(host) => self.ipv6.remove(&host),
                 };
             }
-            NextHop::LinkLocal(_, ifindex) => unlink(&mut self.link_local, ifindex, nh),
+            Nh::LinkLocal(_, ifindex) => unlink(&mut self.link_local, ifindex, nh),
         }
     }
 
     /// Direct and recursive next hops with an address inside `prefix`.
-    pub fn inside(&self, prefix: &IpNetwork) -> Vec<NextHop> {
+    pub fn inside(&self, prefix: &IpNetwork) -> Vec<Nh> {
         let addrs: Vec<IpAddr> = match prefix {
             IpNetwork::V4(net) => {
                 let hosts = self.ipv4.subtree(net).into_iter();
@@ -145,44 +144,29 @@ impl NextHopTable {
         };
         addrs
             .into_iter()
-            .flat_map(|addr| [NextHop::Direct(addr), NextHop::Recursive(addr)])
+            .flat_map(|addr| [Nh::Direct(addr), Nh::Recursive(addr)])
             .filter(|nh| self.nhs.contains_key(nh))
             .collect()
     }
 
-    /// An interface went up or down: link-local next hops on it have to be
-    /// resolved again.
-    pub fn iface_changed(&mut self, ifindex: &InterfaceIndex) {
-        if let Some(nhs) = self.link_local.get(ifindex) {
-            self.to_resolve.extend(nhs);
-        }
-    }
-
-    pub fn needs_resolving(&self) -> bool {
-        !self.to_resolve.is_empty()
-    }
-
-    pub fn take_to_resolve(&mut self) -> HashSet<NextHop> {
-        mem::take(&mut self.to_resolve)
+    /// Link-local next hops on an interface.
+    pub fn link_local_on(&self, ifindex: &IfaceIndex) -> impl Iterator<Item = &Nh> {
+        self.link_local.get(ifindex).into_iter().flatten()
     }
 
     /// What `nh` resolves to. None until it is resolved.
-    pub fn resolved(&self, nh: &NextHop) -> Option<&ResolvedNextHop> {
+    pub fn resolved(&self, nh: &Nh) -> Option<&ResolvedNh> {
         self.nhs.get(nh)?.resolved.as_ref()
     }
 
     /// The groups that have `nh`.
-    pub fn groups(&self, nh: &NextHop) -> impl Iterator<Item = &Arc<NextHopGroup>> {
+    pub fn groups(&self, nh: &Nh) -> impl Iterator<Item = &Arc<NhGroup>> {
         self.nhs.get(nh).into_iter().flat_map(|entry| &entry.groups)
     }
 
     /// Saves what `nh` resolves to. Returns the old one if it was
     /// different.
-    pub fn set_resolved(
-        &mut self,
-        nh: &NextHop,
-        resolved: &ResolvedNextHop,
-    ) -> Option<ResolvedNextHop> {
+    pub fn set_resolved(&mut self, nh: &Nh, resolved: &ResolvedNh) -> Option<ResolvedNh> {
         let entry = self.nhs.get_mut(nh)?;
         if entry.resolved.as_ref() == Some(resolved) {
             return None;
@@ -196,26 +180,26 @@ impl NextHopTable {
     }
 
     /// Takes the tracked next hops that are new or changed, with their states.
-    pub fn take_changed(&mut self) -> Vec<NextHopUpdate> {
+    pub fn take_changed(&mut self) -> Vec<NhUpdate> {
         mem::take(&mut self.changed)
             .into_iter()
             .filter_map(|nh| {
                 let state = self.resolved(&nh)?.state();
-                Some(NextHopUpdate { nh, state })
+                Some(NhUpdate { nh, state })
             })
             .collect()
     }
 
-    pub fn infos(&self) -> Vec<NextHopInfo> {
+    pub fn infos(&self) -> Vec<NhInfo> {
         let nhs = self.nhs.iter();
-        nhs.map(|(nh, entry)| NextHopInfo {
+        nhs.map(|(nh, entry)| NhInfo {
             nh: *nh,
             resolved: entry.resolved.clone(),
         })
         .collect()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &NextHop> {
+    pub fn iter(&self) -> impl Iterator<Item = &Nh> {
         self.nhs.keys()
     }
 
@@ -229,11 +213,11 @@ impl NextHopTable {
     #[cfg(test)]
     pub fn assert_consistent<'a>(
         &self,
-        groups: impl Iterator<Item = &'a Arc<NextHopGroup>>,
+        groups: impl Iterator<Item = &'a Arc<NhGroup>>,
         context: &str,
     ) {
-        let mut expected: HashMap<NextHop, HashSet<Arc<NextHopGroup>>> = HashMap::new();
-        let mut link_local: HashMap<InterfaceIndex, HashSet<NextHop>> = HashMap::new();
+        let mut expected: HashMap<Nh, HashSet<Arc<NhGroup>>> = HashMap::new();
+        let mut link_local: HashMap<IfaceIndex, HashSet<Nh>> = HashMap::new();
         let mut hosts = HashSet::new();
         for nh in &self.tracked {
             expected.entry(*nh).or_default();
@@ -245,10 +229,10 @@ impl NextHopTable {
         }
         for nh in expected.keys() {
             match nh {
-                NextHop::Direct(addr) | NextHop::Recursive(addr) => {
+                Nh::Direct(addr) | Nh::Recursive(addr) => {
                     hosts.insert(IpNetwork::host(*addr));
                 }
-                NextHop::LinkLocal(_, ifindex) => {
+                Nh::LinkLocal(_, ifindex) => {
                     link_local.entry(*ifindex).or_default().insert(*nh);
                 }
             }

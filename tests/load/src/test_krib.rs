@@ -16,18 +16,22 @@
 //! next hops.
 
 use ggrt::krib::{
-    self, FibNextHop, FibRoute, FibRouteKind, Gateway, InterfaceIndex, InterfaceInfo, Kernel,
-    KernelError, KernelEvent, KernelRoute, KribChange, NextHop, NextHopGroupId, NextHopId,
-    NextHopObject, ProtocolRoute, RouteInstall, RouteProtocol, Via, Weight,
+    self, FibSnapshot, Gateway, IfaceChange, IfaceIndex, IfaceInfo, IntendedRoute, Kernel,
+    KernelError, KernelEvent, KribChange, Nh, NhGroupId, NhId, NhObject, NhObjectId, ObservedNh,
+    ObservedRoute, ObservedRouteKind, ProtocolRoute, RouteInstall, RouteOutcome, RouteProtocol,
+    Via, Weight,
 };
 use ggrt::net::{IpNetwork, Ipv4Net};
+use ggrt::telemetry::Telemetry;
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::pending;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{sleep, timeout};
 
 const PREFIXES: usize = 1_000_000;
@@ -42,14 +46,16 @@ struct CountingKernel {
     writes: Arc<AtomicUsize>,
     /// Whether it has next hop groups.
     nh_groups: bool,
-    subscribers: UnboundedSender<UnboundedSender<KernelEvent>>,
+    kernel_event_rx: UnboundedReceiver<KernelEvent>,
+    /// Received, but not taken yet.
+    kernel_events: Vec<KernelEvent>,
 }
 
 impl Kernel for CountingKernel {
     async fn add_routes(
         &mut self,
         _metric: u32,
-        routes: &[KernelRoute],
+        routes: &[IntendedRoute],
     ) -> Vec<Result<(), KernelError>> {
         self.writes.fetch_add(routes.len(), Ordering::Relaxed);
         vec![Ok(()); routes.len()]
@@ -63,7 +69,7 @@ impl Kernel for CountingKernel {
         vec![Ok(()); prefixes.len()]
     }
 
-    async fn nh_objects(&mut self) -> Result<Vec<NextHopObject>, KernelError> {
+    async fn nh_objects(&mut self) -> Result<Vec<NhObject>, KernelError> {
         if self.nh_groups {
             Ok(Vec::new())
         } else {
@@ -71,14 +77,14 @@ impl Kernel for CountingKernel {
         }
     }
 
-    async fn create_nh(&mut self, _id: NextHopId, _gateway: &Gateway) -> Result<(), KernelError> {
+    async fn create_nh(&mut self, _id: NhId, _gateway: &Gateway) -> Result<(), KernelError> {
         Ok(())
     }
 
     async fn create_nh_group(
         &mut self,
-        _id: NextHopGroupId,
-        _members: &[(NextHopId, Weight)],
+        _id: NhGroupId,
+        _members: &[(NhId, Weight)],
     ) -> Result<(), KernelError> {
         self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -86,30 +92,42 @@ impl Kernel for CountingKernel {
 
     async fn replace_nh_group(
         &mut self,
-        _id: NextHopGroupId,
-        _members: &[(NextHopId, Weight)],
+        _id: NhGroupId,
+        _members: &[(NhId, Weight)],
     ) -> Result<(), KernelError> {
         self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    async fn delete_nh(&mut self, _id: NextHopId) -> Result<(), KernelError> {
+    async fn delete_nh(&mut self, _id: NhId) -> Result<(), KernelError> {
         Ok(())
     }
 
-    async fn delete_nh_group(&mut self, _id: NextHopGroupId) -> Result<(), KernelError> {
+    async fn delete_nh_group(&mut self, _id: NhGroupId) -> Result<(), KernelError> {
         Ok(())
     }
 
-    async fn routes(&mut self) -> Result<Vec<FibRoute>, KernelError> {
-        Ok(vec![
-            kernel_route("192.0.2.0/24", None),
-            kernel_route("10.255.0.0/16", Some("192.0.2.1")),
-        ])
+    async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError> {
+        Ok(FibSnapshot {
+            routes: vec![
+                kernel_route("192.0.2.0/24", None),
+                kernel_route("10.255.0.0/16", Some("192.0.2.1")),
+            ],
+            complete: true,
+        })
     }
 
-    async fn ifaces(&mut self) -> Result<Vec<InterfaceInfo>, KernelError> {
-        Ok(vec![InterfaceInfo {
+    /// Its interface never changes.
+    fn route_outcome(
+        _iface_change: IfaceChange,
+        _prefix: &IpNetwork,
+        _nh_id: Option<NhObjectId>,
+    ) -> RouteOutcome {
+        RouteOutcome::None
+    }
+
+    async fn ifaces(&mut self) -> Result<Vec<IfaceInfo>, KernelError> {
+        Ok(vec![IfaceInfo {
             index: eth0_index(),
             name: "eth0".to_string(),
             addrs: vec!["192.0.2.10".parse().unwrap()],
@@ -117,37 +135,45 @@ impl Kernel for CountingKernel {
         }])
     }
 
-    fn subscribe(
-        &mut self,
-        kernel_event_tx: UnboundedSender<KernelEvent>,
-    ) -> Result<(), KernelError> {
-        let _ = self.subscribers.send(kernel_event_tx);
-        Ok(())
+    async fn wait_for_events(&mut self) {
+        if self.kernel_events.is_empty() {
+            match self.kernel_event_rx.recv().await {
+                Some(event) => self.kernel_events.push(event),
+                None => pending().await,
+            }
+        }
+    }
+
+    async fn take_events(&mut self) -> Vec<KernelEvent> {
+        while let Ok(event) = self.kernel_event_rx.try_recv() {
+            self.kernel_events.push(event);
+        }
+        mem::take(&mut self.kernel_events)
     }
 }
 
-fn eth0_index() -> InterfaceIndex {
-    InterfaceIndex::new(1).unwrap()
+fn eth0_index() -> IfaceIndex {
+    IfaceIndex::new(1).unwrap()
 }
 
-fn kernel_route(prefix: &str, gateway: Option<&str>) -> FibRoute {
-    FibRoute {
+fn kernel_route(prefix: &str, gateway: Option<&str>) -> ObservedRoute {
+    ObservedRoute {
         prefix: prefix.parse().unwrap(),
         metric: 0,
         ours: false,
         connected: gateway.is_none(),
-        kind: FibRouteKind::Unicast,
-        nhs: vec![FibNextHop {
-            via: gateway.map_or(Via::Interface(eth0_index()), |gateway| {
+        kind: ObservedRouteKind::Unicast,
+        nhs: vec![ObservedNh::new(
+            gateway.map_or(Via::Iface(eth0_index()), |gateway| {
                 Via::Gateway(Gateway {
                     addr: gateway.parse().unwrap(),
                     ifindex: eth0_index(),
                     onlink: false,
                 })
             }),
-            weight: Weight::ONE,
-        }],
-        nh_group: None,
+            Weight::ONE,
+        )],
+        nh_id: None,
         other_attrs: Box::default(),
     }
 }
@@ -161,7 +187,7 @@ fn route(index: usize, nhs: usize) -> KribChange {
             addr: Ipv4Addr::from(0x1400_0000 + ((index as u32) << 8)),
             prefix_length: 24,
         }),
-        nhs: BTreeMap::from([(NextHop::Recursive(IpAddr::V4(nh)), Weight::ONE)]),
+        nhs: BTreeMap::from([(Nh::Recursive(IpAddr::V4(nh)), Weight::ONE)]),
     })
 }
 
@@ -186,22 +212,24 @@ async fn wait_for_writes(writes: &AtomicUsize, expected: usize) {
 
 async fn run(nhs: usize, nh_groups: bool) {
     let writes = Arc::new(AtomicUsize::new(0));
-    let (subscribers, mut subscribed): (_, UnboundedReceiver<_>) = mpsc::unbounded_channel();
+    let (kernel_event_tx, kernel_event_rx) = mpsc::unbounded_channel();
     let kernel = CountingKernel {
         writes: Arc::clone(&writes),
         nh_groups,
-        subscribers,
+        kernel_event_rx,
+        kernel_events: Vec::new(),
     };
     let krib = krib::start(
         kernel,
         RouteInstall::On {
             metric: 20,
             retain_fib: false,
+            fib_sync_interval: None,
         },
+        Telemetry::default(),
     )
     .await
     .unwrap();
-    let kernel_event_tx = subscribed.recv().await.unwrap();
 
     let rss_before = rss_mb();
     let started = Instant::now();

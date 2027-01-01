@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use super::kernel::{FibNextHop, FibRouteKind, Gateway, Via};
-use super::tbl_route::{Destination, NextHopGroup, Route, RouteTable};
-use super::{InterfaceIndex, NextHop, NextHopState, RouteLookup, Weight};
+use super::iface::IfaceTable;
+use super::kernel::{Gateway, ObservedNh, ObservedRouteKind, Via};
+use super::tbl_route::{Destination, NhGroup, Route, RouteTable};
+use super::{IfaceIndex, Nh, NhState, RouteLookup, Weight};
 
 /// Most gateways of a route. The kernel has no limit of its own, but a route
 /// must fit in one netlink message: about 1000 IPv6 gateways.
@@ -39,7 +40,7 @@ pub type Gateways = BTreeMap<Gateway, Weight>;
 
 /// What a next hop resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedNextHop {
+pub enum ResolvedNh {
     Reachable {
         /// Several if the route to it is ECMP. Never empty.
         gateways: Gateways,
@@ -63,35 +64,33 @@ pub enum ResolvedNextHop {
     Loop,
 }
 
-impl ResolvedNextHop {
+impl ResolvedNh {
     /// The gateways to send packets to. None if there are none.
     pub fn gateways(&self) -> Option<&Gateways> {
         match self {
-            ResolvedNextHop::Reachable { gateways, .. } => Some(gateways),
-            ResolvedNextHop::Blackhole { .. }
-            | ResolvedNextHop::Unreachable
-            | ResolvedNextHop::Loop => None,
+            ResolvedNh::Reachable { gateways, .. } => Some(gateways),
+            ResolvedNh::Blackhole { .. } | ResolvedNh::Unreachable | ResolvedNh::Loop => None,
         }
     }
 
     /// What we tell a protocol that tracks the next hop.
-    pub fn state(&self) -> NextHopState {
+    pub fn state(&self) -> NhState {
         match self {
-            ResolvedNextHop::Reachable {
+            ResolvedNh::Reachable {
                 metric, lookups, ..
             }
-            | ResolvedNextHop::Blackhole { metric, lookups }
+            | ResolvedNh::Blackhole { metric, lookups }
                 if lookups.len() <= MAX_LOOKUPS =>
             {
-                NextHopState::Reachable {
+                NhState::Reachable {
                     metric: *metric,
                     lookups: lookups.clone(),
                 }
             }
-            ResolvedNextHop::Reachable { .. }
-            | ResolvedNextHop::Blackhole { .. }
-            | ResolvedNextHop::Unreachable => NextHopState::Unreachable,
-            ResolvedNextHop::Loop => NextHopState::Loop,
+            ResolvedNh::Reachable { .. }
+            | ResolvedNh::Blackhole { .. }
+            | ResolvedNh::Unreachable => NhState::Unreachable,
+            ResolvedNh::Loop => NhState::Loop,
         }
     }
 }
@@ -100,21 +99,21 @@ impl ResolvedNextHop {
 /// for as long as the routes and interfaces stay the same.
 pub struct Resolver<'a> {
     routes: &'a RouteTable,
-    up_ifaces: &'a HashSet<InterfaceIndex>,
-    answers: HashMap<NextHop, ResolvedNextHop>,
+    ifaces: &'a IfaceTable,
+    answers: HashMap<Nh, ResolvedNh>,
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(routes: &'a RouteTable, up_ifaces: &'a HashSet<InterfaceIndex>) -> Self {
+    pub fn new(routes: &'a RouteTable, ifaces: &'a IfaceTable) -> Self {
         Resolver {
             routes,
-            up_ifaces,
+            ifaces,
             answers: HashMap::new(),
         }
     }
 
     /// Not recursive: a peer picks how long a chain of next hops is.
-    pub fn resolve(&mut self, nh: NextHop) -> &ResolvedNextHop {
+    pub fn resolve(&mut self, nh: Nh) -> &ResolvedNh {
         if !self.answers.contains_key(&nh) {
             // Each one needs the next one.
             let mut waiting = vec![nh];
@@ -132,27 +131,25 @@ impl<'a> Resolver<'a> {
                     Err(_) => {
                         let looping = waiting.drain(..);
                         self.answers
-                            .extend(looping.map(|nh| (nh, ResolvedNextHop::Loop)));
+                            .extend(looping.map(|nh| (nh, ResolvedNh::Loop)));
                     }
                 }
             }
         }
-        self.answers
-            .entry(nh)
-            .or_insert(ResolvedNextHop::Unreachable)
+        self.answers.entry(nh).or_insert(ResolvedNh::Unreachable)
     }
 
     /// What `nh` resolves to. The error is a next hop that has to be
     /// resolved first.
-    fn look_up(&self, nh: NextHop) -> Result<ResolvedNextHop, NextHop> {
+    fn look_up(&self, nh: Nh) -> Result<ResolvedNh, Nh> {
         let nh_addr = match nh {
-            NextHop::Recursive(nh_addr) => nh_addr,
-            NextHop::Direct(nh_addr) => {
-                let ifindex = connected_iface(self.routes, self.up_ifaces, nh_addr);
+            Nh::Recursive(nh_addr) => nh_addr,
+            Nh::Direct(nh_addr) => {
+                let ifindex = connected_iface(self.routes, self.ifaces, nh_addr);
                 return Ok(on_iface(nh_addr, ifindex));
             }
-            NextHop::LinkLocal(nh_addr, ifindex) => {
-                let ifindex = Some(ifindex).filter(|ifindex| self.up_ifaces.contains(ifindex));
+            Nh::LinkLocal(nh_addr, ifindex) => {
+                let ifindex = Some(ifindex).filter(|ifindex| self.ifaces.is_up(*ifindex));
                 return Ok(on_iface(IpAddr::V6(nh_addr), ifindex));
             }
         };
@@ -160,7 +157,7 @@ impl<'a> Resolver<'a> {
         let nh_prefixes = self.routes.covering(nh_addr);
         for (prefix, dest) in nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0) {
             for route in dest.routes_to_resolve() {
-                if !can_resolve(dest, &route, &nh, self.up_ifaces) {
+                if !can_resolve(dest, &route, &nh, self.ifaces) {
                     continue;
                 }
                 let lookup = RouteLookup {
@@ -171,46 +168,45 @@ impl<'a> Resolver<'a> {
                 let resolved = match route.as_ref() {
                     Route::Protocol { group, .. } => self.through_group(lookup, group)?,
                     Route::Kernel(info) => match info.kind {
-                        FibRouteKind::Unicast => self.through_kernel_route(lookup, &info.nhs),
-                        FibRouteKind::Blackhole => ResolvedNextHop::Blackhole {
+                        ObservedRouteKind::Unicast => {
+                            let nhs: Vec<&ObservedNh> = info.live_nhs().collect();
+                            self.through_kernel_route(lookup, &nhs)
+                        }
+                        ObservedRouteKind::Blackhole => ResolvedNh::Blackhole {
                             metric: lookup.metric,
                             lookups: vec![lookup],
                         },
                         // Not through a less specific route either.
-                        FibRouteKind::Unreachable | FibRouteKind::Prohibit => {
-                            return Ok(ResolvedNextHop::Unreachable)
+                        ObservedRouteKind::Unreachable | ObservedRouteKind::Prohibit => {
+                            return Ok(ResolvedNh::Unreachable)
                         }
                     },
                 };
                 match resolved {
                     // Try the next route.
-                    ResolvedNextHop::Unreachable => {}
+                    ResolvedNh::Unreachable => {}
                     _ => return Ok(resolved),
                 }
             }
         }
-        Ok(ResolvedNextHop::Unreachable)
+        Ok(ResolvedNh::Unreachable)
     }
 
     /// What a next hop resolves to if `lookup` matched our route with `group`.
     /// The error is a next hop of `group` that has no answer yet.
-    fn through_group(
-        &self,
-        lookup: RouteLookup,
-        group: &NextHopGroup,
-    ) -> Result<ResolvedNextHop, NextHop> {
+    fn through_group(&self, lookup: RouteLookup, group: &NhGroup) -> Result<ResolvedNh, Nh> {
         let mut weighted: Vec<(Weight, &Gateways)> = Vec::new();
         let mut metrics = Vec::new();
         let mut lookups = vec![lookup];
         for (nh, weight) in &group.nhs {
             let resolved = self.answers.get(nh).ok_or(*nh)?;
             match resolved {
-                ResolvedNextHop::Reachable {
+                ResolvedNh::Reachable {
                     metric,
                     lookups: nh_lookups,
                     ..
                 }
-                | ResolvedNextHop::Blackhole {
+                | ResolvedNh::Blackhole {
                     metric,
                     lookups: nh_lookups,
                 } => {
@@ -222,17 +218,17 @@ impl<'a> Resolver<'a> {
                         }
                     }
                 }
-                ResolvedNextHop::Unreachable => {}
-                ResolvedNextHop::Loop => return Ok(ResolvedNextHop::Loop),
+                ResolvedNh::Unreachable => {}
+                ResolvedNh::Loop => return Ok(ResolvedNh::Loop),
             }
         }
         let Some(metric) = metrics.into_iter().min() else {
-            return Ok(ResolvedNextHop::Unreachable);
+            return Ok(ResolvedNh::Unreachable);
         };
         if weighted.is_empty() {
-            return Ok(ResolvedNextHop::Blackhole { metric, lookups });
+            return Ok(ResolvedNh::Blackhole { metric, lookups });
         }
-        Ok(ResolvedNextHop::Reachable {
+        Ok(ResolvedNh::Reachable {
             gateways: split_weights(&weighted),
             metric,
             lookups,
@@ -241,26 +237,26 @@ impl<'a> Resolver<'a> {
 
     /// What a next hop resolves to if `lookup` matched a kernel route with
     /// `nhs`.
-    fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[FibNextHop]) -> ResolvedNextHop {
+    fn through_kernel_route(&self, lookup: RouteLookup, nhs: &[&ObservedNh]) -> ResolvedNh {
         let mut shares = BTreeMap::new();
         for nh in nhs {
             let gateway = match nh.via {
                 Via::Gateway(gateway) => gateway,
-                Via::Interface(ifindex) => Gateway {
+                Via::Iface(ifindex) => Gateway {
                     addr: lookup.addr,
                     ifindex,
                     onlink: false,
                 },
             };
-            if self.up_ifaces.contains(&gateway.ifindex) {
+            if self.ifaces.is_up(gateway.ifindex) {
                 *shares.entry(gateway).or_default() += u64::from(nh.weight.get());
             }
         }
         if shares.is_empty() {
-            return ResolvedNextHop::Unreachable;
+            return ResolvedNh::Unreachable;
         }
-        let connected = nhs.iter().all(|nh| matches!(nh.via, Via::Interface(_)));
-        ResolvedNextHop::Reachable {
+        let connected = nhs.iter().all(|nh| matches!(nh.via, Via::Iface(_)));
+        ResolvedNh::Reachable {
             gateways: to_weights(shares),
             metric: if connected { 0 } else { lookup.metric },
             lookups: vec![lookup],
@@ -271,12 +267,7 @@ impl<'a> Resolver<'a> {
 /// Of our routes, only the selected one, unless the kernel refused it, its
 /// prefix is a connected subnet or it has `nh` itself: a route can't be used to
 /// reach its own next hop.
-fn can_resolve(
-    dest: &Destination,
-    route: &Route,
-    nh: &NextHop,
-    up_ifaces: &HashSet<InterfaceIndex>,
-) -> bool {
+fn can_resolve(dest: &Destination, route: &Route, nh: &Nh, ifaces: &IfaceTable) -> bool {
     match route {
         Route::Kernel(_) => true,
         Route::Protocol { group, .. } => {
@@ -285,7 +276,7 @@ fn can_resolve(
                 .is_some_and(|(_, selected)| Arc::ptr_eq(selected, group));
             selected
                 && !dest.is_refused()
-                && !dest.is_connected(up_ifaces)
+                && !dest.is_connected(ifaces)
                 && !group.nhs.contains_key(nh)
         }
     }
@@ -361,7 +352,7 @@ fn lcm(left: u64, right: u64) -> u64 {
     left / gcd(left, right) * right
 }
 
-fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
+fn on_iface(addr: IpAddr, ifindex: Option<IfaceIndex>) -> ResolvedNh {
     match ifindex {
         Some(ifindex) => {
             let gateway = Gateway {
@@ -369,56 +360,47 @@ fn on_iface(addr: IpAddr, ifindex: Option<InterfaceIndex>) -> ResolvedNextHop {
                 ifindex,
                 onlink: false,
             };
-            ResolvedNextHop::Reachable {
+            ResolvedNh::Reachable {
                 gateways: BTreeMap::from([(gateway, Weight::ONE)]),
                 metric: 0,
                 lookups: Vec::new(),
             }
         }
-        None => ResolvedNextHop::Unreachable,
+        None => ResolvedNh::Unreachable,
     }
 }
 
 /// The interface `addr` is directly connected on: that of the longest match
 /// with no gateway and its interface up, never the default route.
-fn connected_iface(
-    routes: &RouteTable,
-    up_ifaces: &HashSet<InterfaceIndex>,
-    addr: IpAddr,
-) -> Option<InterfaceIndex> {
+fn connected_iface(routes: &RouteTable, ifaces: &IfaceTable, addr: IpAddr) -> Option<IfaceIndex> {
     let nh_prefixes = routes.covering(addr);
     let mut specific = nh_prefixes.filter(|(prefix, _)| prefix.prefix_len() > 0);
     specific.find_map(|(_, dest)| {
-        dest.routes()
-            .iter()
-            .flat_map(|route| match route {
-                Route::Kernel(info) => info.nhs.as_slice(),
-                // Never through ours.
-                Route::Protocol { .. } => &[],
-            })
+        // Never through ours.
+        dest.kernel_infos()
+            .flat_map(|info| info.live_nhs())
             .filter_map(|nh| match nh.via {
-                Via::Interface(ifindex) => Some(ifindex),
+                Via::Iface(ifindex) => Some(ifindex),
                 Via::Gateway(..) => None,
             })
-            .find(|ifindex| up_ifaces.contains(ifindex))
+            .find(|ifindex| ifaces.is_up(*ifindex))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::krib::iface::iface_index;
-    use crate::krib::kernel::{FibRoute, KernelError};
-    use crate::krib::rib::Rib;
-    use crate::krib::tbl_group::NextHopMode;
-    use crate::krib::tbl_route::InstallState;
-    use crate::krib::{KribChange, ProtocolRoute, RouteProtocol};
+    use crate::krib::iface::{iface_index, IfaceInfo};
+    use crate::krib::kernel::{KernelError, ObservedRoute};
+    use crate::krib::mgr_route::RouteManager;
+    use crate::krib::nh::NhMode;
+    use crate::krib::{FibSnapshot, KribChange, ProtocolRoute, RouteProtocol};
 
-    fn recursive(addr: &str) -> NextHop {
-        NextHop::Recursive(addr.parse().unwrap())
+    fn recursive(addr: &str) -> Nh {
+        Nh::Recursive(addr.parse().unwrap())
     }
 
-    fn set(prefix: &str, nhs: Vec<NextHop>) -> KribChange {
+    fn set(prefix: &str, nhs: Vec<Nh>) -> KribChange {
         KribChange::Set(ProtocolRoute {
             protocol: RouteProtocol::Bgp,
             prefix: prefix.parse().unwrap(),
@@ -428,49 +410,59 @@ mod tests {
 
     /// A route in the kernel, through `gateway` on `ifindex`, or straight
     /// out of `ifindex` without a gateway.
-    fn fib_route(prefix: &str, gateway: Option<&str>, ifindex: u32) -> FibRoute {
+    fn observed_route(prefix: &str, gateway: Option<&str>, ifindex: u32) -> ObservedRoute {
         let ifindex = iface_index(ifindex);
-        FibRoute {
+        ObservedRoute {
             prefix: prefix.parse().unwrap(),
             metric: 0,
             ours: false,
             connected: gateway.is_none(),
-            kind: FibRouteKind::Unicast,
-            nhs: vec![FibNextHop {
-                via: gateway.map_or(Via::Interface(ifindex), |gateway| {
+            kind: ObservedRouteKind::Unicast,
+            nhs: vec![ObservedNh::new(
+                gateway.map_or(Via::Iface(ifindex), |gateway| {
                     Via::Gateway(Gateway {
                         addr: gateway.parse().unwrap(),
                         ifindex,
                         onlink: false,
                     })
                 }),
-                weight: Weight::ONE,
-            }],
-            nh_group: None,
+                Weight::ONE,
+            )],
+            nh_id: None,
             other_attrs: Box::default(),
         }
     }
 
-    /// A rib with these routes in the kernel, and interfaces 1 and 3 up.
-    fn rib(kernel_routes: Vec<FibRoute>) -> Rib {
-        let mut rib = Rib::new(20, NextHopMode::Inline);
-        rib.replace_up_ifaces(HashSet::from([1, 3].map(iface_index)));
-        rib.replace_kernel_routes(kernel_routes);
-        rib
+    /// A route manager with these routes in the kernel, and interfaces 1 and 3 up.
+    fn route_mgr(kernel_routes: Vec<ObservedRoute>) -> RouteManager {
+        let mut route_mgr = RouteManager::new(20, NhMode::Inline);
+        let ifaces = [1, 3].map(|index| IfaceInfo {
+            index: iface_index(index),
+            name: format!("eth{}", index),
+            addrs: Vec::new(),
+            up: true,
+        });
+        route_mgr.replace_ifaces(ifaces.to_vec().into());
+        let snapshot = FibSnapshot {
+            routes: kernel_routes,
+            complete: true,
+        };
+        route_mgr.apply_snapshot(snapshot);
+        route_mgr
     }
 
     /// What a protocol that tracks `nh` is told.
-    fn state(rib: &mut Rib, nh: NextHop) -> NextHopState {
-        rib.track_nhs(&[nh]);
-        let mut changed = rib.take_changed_nhs().into_iter();
-        changed.find(|update| update.nh == nh).unwrap().state
+    fn state(route_mgr: &mut RouteManager, nh: Nh) -> NhState {
+        let mut updates = route_mgr.track_nhs(&[nh]).into_iter();
+        updates.find(|update| update.nh == nh).unwrap().state
     }
 
     /// The gateway and interface of each kernel next hop of the selected
     /// route for `prefix`.
-    fn resolved(rib: &mut Rib, prefix: &str) -> Vec<(String, u32)> {
-        rib.resolve_nhs();
-        rib.route_nhs(&prefix.parse().unwrap())
+    fn resolved(route_mgr: &mut RouteManager, prefix: &str) -> Vec<(String, u32)> {
+        route_mgr.resolve_nhs();
+        route_mgr
+            .route_nhs(&prefix.parse().unwrap())
             .into_iter()
             .flatten()
             .map(|nh| (nh.gateway.addr.to_string(), nh.gateway.ifindex.get()))
@@ -479,32 +471,31 @@ mod tests {
 
     #[test]
     fn test_resolve() {
-        let mut rib = rib(vec![
-            fib_route("192.0.2.0/24", None, 1),
-            fib_route("198.51.100.0/24", None, 2),
-            fib_route("10.255.0.0/16", Some("192.0.2.254"), 1),
-            fib_route("10.255.9.0/24", Some("198.51.100.1"), 2),
-            fib_route("0.0.0.0/0", Some("192.0.2.1"), 1),
-            FibRoute {
+        let mut route_mgr = route_mgr(vec![
+            observed_route("192.0.2.0/24", None, 1),
+            observed_route("198.51.100.0/24", None, 2),
+            observed_route("10.255.0.0/16", Some("192.0.2.254"), 1),
+            observed_route("10.255.9.0/24", Some("198.51.100.1"), 2),
+            observed_route("0.0.0.0/0", Some("192.0.2.1"), 1),
+            ObservedRoute {
                 metric: 50,
-                ..fib_route("0.0.0.0/0", None, 3)
+                ..observed_route("0.0.0.0/0", None, 3)
             },
-            FibRoute {
-                kind: FibRouteKind::Blackhole,
+            ObservedRoute {
+                kind: ObservedRouteKind::Blackhole,
                 nhs: Vec::new(),
-                ..fib_route("10.66.0.0/16", None, 1)
+                ..observed_route("10.66.0.0/16", None, 1)
             },
-            fib_route("172.16.0.0/12", Some("192.0.2.250"), 1),
-            fib_route("172.20.0.0/16", Some("192.0.2.251"), 1),
-            FibRoute {
+            observed_route("172.16.0.0/12", Some("192.0.2.250"), 1),
+            observed_route("172.20.0.0/16", Some("192.0.2.251"), 1),
+            ObservedRoute {
                 metric: 50,
-                ..fib_route("172.21.0.0/16", Some("192.0.2.252"), 1)
+                ..observed_route("172.21.0.0/16", Some("192.0.2.252"), 1)
             },
         ]);
-        let direct = |addr: &str| NextHop::Direct(addr.parse().unwrap());
-        let link_local =
-            |ifindex| NextHop::LinkLocal("fe80::2".parse().unwrap(), iface_index(ifindex));
-        rib.apply(vec![
+        let direct = |addr: &str| Nh::Direct(addr.parse().unwrap());
+        let link_local = |ifindex| Nh::LinkLocal("fe80::2".parse().unwrap(), iface_index(ifindex));
+        route_mgr.apply_changes(vec![
             set("172.16.0.0/16", vec![recursive("10.255.0.1")]),
             set("172.17.0.0/16", vec![recursive("172.17.0.1")]),
             set("172.18.0.0/16", vec![recursive("172.19.0.1")]),
@@ -515,7 +506,7 @@ mod tests {
             set("172.23.0.0/16", vec![recursive("10.255.0.4")]),
         ]);
         let refused = "172.23.0.0/16".parse().unwrap();
-        rib.set_install_state(&refused, InstallState::Failed(KernelError::Unreachable));
+        route_mgr.set_install_err(&refused, Some(KernelError::Unreachable));
         // (name, next hops of the route, kernel next hops)
         let cases = vec![
             ("direct", vec![direct("192.0.2.1")], vec![("192.0.2.1", 1)]),
@@ -617,47 +608,52 @@ mod tests {
             ),
         ];
         for (name, nhs, expected) in cases {
-            rib.apply(vec![set("10.99.0.0/24", nhs)]);
+            route_mgr.apply_changes(vec![set("10.99.0.0/24", nhs)]);
             let expected: Vec<_> = expected
                 .into_iter()
                 .map(|(gateway, ifindex)| (gateway.to_string(), ifindex))
                 .collect();
-            assert_eq!(resolved(&mut rib, "10.99.0.0/24"), expected, "{}", name);
+            assert_eq!(
+                resolved(&mut route_mgr, "10.99.0.0/24"),
+                expected,
+                "{}",
+                name
+            );
         }
 
         // A route that covers its own next hop resolves through the less
         // specific 172.16.0.0/12.
         assert_eq!(
-            resolved(&mut rib, "172.17.0.0/16"),
+            resolved(&mut route_mgr, "172.17.0.0/16"),
             vec![("192.0.2.250".to_string(), 1)]
         );
-        assert!(resolved(&mut rib, "172.18.0.0/16").is_empty());
+        assert!(resolved(&mut route_mgr, "172.18.0.0/16").is_empty());
     }
 
     #[test]
     fn test_nh_state() {
-        let mut rib = rib(vec![
-            FibRoute {
+        let mut route_mgr = route_mgr(vec![
+            ObservedRoute {
                 metric: 100,
-                ..fib_route("192.0.2.0/24", None, 1)
+                ..observed_route("192.0.2.0/24", None, 1)
             },
-            FibRoute {
+            ObservedRoute {
                 metric: 15,
-                ..fib_route("10.255.0.0/16", Some("192.0.2.254"), 1)
+                ..observed_route("10.255.0.0/16", Some("192.0.2.254"), 1)
             },
-            FibRoute {
-                kind: FibRouteKind::Blackhole,
+            ObservedRoute {
+                kind: ObservedRouteKind::Blackhole,
                 nhs: Vec::new(),
-                ..fib_route("10.66.0.0/16", None, 1)
+                ..observed_route("10.66.0.0/16", None, 1)
             },
-            FibRoute {
-                kind: FibRouteKind::Unreachable,
+            ObservedRoute {
+                kind: ObservedRouteKind::Unreachable,
                 nhs: Vec::new(),
-                ..fib_route("10.255.9.0/24", None, 1)
+                ..observed_route("10.255.9.0/24", None, 1)
             },
-            fib_route("0.0.0.0/0", Some("192.0.2.1"), 1),
+            observed_route("0.0.0.0/0", Some("192.0.2.1"), 1),
         ]);
-        rib.apply(vec![
+        route_mgr.apply_changes(vec![
             set("172.16.0.0/16", vec![recursive("10.255.0.1")]),
             set("172.18.0.0/16", vec![recursive("172.19.0.1")]),
             set("172.19.0.0/16", vec![recursive("172.18.0.1")]),
@@ -667,11 +663,11 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             metric,
         };
-        let reachable = |metric, lookups| NextHopState::Reachable { metric, lookups };
+        let reachable = |metric, lookups| NhState::Reachable { metric, lookups };
         let cases = [
             (
                 "direct",
-                NextHop::Direct("192.0.2.1".parse().unwrap()),
+                Nh::Direct("192.0.2.1".parse().unwrap()),
                 reachable(0, vec![]),
             ),
             (
@@ -703,27 +699,27 @@ mod tests {
             (
                 "an unreachable route, with a less specific one",
                 recursive("10.255.9.1"),
-                NextHopState::Unreachable,
+                NhState::Unreachable,
             ),
-            ("in a loop", recursive("172.18.0.1"), NextHopState::Loop),
+            ("in a loop", recursive("172.18.0.1"), NhState::Loop),
             (
                 "only a default route",
                 recursive("203.0.113.1"),
-                NextHopState::Unreachable,
+                NhState::Unreachable,
             ),
         ];
         for (name, nh, expected) in cases {
-            assert_eq!(state(&mut rib, nh), expected, "{}", name);
+            assert_eq!(state(&mut route_mgr, nh), expected, "{}", name);
         }
     }
 
     #[test]
     fn test_resolve_chain() {
-        let mut rib = rib(vec![fib_route("192.0.2.0/24", None, 1)]);
+        let mut route_mgr = route_mgr(vec![observed_route("192.0.2.0/24", None, 1)]);
         let addr = |index: u32, host: u32| format!("10.{}.{}.{}", index / 256, index % 256, host);
         // Each route through the next, the last one through 192.0.2.7.
         let length = 10_000;
-        rib.apply(
+        route_mgr.apply_changes(
             (0..length)
                 .map(|index| {
                     let nh = if index + 1 < length {
@@ -736,40 +732,40 @@ mod tests {
                 .collect(),
         );
         assert_eq!(
-            resolved(&mut rib, "10.0.0.0/24"),
+            resolved(&mut route_mgr, "10.0.0.0/24"),
             vec![("192.0.2.7".to_string(), 1)]
         );
 
         // The last lookup is the kernel's route. (lookups, reachable)
         for (lookups, reachable) in [(MAX_LOOKUPS, true), (MAX_LOOKUPS + 1, false)] {
             let index = length + 1 - lookups as u32;
-            let state = state(&mut rib, recursive(&addr(index, 1)));
-            let is_reachable = matches!(state, NextHopState::Reachable { .. });
+            let state = state(&mut route_mgr, recursive(&addr(index, 1)));
+            let is_reachable = matches!(state, NhState::Reachable { .. });
             assert_eq!(is_reachable, reachable, "{} lookups", lookups);
         }
     }
 
     #[test]
     fn test_resolve_backtracks() {
-        let mut rib = rib(vec![
-            fib_route("192.168.1.0/24", None, 1),
-            fib_route("10.0.0.0/8", Some("192.168.1.1"), 1),
+        let mut route_mgr = route_mgr(vec![
+            observed_route("192.168.1.0/24", None, 1),
+            observed_route("10.0.0.0/8", Some("192.168.1.1"), 1),
         ]);
-        rib.apply(vec![
+        route_mgr.apply_changes(vec![
             set("10.5.0.0/16", vec![recursive("172.16.9.9")]),
             set("20.0.0.0/24", vec![recursive("10.5.0.1")]),
         ]);
-        assert!(resolved(&mut rib, "10.5.0.0/16").is_empty());
+        assert!(resolved(&mut route_mgr, "10.5.0.0/16").is_empty());
         assert_eq!(
-            resolved(&mut rib, "20.0.0.0/24"),
+            resolved(&mut route_mgr, "20.0.0.0/24"),
             vec![("192.168.1.1".to_string(), 1)]
         );
     }
 
     #[test]
     fn test_resolve_loop_keeps_other_nhs() {
-        let mut rib = rib(vec![fib_route("192.168.1.0/24", None, 1)]);
-        rib.apply(vec![
+        let mut route_mgr = route_mgr(vec![observed_route("192.168.1.0/24", None, 1)]);
+        route_mgr.apply_changes(vec![
             set(
                 "10.1.0.0/16",
                 vec![recursive("10.2.0.1"), recursive("192.168.1.1")],
@@ -777,17 +773,17 @@ mod tests {
             set("10.2.0.0/16", vec![recursive("10.1.0.1")]),
         ]);
         assert_eq!(
-            resolved(&mut rib, "10.1.0.0/16"),
+            resolved(&mut route_mgr, "10.1.0.0/16"),
             vec![("192.168.1.1".to_string(), 1)]
         );
-        assert!(resolved(&mut rib, "10.2.0.0/16").is_empty());
+        assert!(resolved(&mut route_mgr, "10.2.0.0/16").is_empty());
     }
 
     #[test]
     fn test_resolve_nested_loops() {
         // 10.0.0.0/8 to 10.0.0.0/31, each next hop covered by all of them.
-        let mut rib = rib(vec![fib_route("192.0.2.0/24", None, 1)]);
-        rib.apply(
+        let mut route_mgr = route_mgr(vec![observed_route("192.0.2.0/24", None, 1)]);
+        route_mgr.apply_changes(
             (8..32)
                 .map(|length| {
                     let nhs = vec![
@@ -800,7 +796,7 @@ mod tests {
         );
         for length in 8..32 {
             let prefix = format!("10.0.0.0/{}", length);
-            assert!(resolved(&mut rib, &prefix).is_empty(), "{}", prefix);
+            assert!(resolved(&mut route_mgr, &prefix).is_empty(), "{}", prefix);
         }
 
         // The loop goes once the longest route leads out of it, and is back
@@ -809,38 +805,44 @@ mod tests {
             ("192.0.2.7", vec![("192.0.2.7".to_string(), 1)]),
             ("10.0.0.1", vec![]),
         ] {
-            rib.apply(vec![
+            route_mgr.apply_changes(vec![
                 set("10.0.0.0/31", vec![recursive(nh)]),
                 set("10.0.0.0/30", vec![recursive("10.0.0.1")]),
             ]);
-            assert_eq!(resolved(&mut rib, "10.0.0.0/30"), expected, "{}", nh);
+            assert_eq!(resolved(&mut route_mgr, "10.0.0.0/30"), expected, "{}", nh);
         }
     }
 
     #[test]
     fn test_resolve_nested_loops_after_underlying_route_goes() {
         // 10.1.0.1 and 10.2.0.1 need each other. 10.3.0.1 needs 10.1.0.1.
-        let mut rib = rib(vec![
-            fib_route("192.0.2.0/24", None, 1),
-            fib_route("10.0.0.0/8", Some("192.0.2.1"), 1),
+        let mut route_mgr = route_mgr(vec![
+            observed_route("192.0.2.0/24", None, 1),
+            observed_route("10.0.0.0/8", Some("192.0.2.1"), 1),
         ]);
-        rib.apply(vec![
+        route_mgr.apply_changes(vec![
             set("10.1.0.0/16", vec![recursive("10.2.0.1")]),
             set("10.2.0.0/16", vec![recursive("10.1.0.1")]),
             set("10.3.0.0/16", vec![recursive("10.1.0.1")]),
             set("20.0.0.0/24", vec![recursive("10.3.0.1")]),
         ]);
         let via = |gateway: &str| vec![(gateway.to_string(), 1)];
-        assert!(resolved(&mut rib, "20.0.0.0/24").is_empty(), "in a loop");
+        assert!(
+            resolved(&mut route_mgr, "20.0.0.0/24").is_empty(),
+            "in a loop"
+        );
 
         // 10.2.0.1 goes from a loop to unreachable: neither has a gateway,
         // but now a broader route may be tried.
-        rib.apply(vec![set("10.2.0.0/16", vec![recursive("172.16.0.1")])]);
-        assert_eq!(resolved(&mut rib, "20.0.0.0/24"), via("192.0.2.1"));
-        rib.kernel_route_deleted(&fib_route("10.0.0.0/8", Some("192.0.2.1"), 1));
-        assert!(resolved(&mut rib, "20.0.0.0/24").is_empty(), "unreachable");
-        rib.kernel_route_added(fib_route("172.16.0.0/16", Some("192.0.2.2"), 1));
-        assert_eq!(resolved(&mut rib, "20.0.0.0/24"), via("192.0.2.2"));
+        route_mgr.apply_changes(vec![set("10.2.0.0/16", vec![recursive("172.16.0.1")])]);
+        assert_eq!(resolved(&mut route_mgr, "20.0.0.0/24"), via("192.0.2.1"));
+        route_mgr.remove_kernel_route(&observed_route("10.0.0.0/8", Some("192.0.2.1"), 1));
+        assert!(
+            resolved(&mut route_mgr, "20.0.0.0/24").is_empty(),
+            "unreachable"
+        );
+        route_mgr.add_kernel_route(observed_route("172.16.0.0/16", Some("192.0.2.2"), 1));
+        assert_eq!(resolved(&mut route_mgr, "20.0.0.0/24"), via("192.0.2.2"));
     }
 
     #[test]
@@ -888,25 +890,27 @@ mod tests {
                 &[("192.0.2.1", 256), ("192.0.2.2", 1), ("192.0.2.7", 1)],
             ),
         ];
-        let mut rib = rib(vec![fib_route("192.0.2.0/24", None, 1)]);
-        rib.apply(vec![set("10.254.0.0/16", vec![recursive("10.255.0.1")])]);
+        let mut route_mgr = route_mgr(vec![observed_route("192.0.2.0/24", None, 1)]);
+        route_mgr.apply_changes(vec![set("10.254.0.0/16", vec![recursive("10.255.0.1")])]);
         for (name, gateways, nhs, expected) in cases {
             // Replaces the route of the last case.
-            rib.kernel_route_replaced(FibRoute {
+            route_mgr.replace_kernel_route(ObservedRoute {
                 nhs: gateways
                     .iter()
-                    .map(|(gateway, share)| FibNextHop {
-                        via: Via::Gateway(Gateway {
-                            addr: gateway.parse().unwrap(),
-                            ifindex: iface_index(1),
-                            onlink: false,
-                        }),
-                        weight: weight(*share),
+                    .map(|(gateway, share)| {
+                        ObservedNh::new(
+                            Via::Gateway(Gateway {
+                                addr: gateway.parse().unwrap(),
+                                ifindex: iface_index(1),
+                                onlink: false,
+                            }),
+                            weight(*share),
+                        )
                     })
                     .collect(),
-                ..fib_route("10.255.0.0/16", None, 1)
+                ..observed_route("10.255.0.0/16", None, 1)
             });
-            rib.apply(vec![KribChange::Set(ProtocolRoute {
+            route_mgr.apply_changes(vec![KribChange::Set(ProtocolRoute {
                 protocol: RouteProtocol::Bgp,
                 prefix: "20.0.0.0/24".parse().unwrap(),
                 nhs: nhs
@@ -914,8 +918,10 @@ mod tests {
                     .map(|(addr, share)| (recursive(addr), weight(*share)))
                     .collect(),
             })]);
-            rib.resolve_nhs();
-            let nhs = rib.route_nhs(&"20.0.0.0/24".parse().unwrap()).unwrap();
+            route_mgr.resolve_nhs();
+            let nhs = route_mgr
+                .route_nhs(&"20.0.0.0/24".parse().unwrap())
+                .unwrap();
             let written: Vec<(String, u16)> = nhs
                 .iter()
                 .map(|nh| (nh.gateway.addr.to_string(), nh.weight.get()))
@@ -928,21 +934,19 @@ mod tests {
         }
 
         // Only the weights of the route it goes through change.
-        rib.take_group_writes(usize::MAX);
-        rib.take_changed_prefixes(usize::MAX);
-        let mut other_weights = fib_route("10.255.0.0/16", Some("192.0.2.1"), 1);
-        other_weights.nhs.push(FibNextHop {
-            via: Via::Gateway(Gateway {
+        route_mgr.take_to_reconcile(usize::MAX);
+        let mut other_weights = observed_route("10.255.0.0/16", Some("192.0.2.1"), 1);
+        other_weights.nhs.push(ObservedNh::new(
+            Via::Gateway(Gateway {
                 addr: "192.0.2.2".parse().unwrap(),
                 ifindex: iface_index(1),
                 onlink: false,
             }),
-            weight: weight(2),
-        });
-        rib.kernel_route_replaced(other_weights);
-        rib.resolve_nhs();
-        rib.take_group_writes(usize::MAX);
-        let mut to_write = rib.take_changed_prefixes(usize::MAX);
+            weight(2),
+        ));
+        route_mgr.replace_kernel_route(other_weights);
+        route_mgr.resolve_nhs();
+        let mut to_write = route_mgr.take_to_reconcile(usize::MAX);
         to_write.sort_by_key(|prefix| prefix.to_string());
         let expected = ["10.254.0.0/16", "20.0.0.0/24"].map(|prefix| prefix.parse().unwrap());
         assert_eq!(to_write, expected);
@@ -978,17 +982,17 @@ mod tests {
 
     #[test]
     fn test_gateway_limit() {
-        let subnet = fib_route("192.168.0.0/16", None, 1);
-        let mut rib = rib(vec![subnet]);
+        let subnet = observed_route("192.168.0.0/16", None, 1);
+        let mut route_mgr = route_mgr(vec![subnet]);
         let gateway = |index: usize| format!("192.168.{}.{}", index / 256, index % 256);
         let nhs = (0..MAX_GATEWAYS + 50).map(|index| recursive(&gateway(index)));
-        rib.apply(vec![
+        route_mgr.apply_changes(vec![
             set("10.0.0.0/16", nhs.collect()),
             set("20.0.0.0/24", vec![recursive("10.0.0.1")]),
         ]);
         let expected: Vec<_> = (0..MAX_GATEWAYS).map(|index| (gateway(index), 1)).collect();
         for prefix in ["10.0.0.0/16", "20.0.0.0/24"] {
-            assert_eq!(resolved(&mut rib, prefix), expected, "{}", prefix);
+            assert_eq!(resolved(&mut route_mgr, prefix), expected, "{}", prefix);
         }
     }
 }

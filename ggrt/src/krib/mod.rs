@@ -15,6 +15,7 @@
 //! krib: the kernel's interfaces, routes from every protocol, selection
 //! between them, and route installs in the kernel.
 
+mod backoff;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod bsd;
 pub mod config;
@@ -25,39 +26,53 @@ mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_bpf;
+#[cfg(target_os = "linux")]
+mod linux_iface;
+#[cfg(target_os = "linux")]
 mod linux_netlink;
 #[cfg(target_os = "linux")]
 mod linux_nh;
 mod mem;
+mod metrics;
+mod mgr_nhg;
+mod mgr_route;
 mod nh;
 mod resolve;
-mod rib;
 mod task;
 mod tbl_group;
 mod tbl_nh;
 mod tbl_route;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
+use std::mem::take;
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub use bsd::BsdKernel;
-pub use iface::{InterfaceIndex, InterfaceInfo, InterfaceName};
+pub use iface::{IfaceIndex, IfaceInfo, IfaceName};
 pub use kernel::{
-    FibNextHop, FibRoute, FibRouteKind, Gateway, Kernel, KernelError, KernelEvent, NextHopGroupId,
-    NextHopId, NextHopObject, Via,
+    AddrChange, FibSnapshot, Gateway, IfaceChange, Kernel, KernelError, KernelEvent, LinkChange,
+    NhGroupId, NhId, NhObject, NhObjectId, ObservedNh, ObservedNhState, ObservedRoute,
+    ObservedRouteKind, RouteOutcome, Via,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxKernel;
 pub use mem::MemoryKernel;
-pub use resolve::{Gateways, ResolvedNextHop};
-pub use rib::KribChange;
+pub use mgr_route::KribChange;
+pub use resolve::{Gateways, ResolvedNh};
 pub use task::start;
 
+use backoff::Backoff;
+use tbl_route::ObservedNhs;
+
+use crate::conf::lang_krib::DEFAULT_FIB_SYNC_INTERVAL;
 use crate::net::IpNetwork;
-use kernel::fib_route;
 
 /// Source of a route. Earlier variants win full ties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +120,7 @@ impl Weight {
 
 /// A next hop as a protocol gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NextHop {
+pub enum Nh {
     /// On a connected subnet, e.g. a single-hop eBGP peer's `192.0.2.1`.
     /// Dropped if it isn't directly connected.
     Direct(IpAddr),
@@ -114,12 +129,12 @@ pub enum NextHop {
     Recursive(IpAddr),
     /// `fe80::2` on `eth1`. A link-local address names a neighbor only on
     /// its link.
-    LinkLocal(Ipv6Addr, InterfaceIndex),
+    LinkLocal(Ipv6Addr, IfaceIndex),
 }
 
 /// What krib knows about a next hop that a protocol tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NextHopState {
+pub enum NhState {
     /// No route to it can be used.
     Unreachable,
     /// The routes to it need each other.
@@ -152,16 +167,16 @@ pub enum KribEvent {
     /// New states of tracked next hops. Sent when a protocol starts to track a
     /// next hop, and each time its state changes. If there are several updates
     /// for the same next hop, the last one is the current state.
-    NextHopUpdates(Vec<NextHopUpdate>),
+    NhUpdates(Vec<NhUpdate>),
     /// A link or address changed. Has every interface.
-    InterfacesChanged(Vec<InterfaceInfo>),
+    IfacesChanged(Vec<IfaceInfo>),
 }
 
 /// The state of a tracked next hop.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NextHopUpdate {
-    pub nh: NextHop,
-    pub state: NextHopState,
+pub struct NhUpdate {
+    pub nh: Nh,
+    pub state: NhState,
 }
 
 /// An address we looked up, and the route it matched.
@@ -180,58 +195,76 @@ pub struct ProtocolRoute {
     pub protocol: RouteProtocol,
     pub prefix: IpNetwork,
     /// Several for ECMP. None removes the route.
-    pub nhs: BTreeMap<NextHop, Weight>,
+    pub nhs: BTreeMap<Nh, Weight>,
 }
 
 /// A route as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelRoute {
+pub struct IntendedRoute {
     pub prefix: IpNetwork,
-    pub nhs: KernelNextHops,
+    pub nhs: IntendedNhs,
 }
 
 /// The next hops of a route we write to the kernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KernelNextHops {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IntendedNhs {
     /// The id of a next hop group in the kernel.
-    Group(NextHopGroupId),
+    Group(NhGroupId),
     /// The next hops themselves, written in the route. Several for ECMP.
-    Inline(Vec<KernelNextHop>),
+    Inline(Vec<IntendedNh>),
 }
 
-impl KernelNextHops {
-    pub fn nh_group(&self) -> Option<NextHopGroupId> {
+impl IntendedNhs {
+    /// The gateways written in the route. None with a group.
+    pub fn gateway_addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        let nhs = match self {
+            IntendedNhs::Group(_) => &[],
+            IntendedNhs::Inline(nhs) => nhs.as_slice(),
+        };
+        nhs.iter().map(|nh| nh.gateway.addr)
+    }
+
+    pub fn nh_group(&self) -> Option<NhGroupId> {
         match self {
-            KernelNextHops::Group(id) => Some(*id),
-            KernelNextHops::Inline(_) => None,
+            IntendedNhs::Group(id) => Some(*id),
+            IntendedNhs::Inline(_) => None,
+        }
+    }
+
+    /// Whether the kernel has the same group, or the same next hops in any order.
+    fn matches(&self, observed: &ObservedNhs) -> bool {
+        match (self, observed) {
+            (IntendedNhs::Group(ours), ObservedNhs::Group(theirs)) => ours == theirs,
+            (IntendedNhs::Inline(ours), ObservedNhs::Inline(theirs)) => is_same_nhs(ours, theirs),
+            _ => false,
         }
     }
 }
 
+/// Whether the kernel has the same next hops in any order, without those that are
+/// dead.
+fn is_same_nhs(ours: &[IntendedNh], theirs: &[ObservedNh]) -> bool {
+    let mut ours: Vec<ObservedNh> = ours.iter().map(ObservedNh::from).collect();
+    let mut theirs: Vec<&ObservedNh> = theirs.iter().filter(|nh| !nh.is_dead()).collect();
+    ours.sort_unstable();
+    theirs.sort_unstable();
+    ours.len() == theirs.len() && ours.iter().zip(theirs).all(|(nh, other)| nh.is_same(other))
+}
+
 /// A next hop as we write it to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct KernelNextHop {
+pub struct IntendedNh {
     pub gateway: Gateway,
     pub weight: Weight,
 }
 
-impl KernelRoute {
-    /// Whether the kernel's route is ours, with the same group or the same next
-    /// hops in any order.
-    fn matches(&self, in_kernel: &FibRoute) -> bool {
-        if !in_kernel.ours {
-            return false;
-        }
-        match &self.nhs {
-            KernelNextHops::Group(id) => in_kernel.nh_group == Some(*id),
-            KernelNextHops::Inline(_) => {
-                let mut ours = fib_route(self, in_kernel.metric).nhs;
-                let mut theirs = in_kernel.nhs.clone();
-                ours.sort_unstable();
-                theirs.sort_unstable();
-                in_kernel.nh_group.is_none() && ours == theirs
-            }
-        }
+impl IntendedRoute {
+    /// Whether the kernel's route is ours, for the same prefix, with the same group
+    /// or the same next hops in any order.
+    fn matches(&self, observed: &ObservedRoute) -> bool {
+        observed.ours
+            && self.prefix == observed.prefix
+            && self.nhs.matches(&ObservedNhs::from(observed))
     }
 }
 
@@ -246,10 +279,18 @@ pub enum RouteInstall {
         /// Whether our routes stay in the kernel when krib stops. The next
         /// start keeps them.
         retain_fib: bool,
+        /// How often to compare our copy of the kernel's routes with the kernel.
+        /// None for never.
+        fib_sync_interval: Option<Duration>,
     },
 }
 
 impl RouteInstall {
+    /// Whether we install routes.
+    fn is_on(self) -> bool {
+        self != RouteInstall::Off
+    }
+
     /// Kernel metric of our routes. None if we install none.
     fn metric(self) -> Option<u32> {
         match self {
@@ -263,6 +304,17 @@ impl RouteInstall {
         match self {
             RouteInstall::Off => false,
             RouteInstall::On { retain_fib, .. } => retain_fib,
+        }
+    }
+
+    /// How often to compare our copy of the kernel's routes with the kernel. None
+    /// for never.
+    fn fib_sync_interval(self) -> Option<Duration> {
+        match self {
+            RouteInstall::Off => Some(DEFAULT_FIB_SYNC_INTERVAL),
+            RouteInstall::On {
+                fib_sync_interval, ..
+            } => fib_sync_interval,
         }
     }
 }
@@ -286,29 +338,31 @@ pub enum KribOp {
     /// The protocols sent all their routes after a start.
     Converged,
     /// The interface with this name, if any.
-    InterfaceByName(InterfaceName, oneshot::Sender<Option<InterfaceInfo>>),
+    IfaceByName(IfaceName, oneshot::Sender<Option<IfaceInfo>>),
     /// See `KribClient::get_session_iface`.
-    GetSessionInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
+    GetSessionIface(SessionAddrs, oneshot::Sender<Option<IfaceInfo>>),
     /// See `KribClient::get_nh_iface`.
-    GetNextHopInterface(SessionAddrs, oneshot::Sender<Option<InterfaceInfo>>),
+    GetNhIface(SessionAddrs, oneshot::Sender<Option<IfaceInfo>>),
     /// The route in the kernel this address goes through, skipping ours.
-    FibLookup(IpAddr, oneshot::Sender<Option<FibRoute>>),
+    FibLookup(IpAddr, oneshot::Sender<Option<ObservedRoute>>),
     /// Tracks next hops, and sends their states as an event.
-    TrackNextHops(Vec<NextHop>),
-    UntrackNextHops(Vec<NextHop>),
+    TrackNhs(Vec<Nh>),
+    UntrackNhs(Vec<Nh>),
     /// Send events to this channel.
     Watch(mpsc::UnboundedSender<KribEvent>),
     /// Every interface.
-    ListInterfaces(oneshot::Sender<Vec<InterfaceInfo>>),
+    ListIfaces(oneshot::Sender<Vec<IfaceInfo>>),
     /// Every prefix with a route, ours or the kernel's.
     ListPrefixes(oneshot::Sender<Vec<IpNetwork>>),
     /// The routes for these prefixes.
     ListRoutes(Vec<IpNetwork>, oneshot::Sender<Vec<RouteInfo>>),
     /// Every next hop in use.
-    ListNextHops(oneshot::Sender<Vec<NextHopInfo>>),
+    ListNextHops(oneshot::Sender<Vec<NhInfo>>),
     /// Whether our routes stay in the kernel when krib stops.
     GetRetainFib(oneshot::Sender<bool>),
     SetRetainFib(bool),
+    /// How often to read all the kernel's routes. None for never.
+    SetFibSyncInterval(Option<Duration>),
     /// Counts for metrics. None without installs.
     Stats(oneshot::Sender<Option<KribStats>>),
     /// Stops krib. Deletes every installed route, unless it retains the FIB.
@@ -322,6 +376,10 @@ pub struct KribStats {
     pub routes_installed: usize,
     /// Failed installs since start, per error reason, sorted by reason.
     pub install_failures: Vec<(&'static str, u64)>,
+    /// Reads of the kernel's routes since start, per result, sorted by result.
+    pub route_reads: Vec<(&'static str, u64)>,
+    /// Prefixes for which we had other routes than the kernel, since start.
+    pub route_repairs: u64,
 }
 
 /// Where a route stands with the kernel.
@@ -353,20 +411,20 @@ pub struct RouteInfo {
     pub protocol: Option<RouteProtocol>,
     /// Kernel metric.
     pub metric: u32,
-    pub kind: FibRouteKind,
+    pub kind: ObservedRouteKind,
     /// As the protocol gave them. Empty for a stale route or the kernel's.
-    pub nhs: Vec<NextHop>,
+    pub nhs: Vec<Nh>,
     /// Where it sends traffic. Empty if no next hop can be reached.
-    pub gateways: Vec<FibNextHop>,
+    pub gateways: Vec<ObservedNh>,
     pub state: RouteState,
 }
 
 /// A next hop in use, and what it resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NextHopInfo {
-    pub nh: NextHop,
+pub struct NhInfo {
+    pub nh: Nh,
     /// None until it is resolved.
-    pub resolved: Option<ResolvedNextHop>,
+    pub resolved: Option<ResolvedNh>,
 }
 
 /// The kernel for this OS.
@@ -435,15 +493,21 @@ impl KribClient {
         let _ = self.tx.send(KribOp::SetRetainFib(retain_fib));
     }
 
+    /// Sets how often krib reads all the kernel's routes. None for never. Does
+    /// nothing without installs or if krib has stopped.
+    pub fn set_fib_sync_interval(&self, interval: Option<Duration>) {
+        let _ = self.tx.send(KribOp::SetFibSyncInterval(interval));
+    }
+
     pub fn is_connected(&self) -> bool {
         !self.tx.is_closed()
     }
 
     /// The interface with this name. None if there is none or krib has
     /// stopped.
-    pub async fn iface(&self, name: &str) -> Option<InterfaceInfo> {
+    pub async fn iface(&self, name: &str) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let op = KribOp::InterfaceByName(name.to_string(), reply_tx);
+        let op = KribOp::IfaceByName(name.to_string(), reply_tx);
         self.tx.send(op).ok()?;
         reply_rx.await.ok()?
     }
@@ -457,10 +521,10 @@ impl KribClient {
     ///
     /// None if we can't tell: no interface has our address, the kernel's route to
     /// the peer uses none that has it, or several have it and there is no route.
-    pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub async fn get_session_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(KribOp::GetSessionInterface(addrs, reply_tx))
+            .send(KribOp::GetSessionIface(addrs, reply_tx))
             .ok()?;
         reply_rx.await.ok()?
     }
@@ -474,18 +538,16 @@ impl KribClient {
     ///
     /// None if no interface has our address, or several have it and the kernel
     /// has no route to the peer. A default route or a blackhole doesn't count.
-    pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<InterfaceInfo> {
+    pub async fn get_nh_iface(&self, addrs: SessionAddrs) -> Option<IfaceInfo> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(KribOp::GetNextHopInterface(addrs, reply_tx))
-            .ok()?;
+        self.tx.send(KribOp::GetNhIface(addrs, reply_tx)).ok()?;
         reply_rx.await.ok()?
     }
 
     /// The route in the kernel's main table that `addr` goes through,
     /// skipping ours: longest match, then lowest metric. None if there is
     /// none or krib has stopped.
-    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<FibRoute> {
+    pub async fn fib_lookup(&self, addr: IpAddr) -> Option<ObservedRoute> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::FibLookup(addr, reply_tx)).ok()?;
         reply_rx.await.ok()?
@@ -503,12 +565,12 @@ impl KribClient {
 
     /// Tracks next hops. Their states come as an event, also of those that
     /// are already tracked.
-    pub fn track_nhs(&self, nhs: Vec<NextHop>) {
-        let _ = self.tx.send(KribOp::TrackNextHops(nhs));
+    pub fn track_nhs(&self, nhs: Vec<Nh>) {
+        let _ = self.tx.send(KribOp::TrackNhs(nhs));
     }
 
-    pub fn untrack_nhs(&self, nhs: Vec<NextHop>) {
-        let _ = self.tx.send(KribOp::UntrackNextHops(nhs));
+    pub fn untrack_nhs(&self, nhs: Vec<Nh>) {
+        let _ = self.tx.send(KribOp::UntrackNhs(nhs));
     }
 
     /// Receives what changes in krib from now on.
@@ -519,9 +581,9 @@ impl KribClient {
     }
 
     /// Every interface. None if krib has stopped.
-    pub async fn ifaces(&self) -> Option<Vec<InterfaceInfo>> {
+    pub async fn ifaces(&self) -> Option<Vec<IfaceInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(KribOp::ListInterfaces(reply_tx)).ok()?;
+        self.tx.send(KribOp::ListIfaces(reply_tx)).ok()?;
         reply_rx.await.ok()
     }
 
@@ -542,7 +604,7 @@ impl KribClient {
     }
 
     /// Every next hop in use, in no order. None if krib has stopped.
-    pub async fn nhs(&self) -> Option<Vec<NextHopInfo>> {
+    pub async fn nhs(&self) -> Option<Vec<NhInfo>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(KribOp::ListNextHops(reply_tx)).ok()?;
         reply_rx.await.ok()
@@ -564,19 +626,105 @@ impl KribClient {
     }
 }
 
+/// Items to handle. One that failed is ready again once its backoff is over, or when
+/// it is added again.
+struct WorkQueue<K> {
+    ready: HashSet<K>,
+    backoff: Backoff<K>,
+}
+
+impl<K> Default for WorkQueue<K> {
+    fn default() -> Self {
+        WorkQueue {
+            ready: HashSet::new(),
+            backoff: Backoff::default(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash + Ord> WorkQueue<K> {
+    /// Adds an item. It doesn't wait, even if it failed before.
+    pub fn insert(&mut self, item: K) {
+        self.ready.insert(item);
+    }
+
+    pub fn extend(&mut self, items: impl IntoIterator<Item = K>) {
+        self.ready.extend(items);
+    }
+
+    /// Takes up to `max` of the items that are ready.
+    pub fn take(&mut self, max: usize) -> Vec<K> {
+        self.ready.extend(self.backoff.take_due());
+        if self.ready.len() <= max {
+            // Emptied one by one, it would keep its space, which slows each later take.
+            return take(&mut self.ready).into_iter().collect();
+        }
+        let items: Vec<K> = self.ready.iter().take(max).cloned().collect();
+        for item in &items {
+            self.ready.remove(item);
+        }
+        items
+    }
+
+    /// The item was handled along with another: it isn't ready anymore. Its backoff
+    /// stays.
+    pub fn skip(&mut self, item: &K) {
+        self.ready.remove(item);
+    }
+
+    /// The item failed: it waits, longer than the last time.
+    pub fn failed(&mut self, item: K) {
+        self.backoff.failed(item);
+    }
+
+    /// The item succeeded, or there is nothing to do for it: it doesn't wait anymore.
+    /// If it was added again meanwhile, it stays ready.
+    pub fn done(&mut self, item: &K) {
+        self.backoff.clear(item);
+    }
+
+    /// The item is gone.
+    pub fn remove(&mut self, item: &K) {
+        self.ready.remove(item);
+        self.backoff.clear(item);
+    }
+
+    /// Whether the item was added and not taken yet.
+    pub fn is_ready(&self, item: &K) -> bool {
+        self.ready.contains(item)
+    }
+
+    /// Whether there is anything to take.
+    pub fn has_ready(&self) -> bool {
+        let is_due = |due: Instant| due <= Instant::now();
+        !self.ready.is_empty() || self.backoff.next_due().is_some_and(is_due)
+    }
+
+    /// Whether the item failed, and isn't done since.
+    pub fn has_failed(&self, item: &K) -> bool {
+        self.backoff.contains(item)
+    }
+
+    /// When the next backoff is over. None if nothing waits.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.backoff.next_due()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::krib::iface::iface_index;
+    use tokio::time::advance;
 
     #[test]
     fn test_route_matches_kernel() {
         // A route through each gateway: its last octet, interface and weight.
-        let route = |nhs: &[(u8, u32, u16)]| KernelRoute {
+        let route = |nhs: &[(u8, u32, u16)]| IntendedRoute {
             prefix: "10.0.0.0/24".parse().unwrap(),
-            nhs: KernelNextHops::Inline(
+            nhs: IntendedNhs::Inline(
                 nhs.iter()
-                    .map(|(host, ifindex, weight)| KernelNextHop {
+                    .map(|(host, ifindex, weight)| IntendedNh {
                         gateway: Gateway {
                             addr: IpAddr::from([192, 0, 2, *host]),
                             ifindex: iface_index(*ifindex),
@@ -588,7 +736,7 @@ mod tests {
             ),
         };
         let ours = route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]);
-        // (name, next hops in the kernel, whether they match)
+        // (name, route in the kernel, whether it matches)
         let cases = [
             ("same", route(&[(1, 2, 1), (2, 2, 3), (3, 3, 1)]), true),
             (
@@ -617,19 +765,27 @@ mod tests {
                 route(&[(1, 2, 1), (2, 2, 3), (2, 2, 3)]),
                 false,
             ),
+            (
+                "another prefix",
+                IntendedRoute {
+                    prefix: "10.0.1.0/24".parse().unwrap(),
+                    ..ours.clone()
+                },
+                false,
+            ),
         ];
-        for (name, in_kernel, expected) in cases {
-            let in_kernel = fib_route(&in_kernel, 20);
-            assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
+        for (name, observed, expected) in cases {
+            let observed = ObservedRoute::from_intended(&observed, 20);
+            assert_eq!(ours.matches(&observed), expected, "{}", name);
         }
-        let other = FibRoute {
+        let other = ObservedRoute {
             ours: false,
-            ..fib_route(&ours, 20)
+            ..ObservedRoute::from_intended(&ours, 20)
         };
         assert!(!ours.matches(&other), "another program's");
 
-        let in_group = |id: u32| KernelRoute {
-            nhs: KernelNextHops::Group(NextHopGroupId::new(id).unwrap()),
+        let in_group = |id: u32| IntendedRoute {
+            nhs: IntendedNhs::Group(NhGroupId::new(id).unwrap()),
             ..ours.clone()
         };
         // (name, route in the kernel, whether it matches)
@@ -639,9 +795,9 @@ mod tests {
             ("no group", ours.clone(), false),
         ];
         let ours = in_group(7);
-        for (name, in_kernel, expected) in cases {
-            let in_kernel = fib_route(&in_kernel, 20);
-            assert_eq!(ours.matches(&in_kernel), expected, "{}", name);
+        for (name, observed, expected) in cases {
+            let observed = ObservedRoute::from_intended(&observed, 20);
+            assert_eq!(ours.matches(&observed), expected, "{}", name);
         }
     }
 
@@ -656,5 +812,49 @@ mod tests {
         assert_eq!(Weight::clamped(0), Weight::ONE);
         assert_eq!(Weight::clamped(5), weight(5));
         assert_eq!(Weight::clamped(300), Weight::MAX);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn test_work_queue() {
+        let mut queue = WorkQueue::default();
+        queue.extend(["a", "b", "c"]);
+        assert_eq!(queue.take(2).len(), 2);
+        assert_eq!(queue.take(2).len(), 1);
+        assert!(!queue.has_ready());
+
+        // Waits after it failed.
+        queue.failed("a");
+        assert!(queue.has_failed(&"a"));
+        assert!(!queue.has_ready());
+        assert!(queue.take(1).is_empty());
+        advance(Duration::from_secs(1)).await;
+        assert!(queue.has_ready());
+        assert_eq!(queue.take(1), ["a"]);
+        assert!(!queue.has_ready());
+
+        // Added again, it doesn't wait.
+        queue.failed("a");
+        queue.insert("a");
+        assert!(queue.is_ready(&"a"));
+        assert_eq!(queue.take(1), ["a"]);
+        assert!(queue.next_due().is_some());
+
+        // Done, but it changed meanwhile.
+        queue.insert("a");
+        queue.done(&"a");
+        assert!(!queue.has_failed(&"a"));
+        assert!(queue.next_due().is_none());
+        assert_eq!(queue.take(1), ["a"]);
+
+        // Handled along with another, it still waits.
+        queue.failed("a");
+        queue.insert("a");
+        queue.skip(&"a");
+        assert!(!queue.has_ready());
+        assert!(queue.next_due().is_some());
+
+        queue.insert("a");
+        queue.remove(&"a");
+        assert!(!queue.has_ready());
+        assert!(queue.next_due().is_none());
     }
 }

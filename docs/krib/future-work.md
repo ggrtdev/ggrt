@@ -68,4 +68,4 @@ IPv4 routes without telling us, and we keep resolving through them.
   `CAP_NET_ADMIN`, the daemon exits instead of logging an error for every
   failed write.
 - **Small items**: a pending prefixes metric, a `metric` change while the
-  daemon runs, timed retries of failed routes.
+  daemon runs.

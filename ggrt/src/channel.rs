@@ -14,6 +14,9 @@
 
 //! Channels that keep both ends together.
 
+use std::future::pending;
+use std::mem;
+
 use tokio::sync::mpsc;
 
 /// Both ends of a bounded channel.
@@ -39,5 +42,48 @@ impl<T> UnboundedChannel<T> {
     pub(crate) fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self { tx, rx }
+    }
+}
+
+/// A receiver that can wait for messages without taking them.
+pub(crate) struct Inbox<T> {
+    rx: mpsc::UnboundedReceiver<T>,
+    /// Received, but not taken yet.
+    waiting: Vec<T>,
+}
+
+impl<T> Inbox<T> {
+    pub(crate) fn new(rx: mpsc::UnboundedReceiver<T>) -> Self {
+        Self {
+            rx,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// Waits until there is a message to take. Forever if the sender is gone. No
+    /// message is lost if this is cancelled.
+    pub(crate) async fn wait(&mut self) {
+        if !self.waiting.is_empty() {
+            return;
+        }
+        match self.rx.recv().await {
+            Some(message) => self.waiting.push(message),
+            None => pending().await,
+        }
+    }
+
+    /// Takes the messages that are there.
+    pub(crate) fn take(&mut self) -> Vec<T> {
+        let mut messages = mem::take(&mut self.waiting);
+        take_waiting(&mut self.rx, &mut messages);
+        messages
+    }
+}
+
+/// Moves the messages that wait in a channel to `messages`.
+pub(crate) fn take_waiting<T>(rx: &mut mpsc::UnboundedReceiver<T>, messages: &mut Vec<T>) {
+    // Not those sent meanwhile, or a busy sender could keep us here.
+    for _ in 0..rx.len() {
+        messages.extend(rx.try_recv().ok());
     }
 }
