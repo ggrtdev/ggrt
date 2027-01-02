@@ -431,6 +431,63 @@ async fn test_nh_rewrite_to_ebgp() {
 }
 
 #[tokio::test]
+async fn test_ebgp_filters_cross_family_nh() {
+    // RFC 4271 Section 5.1.3: S2 has no IPv6 address for its IPv4 session with
+    // S3, so it sends S3 neither the IPv6 route it originates nor the one it
+    // learned.
+    //
+    // Topology: S1(AS65001) -> S2(AS65001) -> S3(AS65002), IPv4 sessions
+    //                          iBGP           eBGP
+    let [server1, server2, server3] = chain_servers(
+        [
+            start_test_server(test_config(65001, 1)).await,
+            start_test_server(test_config(65001, 2)).await,
+            start_test_server(test_config(65002, 3)).await,
+        ],
+        PeerConfig {
+            afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            ..PeerConfig::default()
+        },
+    )
+    .await;
+
+    let announce = |server, prefix: &str, nh: &str| {
+        announce_route(
+            server,
+            RouteParams::Ip(Box::new(IpRouteParams {
+                prefix: prefix.to_string(),
+                next_hop: nh.to_string(),
+                ..Default::default()
+            })),
+        )
+    };
+    announce(&server1, "2001:db8:1::/48", "2001:db8:ffff::1").await;
+    announce(&server2, "2001:db8:2::/48", "2001:db8:ffff::2").await;
+    poll_until(
+        || async {
+            let routes = server2
+                .client
+                .list_routes(ListRoutesRequest::default())
+                .await;
+            routes.is_ok_and(|routes| routes.len() == 2)
+        },
+        "S2 should have its own route and the one from S1",
+    )
+    .await;
+
+    // Announced last, so S3 would have the IPv6 routes before this one.
+    announce(&server2, "10.0.0.0/24", "192.168.1.1").await;
+    poll_rib(&[(
+        &server3,
+        vec![expected_route(
+            "10.0.0.0/24",
+            PathParams::from_peer(&server2),
+        )],
+    )])
+    .await;
+}
+
+#[tokio::test]
 async fn test_local_pref_send_to_ibgp() {
     // RFC 4271 Section 5.1.5: LOCAL_PREF handling
     //

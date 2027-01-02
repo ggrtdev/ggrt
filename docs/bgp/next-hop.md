@@ -24,12 +24,14 @@ link-local and multicast addresses. An IPv4 link-local address
 
 - On an IPv6 session with extended next hop (RFC 8950), IPv4 routes get
   the IPv6 address.
-- If we have no address in a route's family, eBGP keeps the route's next
-  hop, and a `next-hop-self` peer isn't sent the route.
 - An export policy can send another next hop, with
   [`set next-hop`](policy.md#next-hop-and-med).
 - A dual-stack listener reports IPv4 sessions as `::ffff:a.b.c.d`. We store
   them as plain IPv4.
+
+If we have no address to send, we don't send the route. Say Bob is an eBGP peer on an
+IPv4 session, and our interface to him has no IPv6 address: he gets our IPv4 routes,
+but no IPv6 routes. To send them anyway, use `set next-hop` in his export policy.
 
 ## Link-local next hops
 
@@ -80,9 +82,9 @@ $ ip route show 172.20.0.30
 ```
 
 Without a route to Bob, we don't know which tunnel he is on, so we have no IPv6
-address to send him. With `next-hop-self`, he isn't sent our IPv6 routes. Otherwise he
-gets them with their original next hop. On FreeBSD this is always so, since we don't
-read the kernel's routes there yet.
+address to send him. If he is an eBGP peer, or an iBGP peer with `next-hop-self`, he
+isn't sent any IPv6 routes. Otherwise he gets them with their original next hop. On
+FreeBSD this is always so, since we don't read the kernel's routes there yet.
 
 If you can't add a route to Bob, set the next hop in his export policy:
 

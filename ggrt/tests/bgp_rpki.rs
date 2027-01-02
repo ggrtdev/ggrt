@@ -102,6 +102,7 @@ async fn setup_rpki_peer(
         [server2, server1],
         PeerConfig {
             afi_safis: vec![afi_safi_ipv4_unicast(), afi_safi_ipv6_unicast()],
+            rs_client: Some(true),
             ..Default::default()
         },
     )
