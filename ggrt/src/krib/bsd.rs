@@ -58,6 +58,12 @@ impl BsdKernel {
 }
 
 impl Kernel for BsdKernel {
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError> {
+        Err(KernelError::Unsupported)
+    }
+
+    fn release_install_lock(&mut self) {}
+
     async fn add_routes(
         &mut self,
         _metric: u32,

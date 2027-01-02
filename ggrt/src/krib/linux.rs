@@ -14,8 +14,11 @@
 
 //! Linux kernel: routes and interface events over rtnetlink.
 
+use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 use libc::{
     AF_INET, AF_INET6, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
@@ -54,6 +57,10 @@ pub const RTPROT_GGRT: u8 = 210;
 /// Kernel protocol ID of routes from IPv6 router advertisements.
 const RTPROT_RA: u8 = 9;
 
+/// Abstract Unix socket held by the daemon that installs routes. The name is
+/// per network namespace, like the routes, and is freed when the daemon dies.
+const INSTALL_LOCK_SOCKET: &str = "ggrt-krib";
+
 /// Size of `struct rtmsg`.
 pub(super) const RTMSG_LEN: usize = 12;
 /// Size of `struct rtnexthop`.
@@ -83,6 +90,8 @@ pub struct LinuxKernel {
     kernel_events: Vec<KernelEvent>,
     /// Events were lost, and the tracker hasn't read the interfaces again yet.
     events_lost: bool,
+    /// Bound to `INSTALL_LOCK_SOCKET` while we install routes.
+    install_lock: Option<UnixDatagram>,
 }
 
 impl LinuxKernel {
@@ -100,6 +109,7 @@ impl LinuxKernel {
             tracker,
             kernel_events: Vec::new(),
             events_lost: false,
+            install_lock: None,
         })
     }
 
@@ -140,7 +150,27 @@ impl LinuxKernel {
     }
 }
 
+/// Binds the abstract Unix socket `name`. `InUse` if it is taken.
+fn bind_install_lock(name: &str) -> Result<UnixDatagram, KernelError> {
+    let addr = SocketAddr::from_abstract_name(name).map_err(io_error)?;
+    UnixDatagram::bind_addr(&addr).map_err(|err| match err.kind() {
+        io::ErrorKind::AddrInUse => KernelError::InUse,
+        _ => io_error(err),
+    })
+}
+
 impl Kernel for LinuxKernel {
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError> {
+        if self.install_lock.is_none() {
+            self.install_lock = Some(bind_install_lock(INSTALL_LOCK_SOCKET)?);
+        }
+        Ok(())
+    }
+
+    fn release_install_lock(&mut self) {
+        self.install_lock = None;
+    }
+
     async fn add_routes(
         &mut self,
         metric: u32,
@@ -590,8 +620,18 @@ mod tests {
         AF_BRIDGE, AF_UNSPEC, IFF_UP, RTA_METRICS, RTA_PREFSRC, RTPROT_KERNEL, RTPROT_STATIC,
         RT_SCOPE_LINK,
     };
+    use std::process;
     use std::slice;
     use ObservedRouteKind::{Blackhole, Prohibit, Unicast, Unreachable};
+
+    #[test]
+    fn test_install_lock_held_until_dropped() {
+        let name = format!("ggrt-krib-test-{}", process::id());
+        let lock = bind_install_lock(&name).unwrap();
+        assert_eq!(bind_install_lock(&name).unwrap_err(), KernelError::InUse);
+        drop(lock);
+        assert!(bind_install_lock(&name).is_ok());
+    }
 
     fn net(s: &str) -> IpNetwork {
         s.parse().unwrap()

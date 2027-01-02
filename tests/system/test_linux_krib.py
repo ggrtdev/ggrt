@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from topo import (
-    BGP_PORT, OUR_PROTO, LinkEnd, Router, Topo, bgp_conf, block, peer_conf, poll_until, poll_while,
+    BGP_PORT, BINS, OUR_PROTO, LinkEnd, Router, Topo, bgp_conf, block, peer_conf, poll_until, poll_while,
 )
 
 PREFIX = "10.99.0.0/24"
@@ -70,6 +70,31 @@ def test_install(topo: Topo, daemon: str, metric: int, krib_lines: list[str]) ->
     nhs = {nh["id"]: nh for nh in r2.ip_json("nexthop show")}
     assert 210000500 not in nhs, "leftover next hop not deleted"
     assert nhs[210000000]["protocol"] == "static", "next hop of another program replaced"
+
+    # A second daemon, or one with only krib, exits and leaves the routes alone.
+    krib_only_path = topo.tmp_path / "krib_only.conf"
+    krib_only_path.write_text(block("service krib") + "\n")
+    second_monitor_path = topo.tmp_path / "second_monitor"
+    with second_monitor_path.open("w") as out:
+        monitor = r2.popen("ip", "monitor", "route", stdout=out)
+    try:
+        for second, conf_path in [
+            ("ggbgpd", r2.conf_path), ("ggrtd", r2.conf_path), ("ggrtd", krib_only_path),
+        ]:
+            result = r2.run(
+                "timeout", "10", BINS[second], "--config", str(conf_path),
+                "--grpc-socket", str(topo.tmp_path / "second.sock"), check=False,
+            )
+            output = result.stdout + result.stderr
+            assert result.returncode != 0, f"second {second} not refused"
+            assert "another daemon already installs routes" in output, output
+        # A route of someone else marks the end of the events.
+        r2.ip(f"route add 10.95.0.0/24 via {r1.addr} proto static")
+        poll_until(lambda: "10.95.0.0/24" in second_monitor_path.read_text(), "no route events")
+    finally:
+        monitor.kill()
+        monitor.wait()
+    assert PREFIX not in second_monitor_path.read_text(), "a second daemon changed our route"
 
     r2.ip(f"route del {PREFIX} proto {OUR_PROTO} metric {metric}")
     poll_until(installed, "route not installed again after someone deleted it")

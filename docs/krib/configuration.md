@@ -49,6 +49,10 @@ only for now. IPv4 routes with an IPv6 next hop (RFC 8950) need Linux
 for the routes it can't install and keeps running, unless it finds
 routes of ours at another metric that it can't delete: then it exits.
 
+The daemon also exits at startup if another of our daemons already
+installs routes on the same host (on Linux, in the same network
+namespace).
+
 Our routes stay in the kernel when we stop or crash, so traffic keeps
 flowing. BGP peers with graceful restart keep sending us traffic too, for up
 to our `restart-time` (120 seconds by default). When we start again, we keep

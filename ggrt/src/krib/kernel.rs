@@ -366,6 +366,8 @@ pub enum KernelError {
     NotFound,
     /// Not allowed to write routes (EPERM).
     Permission,
+    /// Another daemon installs routes on this host.
+    InUse,
     /// Not supported on this OS.
     Unsupported,
     /// Any other errno.
@@ -386,6 +388,7 @@ impl KernelError {
             KernelError::Exists => "Exists",
             KernelError::NotFound => "NotFound",
             KernelError::Permission => "Permission",
+            KernelError::InUse => "InUse",
             KernelError::Unsupported => "Unsupported",
             KernelError::Io(_) => "Io",
         }
@@ -399,6 +402,7 @@ impl fmt::Display for KernelError {
             KernelError::Exists => write!(f, "route exists"),
             KernelError::NotFound => write!(f, "route not found"),
             KernelError::Permission => write!(f, "permission denied"),
+            KernelError::InUse => write!(f, "another daemon already installs routes on this host"),
             KernelError::Unsupported => write!(f, "not supported on this OS"),
             KernelError::Io(errno) => write!(f, "{}", io::Error::from_raw_os_error(*errno)),
         }
@@ -410,6 +414,13 @@ impl Error for KernelError {}
 /// Reads interfaces, and writes routes to the kernel's main table, marked
 /// as ours.
 pub trait Kernel: Send + 'static {
+    /// Takes the lock that lets one daemon per host install routes. `InUse` if
+    /// another daemon has it.
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError>;
+
+    /// Releases the install lock. Dropping the kernel does too.
+    fn release_install_lock(&mut self);
+
     /// Adds or replaces routes with kernel metric `metric`. One result per
     /// route, in order.
     fn add_routes(
