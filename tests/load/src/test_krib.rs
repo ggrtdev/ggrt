@@ -52,6 +52,12 @@ struct CountingKernel {
 }
 
 impl Kernel for CountingKernel {
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn release_install_lock(&mut self) {}
+
     async fn add_routes(
         &mut self,
         _metric: u32,

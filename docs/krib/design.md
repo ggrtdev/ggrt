@@ -265,7 +265,7 @@ enum ObservedNhs {                    // of our route in the kernel
     Inline(Arc<Vec<ObservedNh>>),      // has its own next hops
 }
 
-enum KernelError { Unreachable, Exists, NotFound, Permission, Unsupported, Io(i32) }
+enum KernelError { Unreachable, Exists, NotFound, Permission, InUse, Unsupported, Io(i32) }
 ```
 
 - Per prefix, a protocol gives one route. Its next hops map each next
@@ -685,6 +685,11 @@ We delete other withdrawn routes only after we write the new ones.
    That is at most 32 seconds later.
 
 ### Startup and shutdown
+
+Only one daemon per host can install routes: krib takes a lock at startup, and a
+second daemon exits with an error. On Linux the lock is an abstract Unix socket,
+`ggrt-krib`, one per network namespace. It is released when the daemon exits
+or crashes.
 
 When we stop or crash, our routes and next hop objects stay in the kernel, and
 traffic keeps flowing (RFC 4724 Section 4.1). With `retain-fib false`, a stop
@@ -1171,6 +1176,8 @@ The `Kernel` trait hides the OS. Above it krib deals only in
 
 ```rust
 pub trait Kernel: Send + 'static {
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError>; // InUse if another daemon has it
+    fn release_install_lock(&mut self);
     async fn add_routes(&mut self, metric: u32, routes: &[IntendedRoute]) -> Vec<Result<(), KernelError>>;
     async fn delete_routes(&mut self, metric: u32, prefixes: &[IpNetwork]) -> Vec<Result<(), KernelError>>;
     async fn fib_snapshot(&mut self) -> Result<FibSnapshot, KernelError>;

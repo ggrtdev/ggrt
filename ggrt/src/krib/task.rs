@@ -133,9 +133,12 @@ impl<B: Kernel> KribTask<B> {
         }
     }
 
-    /// Reads the kernel's interfaces and routes. Keeps our routes and next hop
-    /// groups left in it from the last run.
+    /// Takes the install lock if we install routes, then reads the kernel's interfaces
+    /// and routes. Keeps our routes and next hop groups left in it from the last run.
     async fn init(&mut self) -> Result<(), KernelError> {
+        if self.route_install.is_on() {
+            self.kernel.acquire_install_lock()?;
+        }
         self.init_mgrs().await?;
         match self.kernel.fib_snapshot().await {
             Ok(snapshot) => {
@@ -371,6 +374,7 @@ impl<B: Kernel> KribTask<B> {
             }
             KribOp::Shutdown(reply) => {
                 self.clean_up().await;
+                self.kernel.release_install_lock();
                 let _ = reply.send(());
                 return true;
             }
@@ -2843,6 +2847,7 @@ mod tests {
 
                 kernel.add_other_route(connected.clone(), !restart);
                 if restart {
+                    drop(task);
                     (task, client) = new_task_with_client(&kernel).await;
                 }
                 handle_waiting(&mut task).await;
@@ -3689,6 +3694,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(krib.stale_families().await, Some(RouteFamilies::default()));
+        krib.shutdown().await;
 
         let leftover = installed("10.9.0.0/24", "192.0.2.9");
         assert_eq!(kernel.add_routes(20, &[leftover]).await, vec![Ok(())]);
@@ -3721,6 +3727,29 @@ mod tests {
 
         let result = start(kernel, INSTALL, Telemetry::default()).await;
         assert!(matches!(result, Err(KernelError::Permission)));
+    }
+
+    #[tokio::test]
+    async fn test_second_start_leaves_routes_alone() {
+        let mut kernel = MemoryKernel::new();
+        let krib = start(kernel.clone(), INSTALL, Telemetry::default())
+            .await
+            .unwrap();
+        let route = installed("10.0.0.0/24", "192.0.2.1");
+        assert_eq!(kernel.add_routes(20, &[route]).await, vec![Ok(())]);
+
+        // Our routes at another metric are deleted at startup.
+        let other_metric = RouteInstall::On {
+            metric: 30,
+            retain_fib: false,
+            fib_sync_interval: None,
+        };
+        let second = start(kernel.clone(), other_metric, Telemetry::default()).await;
+        assert!(matches!(second, Err(KernelError::InUse)));
+        assert_eq!(kernel.routes().len(), 1);
+
+        krib.shutdown().await;
+        assert!(start(kernel, INSTALL, Telemetry::default()).await.is_ok());
     }
 
     #[tokio::test]
@@ -4031,6 +4060,7 @@ mod tests {
         for gateway in gateways.keys() {
             kernel.create_nh(unused, gateway).await.unwrap();
         }
+        drop(task);
 
         let mut task = new_task(&kernel).await;
         assert_nh_groups(&kernel, &[(both, &[first, second])], "loaded");

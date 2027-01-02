@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::mpsc;
 
@@ -53,6 +53,8 @@ struct MemoryState {
     route_writes: usize,
     /// While reads are incomplete, the prefixes they skip.
     skipped: Option<Vec<IpNetwork>>,
+    /// Alive while a clone holds the install lock.
+    install_lock: Weak<()>,
 }
 
 #[derive(Default)]
@@ -61,11 +63,12 @@ struct MemoryNhs {
     groups: HashMap<NhGroupId, Vec<(NhId, Weight)>>,
 }
 
-/// Kernel routes kept in memory. Clones share the same state, and each gets every
-/// event from when it was created.
+/// Kernel routes kept in memory. Clones share the same state, but not the
+/// install lock, and each gets every event from when it was created.
 pub struct MemoryKernel {
     state: Arc<Mutex<MemoryState>>,
     kernel_events: Inbox<KernelEvent>,
+    install_lock: Option<Arc<()>>,
 }
 
 impl Default for MemoryKernel {
@@ -90,6 +93,7 @@ impl MemoryKernel {
         let kernel = MemoryKernel {
             state,
             kernel_events: Inbox::new(kernel_events.rx),
+            install_lock: None,
         };
         kernel.lock().subscribers.push(kernel_events.tx);
         kernel
@@ -395,6 +399,25 @@ impl MemoryState {
 }
 
 impl Kernel for MemoryKernel {
+    fn acquire_install_lock(&mut self) -> Result<(), KernelError> {
+        if self.install_lock.is_some() {
+            return Ok(());
+        }
+        let lock = Arc::new(());
+        let mut state = self.lock();
+        if state.install_lock.strong_count() > 0 {
+            return Err(KernelError::InUse);
+        }
+        state.install_lock = Arc::downgrade(&lock);
+        drop(state);
+        self.install_lock = Some(lock);
+        Ok(())
+    }
+
+    fn release_install_lock(&mut self) {
+        self.install_lock = None;
+    }
+
     async fn add_routes(
         &mut self,
         metric: u32,
