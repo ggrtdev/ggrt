@@ -41,6 +41,7 @@ use super::{
 use crate::channel::{take_waiting, UnboundedChannel};
 use crate::net::IpNetwork;
 use crate::telemetry::Telemetry;
+use crate::thread::TaskThread;
 
 /// Most groups or routes written to the kernel at once. Ops are handled
 /// between chunks.
@@ -53,22 +54,33 @@ const MAX_ID_ATTEMPTS: usize = 1000;
 /// to read, and more can get lost meanwhile.
 const LOST_EVENTS_READ_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Starts the krib task. It reads interfaces and routes, and follows their
-/// changes. To install routes, krib keeps our routes left in the kernel until
-/// the protocols have sent theirs.
+/// Starts the krib task on its own thread. It reads interfaces and routes, and
+/// follows their changes. To install routes, krib keeps our routes left in the
+/// kernel until the protocols have sent theirs.
 pub async fn start<B: Kernel>(
     kernel: B,
     route_install: RouteInstall,
     telemetry: Telemetry,
 ) -> Result<KribClient, KernelError> {
+    let (task, krib) = new_task(kernel, route_install, telemetry).await?;
+    tokio::spawn(TaskThread::spawn(task.run()).wait());
+    Ok(krib)
+}
+
+/// A krib task that has read the kernel but doesn't run yet, and its client.
+pub(super) async fn new_task<B: Kernel>(
+    kernel: B,
+    route_install: RouteInstall,
+    telemetry: Telemetry,
+) -> Result<(KribTask<B>, KribClient), KernelError> {
     let krib_ops = UnboundedChannel::new();
     let mut task = KribTask::new(kernel, route_install, telemetry, krib_ops.rx);
     task.init().await?;
-    tokio::spawn(task.run());
-    Ok(KribClient {
+    let krib = KribClient {
         tx: krib_ops.tx,
         metric: route_install.metric(),
-    })
+    };
+    Ok((task, krib))
 }
 
 /// What to write to the kernel next. The kinds don't mix, as the kernel needs them
@@ -80,7 +92,7 @@ enum KernelWrites {
     DeleteGroups(Vec<NhGroupId>),
 }
 
-struct KribTask<B: Kernel> {
+pub(super) struct KribTask<B: Kernel> {
     kernel: B,
     /// Decides which routes the kernel should have.
     route_mgr: RouteManager,
@@ -237,7 +249,7 @@ impl<B: Kernel> KribTask<B> {
     }
 
     /// Each round handles everything that waits, then writes a batch.
-    async fn run(mut self) {
+    pub(super) async fn run(mut self) {
         loop {
             let mut ops = Vec::new();
             if !self.has_work() {
@@ -962,6 +974,7 @@ mod tests {
     use std::net::IpAddr;
     use std::slice;
     use std::sync::Arc;
+    use std::thread;
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -1093,14 +1106,9 @@ mod tests {
     }
 
     async fn new_task_with_client(kernel: &MemoryKernel) -> (KribTask<MemoryKernel>, KribClient) {
-        let krib_ops = UnboundedChannel::new();
-        let mut task = KribTask::new(kernel.clone(), INSTALL, Telemetry::default(), krib_ops.rx);
-        task.init().await.unwrap();
-        let krib = KribClient {
-            tx: krib_ops.tx,
-            metric: INSTALL.metric(),
-        };
-        (task, krib)
+        super::new_task(kernel.clone(), INSTALL, Telemetry::default())
+            .await
+            .unwrap()
     }
 
     /// Another program's route through `gateway` on eth0.
@@ -2002,6 +2010,22 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// krib writes routes while the runtime's only thread is busy.
+    #[tokio::test]
+    async fn test_runs_on_own_thread() {
+        let kernel = connected_kernel();
+        let krib = start(kernel.clone(), INSTALL, Telemetry::default())
+            .await
+            .unwrap();
+        krib.update(vec![set("10.0.0.0/24", "192.0.2.1")]);
+        // No await until the route is there.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while kernel.routes().is_empty() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(kernel.routes().contains_key(&net("10.0.0.0/24")));
     }
 
     #[tokio::test]
@@ -2945,9 +2969,8 @@ mod tests {
                 .sum::<u64>()
         };
         let kernel = connected_kernel();
-        let krib = start(kernel.clone(), INSTALL, Telemetry::default())
-            .await
-            .unwrap();
+        let (task, krib) = new_task_with_client(&kernel).await;
+        tokio::spawn(task.run());
         // (new interval, seconds to wait, reads after it)
         let steps = [
             (None, 599, 1),
@@ -2977,9 +3000,8 @@ mod tests {
         let cases = [(0, 1), (2, 3), (30, 31), (32, 63), (64, 95)];
         for new_kernel in [MemoryKernel::new, MemoryKernel::with_nh_groups] {
             let kernel = connect(new_kernel());
-            let krib = start(kernel.clone(), INSTALL, Telemetry::default())
-                .await
-                .unwrap();
+            let (task, krib) = new_task_with_client(&kernel).await;
+            tokio::spawn(task.run());
             for (accepted, installed) in cases {
                 let context = format!("accepted after {}s", accepted);
                 let start = Instant::now();

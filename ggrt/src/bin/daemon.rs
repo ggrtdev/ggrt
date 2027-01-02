@@ -68,7 +68,7 @@ static MALLOC_CONF: MallocConf =
     MallocConf(c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000".as_ptr());
 
 /// How long shutdown waits for krib, which may have to delete our routes.
-const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const KRIB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Runs krib with `service krib` and BGP with `service bgp` until SIGTERM
 /// or SIGINT. SIGHUP is ignored. With `need_bgp`, a config without

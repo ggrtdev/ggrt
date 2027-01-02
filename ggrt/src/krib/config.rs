@@ -186,6 +186,7 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::conf::testutil::TempDir;
+    use crate::krib::task::new_task;
     use crate::krib::{self, MemoryKernel, RouteInstall};
     use crate::telemetry::Telemetry;
 
@@ -204,9 +205,10 @@ mod tests {
             retain_fib: running.retain_fib(),
             fib_sync_interval: running.fib_sync_interval(),
         };
-        let krib = krib::start(MemoryKernel::new(), route_install, Telemetry::default())
+        let (task, krib) = new_task(MemoryKernel::new(), route_install, Telemetry::default())
             .await
             .unwrap();
+        tokio::spawn(task.run());
         let config = ConfigClient::start(path, Some(running), krib.clone());
         let mut reads = Vec::new();
         for interval in [None, Some(60), Some(0)] {

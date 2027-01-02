@@ -49,3 +49,5 @@ pub mod krib;
 pub mod net;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
+#[cfg(feature = "krib")]
+mod thread;
