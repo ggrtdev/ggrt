@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::debug;
 
 use super::iface::IfaceTable;
 use super::kernel::{
@@ -58,8 +58,8 @@ pub enum RouteWrite {
 
 #[derive(Default)]
 pub struct RouteManager {
-    /// Kernel metric of our routes.
-    metric: u32,
+    /// Kernel metric of our routes. None if we install none.
+    metric: Option<u32>,
     nh_mode: NhMode,
     routes: RouteTable,
     nhs: NhTable,
@@ -74,7 +74,7 @@ pub struct RouteManager {
 }
 
 impl RouteManager {
-    pub fn new(metric: u32, nh_mode: NhMode) -> Self {
+    pub fn new(metric: Option<u32>, nh_mode: NhMode) -> Self {
         RouteManager {
             metric,
             nh_mode,
@@ -82,8 +82,8 @@ impl RouteManager {
         }
     }
 
-    /// Kernel metric of our routes.
-    pub fn metric(&self) -> u32 {
+    /// Kernel metric of our routes. None if we install none.
+    pub fn metric(&self) -> Option<u32> {
         self.metric
     }
 
@@ -170,13 +170,15 @@ impl RouteManager {
 
     /// Adds a protocol's route, or replaces the one it has for the prefix.
     fn set_route(&mut self, route: ProtocolRoute) {
+        let Some(metric) = self.metric else {
+            return;
+        };
         let ProtocolRoute {
             protocol,
             prefix,
             nhs,
         } = route;
         let group = self.group(nhs);
-        let metric = self.metric;
         let (replaced, is_selected) = self.routes.update(prefix, |dest| {
             let replaced = dest.remove_protocol(protocol);
             dest.insert(Route::Protocol {
@@ -427,23 +429,22 @@ impl RouteManager {
     }
 
     /// Adds a route to our copy of the kernel's routes, after the kernel got it.
-    pub fn add_kernel_route(&mut self, route: ObservedRoute) {
-        self.apply_kernel_route(route, false);
+    pub fn observed_route_added(&mut self, route: ObservedRoute) {
+        self.update_observed_route(route, false);
     }
 
-    /// Like `add_kernel_route`, for a route that took the place of one with its
+    /// Like `observed_route_added`, for a route that took the place of one with its
     /// prefix and metric.
-    pub fn replace_kernel_route(&mut self, route: ObservedRoute) {
-        self.apply_kernel_route(route, true);
+    pub fn observed_route_replaced(&mut self, route: ObservedRoute) {
+        self.update_observed_route(route, true);
     }
 
-    /// Updates our copy of the kernel's routes with one that was added, and writes
-    /// ours again if it is lost. With `replaces`, the added route took the place of
-    /// one with its prefix and metric.
-    fn apply_kernel_route(&mut self, route: ObservedRoute, replaces: bool) {
+    /// Updates our copy of the kernel's routes with one that was added. With
+    /// `replaces`, it took the place of one with its prefix and metric.
+    fn update_observed_route(&mut self, route: ObservedRoute, replaces: bool) {
         let prefix = route.prefix;
         let metric = route.metric;
-        let at_our_metric = metric == self.metric;
+        let at_our_metric = Some(metric) == self.metric;
         if !route.ours {
             let route = KernelRouteInfo::from(route);
             self.update_dest(prefix, |dest| {
@@ -457,17 +458,18 @@ impl RouteManager {
                 }
             });
             if at_our_metric {
-                self.write_again_if_lost(prefix, None);
+                // It may have replaced ours, so reconcile the prefix.
+                self.reconcile_prefix(prefix);
             }
         } else if at_our_metric {
-            self.update_dest(prefix, |dest| dest.remove_kernel(route.metric));
-            self.write_again_if_lost(prefix, Some(&route));
+            self.update_dest(prefix, |dest| dest.remove_kernel(metric));
+            self.our_route_changed(prefix, Some(&route));
         }
     }
 
     /// Removes a route, or for IPv6 some of its next hops, from our copy after the
-    /// kernel deleted it. Writes ours again if it is lost.
-    pub fn remove_kernel_route(&mut self, route: &ObservedRoute) {
+    /// kernel deleted it.
+    pub fn observed_route_deleted(&mut self, route: &ObservedRoute) {
         if !route.ours {
             let deleted = KernelRouteInfo::from(route.clone());
             let is_ipv6 = matches!(route.prefix, IpNetwork::V6(_));
@@ -478,36 +480,60 @@ impl RouteManager {
                             || dest.remove_nhs(&deleted))
             });
         }
-        if route.metric == self.metric {
-            self.write_again_if_lost(route.prefix, None);
+        if Some(route.metric) != self.metric {
+            return;
+        }
+        if route.ours {
+            self.our_route_changed(route.prefix, None);
+        } else {
+            self.reconcile_prefix(route.prefix);
         }
     }
 
-    /// Marks our route to be written again if the kernel no longer has it.
-    /// `in_kernel` is the route the kernel has in its place.
-    fn write_again_if_lost(&mut self, prefix: IpNetwork, in_kernel: Option<&ObservedRoute>) {
-        if self.observe(prefix, in_kernel) {
-            self.to_reconcile.insert(prefix);
-            info!(%prefix, "our route is gone from the kernel or changed, writing it again");
+    /// The kernel sent an event about our route for `prefix`. `observed_route` is the
+    /// route that was added, or None if it was deleted.
+    fn our_route_changed(&mut self, prefix: IpNetwork, observed_route: Option<&ObservedRoute>) {
+        if self.observed(&prefix).stale().is_some() {
+            // We haven't written it since the start, so the event isn't late.
+            self.update_observed_install(prefix, observed_route);
+        } else {
+            // The event can be about a route we have replaced since, so reconcile the
+            // prefix.
+            self.reconcile_prefix(prefix);
         }
     }
 
-    /// Updates what we know of our route in the kernel. `in_kernel` is the route the
-    /// kernel has in its place. Returns whether ours has to be written again. We
-    /// ignore a prefix where we have none installed: a read finds those.
-    fn observe(&mut self, prefix: IpNetwork, in_kernel: Option<&ObservedRoute>) -> bool {
+    /// Has `reconcile` write or delete our route for `prefix`, as we don't know whether
+    /// the kernel still has it.
+    fn reconcile_prefix(&mut self, prefix: IpNetwork) {
+        if self.observed(&prefix).may_be_installed() {
+            self.set_observed(&prefix, ObservedInstall::Unknown);
+        }
+        self.to_reconcile.insert(prefix);
+    }
+
+    /// Updates what we know of our route in the kernel. `observed_route` is the route
+    /// the kernel reported for it, or None if it has none. Returns whether the kernel
+    /// lost or changed ours without us knowing: an `Unknown` one waits to be written
+    /// already. We ignore a prefix where we have none installed: a read finds those.
+    fn update_observed_install(
+        &mut self,
+        prefix: IpNetwork,
+        observed_route: Option<&ObservedRoute>,
+    ) -> bool {
         let before = self.observed(&prefix);
         if !before.may_be_installed() {
             return false;
         }
         let was_stale = before.stale().is_some();
-        let observed = match in_kernel {
+        let was_unknown = *before == ObservedInstall::Unknown;
+        let observed = match observed_route {
             None => ObservedInstall::Missing,
             Some(route) if was_stale => ObservedInstall::Stale(Box::new(route.clone())),
             Some(route) => ObservedInstall::from(route),
         };
         self.set_observed(&prefix, observed);
-        !was_stale && !self.is_as_intended(&prefix)
+        !was_stale && !was_unknown && !self.is_as_intended(&prefix)
     }
 
     /// Whether the kernel has the route we intend for `prefix`.
@@ -534,17 +560,17 @@ impl RouteManager {
         let mut lost = Vec::new();
         let mut in_kernel = HashSet::new();
         for route in routes {
-            if !route.ours || route.metric != self.metric {
+            if !route.ours || Some(route.metric) != self.metric {
                 continue;
             }
             in_kernel.insert(route.prefix);
-            if self.observe(route.prefix, Some(route)) {
+            if self.update_observed_install(route.prefix, Some(route)) {
                 lost.push(route.prefix);
             }
         }
         if complete {
             for prefix in self.installed_prefixes() {
-                if !in_kernel.contains(&prefix) && self.observe(prefix, None) {
+                if !in_kernel.contains(&prefix) && self.update_observed_install(prefix, None) {
                     lost.push(prefix);
                 }
             }
@@ -612,9 +638,12 @@ impl RouteManager {
         self.to_reconcile.failed(prefix);
     }
 
-    /// The kernel has our route for `prefix` now.
+    /// We wrote our route for `prefix`. It took the place of any other at our metric.
     pub fn route_added(&mut self, prefix: &IpNetwork, observed: ObservedInstall) {
         self.set_observed(prefix, observed);
+        if let Some(metric) = self.metric {
+            self.update_dest(*prefix, |dest| dest.remove_kernel(metric));
+        }
         self.set_install_err(prefix, None);
         self.to_reconcile.done(prefix);
     }
@@ -811,15 +840,11 @@ impl RouteManager {
                 self.groups.mark_unused(id);
             }
         }
-        let may_be_installed = observed.may_be_installed();
-        let metric = self.metric;
         self.update_dest(prefix, |dest| {
             // Next hops resolve through a stale route.
             let changed = dest.observed.stale() != observed.stale();
             dest.observed = observed;
-            // Ours took the place of any other route at our metric.
-            let replaced = may_be_installed && dest.remove_kernel(metric);
-            changed || replaced
+            changed
         });
     }
 
@@ -899,7 +924,7 @@ impl RouteManager {
             return Vec::new();
         };
         let mut infos = Vec::new();
-        if let Some((protocol, group)) = dest.selected() {
+        if let Some((metric, (protocol, group))) = self.metric.zip(dest.selected()) {
             let nhs = self.route_nhs(prefix).unwrap_or_default();
             let gateways: Vec<ObservedNh> = nhs.iter().map(ObservedNh::from).collect();
             let state = if self.to_reconcile.is_ready(prefix) {
@@ -910,7 +935,7 @@ impl RouteManager {
             infos.push(RouteInfo {
                 prefix: *prefix,
                 protocol: Some(protocol),
-                metric: self.metric,
+                metric,
                 kind: ObservedRouteKind::Unicast,
                 nhs: group.nhs.keys().copied().collect(),
                 gateways,
@@ -1098,9 +1123,9 @@ mod tests {
 
     /// A route manager with interfaces 1 and 2 up, and 192.0.2.0/24 on 1.
     fn route_mgr() -> RouteManager {
-        let mut route_mgr = RouteManager::new(20, NhMode::Inline);
+        let mut route_mgr = RouteManager::new(Some(20), NhMode::Inline);
         route_mgr.replace_ifaces(up_ifaces([1, 2]));
-        route_mgr.add_kernel_route(kernel_route("192.0.2.0/24", 0, None, 1));
+        route_mgr.observed_route_added(kernel_route("192.0.2.0/24", 0, None, 1));
         route_mgr.resolve_nhs();
         route_mgr
     }
@@ -1530,7 +1555,7 @@ mod tests {
         };
         let igp = |gateway: &str| kernel_route("10.255.0.0/16", 0, Some(gateway), 1);
         let mut route_mgr = route_mgr();
-        route_mgr.add_kernel_route(igp("192.0.2.1"));
+        route_mgr.observed_route_added(igp("192.0.2.1"));
         route_mgr.apply_changes(vec![
             via("10.0.0.0/24", "10.255.0.1"),
             via("10.5.0.0/16", "10.255.0.1"),
@@ -1546,21 +1571,21 @@ mod tests {
             (
                 "the IGP's gateway moves",
                 Box::new(move |route_mgr| {
-                    route_mgr.replace_kernel_route(igp("192.0.2.9"));
+                    route_mgr.observed_route_replaced(igp("192.0.2.9"));
                 }),
                 through_igp.clone(),
             ),
             (
                 "the same route again",
                 Box::new(move |route_mgr| {
-                    route_mgr.add_kernel_route(igp("192.0.2.9"));
+                    route_mgr.observed_route_added(igp("192.0.2.9"));
                 }),
                 vec![],
             ),
             (
                 "a route that covers no next hop",
                 Box::new(|route_mgr| {
-                    route_mgr.add_kernel_route(kernel_route(
+                    route_mgr.observed_route_added(kernel_route(
                         "10.9.0.0/16",
                         0,
                         Some("192.0.2.1"),
@@ -1594,7 +1619,7 @@ mod tests {
             (
                 "the IGP route goes",
                 Box::new(move |route_mgr| {
-                    route_mgr.remove_kernel_route(&igp("192.0.2.9"));
+                    route_mgr.observed_route_deleted(&igp("192.0.2.9"));
                 }),
                 through_igp,
             ),
@@ -1616,15 +1641,15 @@ mod tests {
             (
                 "same metric, another program's route",
                 Box::new(move |route_mgr| {
-                    route_mgr.add_kernel_route(other(20));
+                    route_mgr.observed_route_added(other(20));
                 }),
                 true,
-                false,
+                true,
             ),
             (
                 "another metric",
                 Box::new(move |route_mgr| {
-                    route_mgr.add_kernel_route(other(0));
+                    route_mgr.observed_route_added(other(0));
                 }),
                 false,
                 true,
@@ -1632,7 +1657,7 @@ mod tests {
             (
                 "ours with another gateway",
                 Box::new(move |route_mgr| {
-                    route_mgr.add_kernel_route(ObservedRoute {
+                    route_mgr.observed_route_added(ObservedRoute {
                         ours: true,
                         ..other(20)
                     });
@@ -1643,10 +1668,10 @@ mod tests {
             (
                 "ours deleted",
                 Box::new(move |route_mgr| {
-                    route_mgr.remove_kernel_route(&our_route(route_mgr, prefix));
+                    route_mgr.observed_route_deleted(&our_route(route_mgr, prefix));
                 }),
                 true,
-                false,
+                true,
             ),
             (
                 "a fresh read has ours",
@@ -1684,7 +1709,7 @@ mod tests {
 
             // Ours replaces any other route at our metric.
             let ours = ObservedInstall::from(&our_route(&route_mgr, prefix));
-            route_mgr.set_observed(&net(prefix), ours);
+            route_mgr.route_added(&net(prefix), ours);
             route_mgr.resolve_nhs();
             let routes = route_mgr
                 .routes
@@ -1716,7 +1741,7 @@ mod tests {
         let first = Some("192.0.2.1".to_string());
         let second = Some("192.0.2.2".to_string());
 
-        let mut route_mgr = RouteManager::new(20, NhMode::Inline);
+        let mut route_mgr = RouteManager::new(Some(20), NhMode::Inline);
         route_mgr.replace_ifaces(up_ifaces([2]));
         route_mgr.track_nhs(&[nh]);
         route_mgr.add_stale_routes(vec![stale("192.0.2.1")]);
@@ -1993,7 +2018,7 @@ mod tests {
         ];
         for ((prefix, gateways_of_route), by_id, steps) in cases {
             let mut route_mgr = route_mgr();
-            route_mgr.add_kernel_route(ObservedRoute {
+            route_mgr.observed_route_added(ObservedRoute {
                 nh_id: NhObjectId::new(by_id.into()),
                 ..multipath_route(prefix, gateways_of_route)
             });
@@ -2050,7 +2075,7 @@ mod tests {
         for prefix in [V4, V6] {
             for (gateways, steps) in &cases {
                 let mut route_mgr = route_mgr();
-                route_mgr.add_kernel_route(multipath_route(prefix, gateways));
+                route_mgr.observed_route_added(multipath_route(prefix, gateways));
                 for (step, (ifindex, change, expected)) in steps.iter().enumerate() {
                     route_mgr.update_route_nhs::<MemoryKernel>(iface_index(*ifindex), *change);
                     let dest = route_mgr.routes.get(&net(prefix));
@@ -2091,50 +2116,50 @@ mod tests {
             ..nh.clone()
         };
         let mut route_mgr = route_mgr();
-        route_mgr.add_kernel_route(route(&[&nh1]));
+        route_mgr.observed_route_added(route(&[&nh1]));
         // The new one comes first.
-        route_mgr.add_kernel_route(route(&[&nh2, &nh1]));
+        route_mgr.observed_route_added(route(&[&nh2, &nh1]));
         assert_eq!(gateways_per_route(&route_mgr, PREFIX), vias(&[&nh1, &nh2]));
         // Interface 2 goes down, then another next hop is added.
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Down));
-        route_mgr.add_kernel_route(route(&[&nh("fe80::4", 1), &nh1]));
+        route_mgr.observed_route_added(route(&[&nh("fe80::4", 1), &nh1]));
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Up));
         assert_eq!(
             gateways_per_route(&route_mgr, PREFIX),
             vias(&[&nh1, &nh("fe80::4", 1), &nh2])
         );
-        route_mgr.remove_kernel_route(&route(&[&nh("fe80::4", 1)]));
-        route_mgr.add_kernel_route(route(&[&nh3, &nh1, &nh2]));
+        route_mgr.observed_route_deleted(&route(&[&nh("fe80::4", 1)]));
+        route_mgr.observed_route_added(route(&[&nh3, &nh1, &nh2]));
         assert_eq!(
             gateways_per_route(&route_mgr, PREFIX),
             vias(&[&nh1, &nh2, &nh3])
         );
         // Not one we know.
-        route_mgr.remove_kernel_route(&route(&[&nh("fe80::9", 1)]));
-        route_mgr.remove_kernel_route(&route(&[&nh2]));
+        route_mgr.observed_route_deleted(&route(&[&nh("fe80::9", 1)]));
+        route_mgr.observed_route_deleted(&route(&[&nh2]));
         assert_eq!(gateways_per_route(&route_mgr, PREFIX), vias(&[&nh1, &nh3]));
         // Deleted while its interface is down, so it doesn't come back.
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Down));
-        route_mgr.remove_kernel_route(&route(&[&dead(&nh3)]));
+        route_mgr.observed_route_deleted(&route(&[&dead(&nh3)]));
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Up));
         assert_eq!(gateways_per_route(&route_mgr, PREFIX), vias(&[&nh1]));
         // Only a dead one is left. The route stays, but no lookup uses it.
-        route_mgr.add_kernel_route(route(&[&nh1, &nh2]));
+        route_mgr.observed_route_added(route(&[&nh1, &nh2]));
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Down));
-        route_mgr.remove_kernel_route(&route(&[&nh1]));
+        route_mgr.observed_route_deleted(&route(&[&nh1]));
         assert_eq!(
             route_mgr.kernel_lookup("2001:db8::1".parse().unwrap()),
             None
         );
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Up));
         assert_eq!(gateways_per_route(&route_mgr, PREFIX), vias(&[&nh2]));
-        route_mgr.add_kernel_route(route(&[&nh1, &nh2]));
+        route_mgr.observed_route_added(route(&[&nh1, &nh2]));
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Down));
-        route_mgr.remove_kernel_route(&route(&[&nh1]));
-        route_mgr.add_kernel_route(route(&[&nh1]));
+        route_mgr.observed_route_deleted(&route(&[&nh1]));
+        route_mgr.observed_route_added(route(&[&nh1]));
         assert_eq!(gateways_per_route(&route_mgr, PREFIX), vias(&[&nh1]));
         route_mgr.update_route_nhs::<MemoryKernel>(iface_index(2), Link(Deleted));
-        route_mgr.remove_kernel_route(&route(&[&nh1]));
+        route_mgr.observed_route_deleted(&route(&[&nh1]));
         assert_eq!(route_mgr.route_infos(&net(PREFIX)), []);
         assert_consistent(&route_mgr, "deleted");
     }
@@ -2193,7 +2218,7 @@ mod tests {
                     .routes
                     .update(route.prefix, |dest| dest.insert(Route::from(route)));
             }
-            route_mgr.remove_kernel_route(&deleted);
+            route_mgr.observed_route_deleted(&deleted);
             let infos = route_mgr.route_infos(&deleted.prefix);
             assert_eq!(infos.len(), left, "{}", name);
         }
@@ -2277,17 +2302,17 @@ mod tests {
                         (5, _) if kernel.contains(&route) => {}
                         (5, Some(position)) if random.gen_bool(0.5) => {
                             kernel[position] = route.clone();
-                            route_mgr.replace_kernel_route(route);
+                            route_mgr.observed_route_replaced(route);
                             if ambiguous {
                                 read_all(&mut route_mgr, kernel.clone());
                             }
                         }
                         (5, _) => {
                             kernel.push(route.clone());
-                            route_mgr.add_kernel_route(route)
+                            route_mgr.observed_route_added(route)
                         }
                         (_, Some(position)) => {
-                            route_mgr.remove_kernel_route(&kernel.remove(position))
+                            route_mgr.observed_route_deleted(&kernel.remove(position))
                         }
                         (_, None) => {}
                     }
@@ -2297,17 +2322,21 @@ mod tests {
                     route_mgr.replace_ifaces(up_ifaces(up));
                 }
                 _ if route_mgr.intended_route(&prefix).is_some() => {
-                    let (observed, err) = match random.gen_range(0..3) {
-                        0 => (ObservedInstall::Missing, None),
-                        1 => (ObservedInstall::Unknown, None),
-                        _ => (ObservedInstall::Missing, Some(KernelError::Unreachable)),
-                    };
-                    if observed.may_be_installed() {
-                        // Ours replaces them.
-                        kernel.retain(|other| other.prefix != prefix || other.metric != 20);
+                    let intended = route_mgr.intended_route(&prefix).unwrap();
+                    route_mgr.set_install_err(&prefix, None);
+                    match random.gen_range(0..4) {
+                        0 => route_mgr.set_observed(&prefix, ObservedInstall::Missing),
+                        1 => route_mgr.set_observed(&prefix, ObservedInstall::Unknown),
+                        2 => {
+                            // Ours replaces them.
+                            kernel.retain(|other| other.prefix != prefix || other.metric != 20);
+                            route_mgr.route_added(&prefix, (&intended.nhs).into());
+                        }
+                        _ => {
+                            route_mgr.set_observed(&prefix, ObservedInstall::Missing);
+                            route_mgr.set_install_err(&prefix, Some(KernelError::Unreachable));
+                        }
                     }
-                    route_mgr.set_observed(&prefix, observed);
-                    route_mgr.set_install_err(&prefix, err);
                 }
                 _ => {}
             }

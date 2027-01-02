@@ -564,6 +564,43 @@ def test_refused_route_is_retried(topo: Topo) -> None:
     )
 
 
+def test_route_prepended_to_ours(topo: Topo) -> None:
+    """r1 sends r2 a route, and someone on r2 runs `ip route prepend` with another
+    one for the same prefix and metric. The kernel then has both:
+
+    route           metric    gateway
+    10.99.0.0/24    20        10.200.0.9, nobody, static
+    10.99.0.0/24    20        10.200.0.1, r1, from BGP
+
+    If r2 writes its route again now, the kernel returns "File exists". So r2 must
+    delete its route, and then write it again, which replaces the static one. If r1
+    withdraws the route, r2 must delete it and not install it again.
+    """
+    static = f"{PREFIX} via 10.200.0.9 proto static metric 20"
+    r1, r2 = linked_pair(topo)
+    r1.start("ggrtd", bgp_conf(
+        "1.1.1.1",
+        f"originate {PREFIX} nexthop {r1.addr}",
+        peer_conf("r2", r2.addr),
+    ))
+    r2.start("ggrtd", "service krib {}\n" + bgp_conf(
+        "2.2.2.2", peer_conf("r1", r1.addr),
+    ))
+
+    def gateways() -> list[str]:
+        return [route["gateway"] for route in r2.ip_json(f"route show {PREFIX}")]
+
+    poll_until(lambda: gateways() == [r1.addr], "route not installed")
+    r2.ip(f"route prepend {static}")
+    poll_until(lambda: gateways() == [r1.addr], "static route not replaced")
+
+    r2.ip(f"route prepend {static}")
+    r1.configure("bgp", f"unset originate {PREFIX}")
+    poll_until(lambda: not r2.has_bgp_route(PREFIX), "route not withdrawn")
+    poll_until(lambda: r1.addr not in gateways(), "withdrawn route not deleted")
+    poll_while(lambda: r1.addr not in gateways(), "withdrawn route installed again", 3)
+
+
 def test_connected_subnet(topo: Topo) -> None:
     """We (r1) don't install a BGP route for a subnet that we are on ourselves.
 
