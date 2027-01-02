@@ -684,16 +684,17 @@ impl<B: Kernel> KribTask<B> {
         self.nhg_mgr
             .apply_group_events(self.route_mgr.take_group_events());
         while self.nhg_mgr.has_changed() {
-            let (groups, updates) = self.nhg_mgr.reconcile(max);
-            self.route_mgr.update_groups(updates);
-            if !groups.is_empty() {
-                return Some(KernelWrites::Groups(groups));
+            let route_count = self.route_mgr.route_count();
+            let (writes, state_changes) = self.nhg_mgr.plan_group_changes(max, route_count);
+            self.route_mgr.update_groups(state_changes);
+            if !writes.is_empty() {
+                return Some(KernelWrites::Groups(writes));
             }
         }
         while self.route_mgr.needs_writing() {
-            let routes = self.route_mgr.reconcile(max);
-            if !routes.is_empty() {
-                return Some(KernelWrites::Routes(routes));
+            let writes = self.route_mgr.plan_route_changes(max);
+            if !writes.is_empty() {
+                return Some(KernelWrites::Routes(writes));
             }
         }
         let unused = self.nhg_mgr.take_to_delete();
@@ -714,8 +715,8 @@ impl<B: Kernel> KribTask<B> {
     /// that no group has anymore.
     async fn write_group(&mut self, write: GroupWrite) {
         let result = self.try_write_group(&write).await;
-        let updates = self.nhg_mgr.apply_write_result(write, result);
-        self.route_mgr.update_groups(updates);
+        let changes = self.nhg_mgr.apply_write_result(write, result);
+        self.route_mgr.update_groups(changes);
         self.delete_unused_nhs().await;
     }
 
@@ -2503,6 +2504,89 @@ mod tests {
         }
     }
 
+    /// Small groups that move aren't replaced: their routes move to a shared
+    /// group.
+    #[tokio::test]
+    async fn test_small_groups_are_merged() {
+        // (name, prefixes of our routes, of the others in the table, and of the
+        // IGP's, our next hops and gateways)
+        let families = [
+            ("IPv4", "20.0", "30.0", "10.255", "192.0.2."),
+            (
+                "IPv6",
+                "2001:db8:1",
+                "2001:db8:2",
+                "2001:db8:ff",
+                "2001:db8::",
+            ),
+        ];
+        for (family, ours, others, igp, gateway) in families {
+            let is_ipv4 = family == "IPv4";
+            let prefix = |start: &str, idx: usize| match is_ipv4 {
+                true => format!("{}.{}.0/24", start, idx),
+                false => format!("{}:{:x}::/64", start, idx),
+            };
+            let kernel = connect(MemoryKernel::with_nh_groups());
+            kernel.add_other_route(connected_route("2001:db8::/64", 2), false);
+            let (mut task, _client) = new_task_with_client(&kernel).await;
+            let move_igp = |idx: usize, host: usize| {
+                let route = other_route(&prefix(igp, idx), 0, &format!("{}{}", gateway, host));
+                kernel.add_other_route(route, true);
+            };
+            // Two small groups, and a large one with 10 routes.
+            let nh_of = |idx: usize| idx.min(2);
+            let mut changes: Vec<KribChange> = (0..12)
+                .map(|idx| {
+                    let nh = match is_ipv4 {
+                        true => format!("{}.{}.1", igp, nh_of(idx)),
+                        false => format!("{}:{:x}::1", igp, nh_of(idx)),
+                    };
+                    let nh = Nh::Recursive(nh.parse().unwrap());
+                    KribChange::Set(ProtocolRoute {
+                        protocol: RouteProtocol::Bgp,
+                        prefix: net(&prefix(ours, idx)),
+                        nhs: BTreeMap::from([(nh, Weight::ONE)]),
+                    })
+                })
+                .collect();
+            let far = format!("{}99", gateway);
+            changes.extend((0..250).map(|idx| set(&prefix(others, idx), &far)));
+            for idx in 0..3 {
+                move_igp(idx, idx + 1);
+            }
+            task.handle_op(KribOp::BestRouteChange(changes)).await;
+
+            // (name, the IGP's gateways for each group, route writes, groups in
+            // the kernel)
+            let steps = [
+                ("each has its own gateway", [1, 2, 3], 262, 4),
+                ("one small group moves", [4, 2, 3], 1, 4),
+                ("it moves to the other's gateway", [2, 2, 3], 1, 3),
+                ("both move", [5, 5, 3], 2, 3),
+                ("the large one moves, and is replaced", [5, 5, 6], 0, 3),
+                ("both join the large one", [6, 6, 6], 2, 2),
+                ("all move with one write", [7, 7, 7], 0, 2),
+            ];
+            for (name, hosts, route_write_count, group_count) in steps {
+                let write_count_before = kernel.route_writes();
+                for (idx, host) in hosts.into_iter().enumerate() {
+                    move_igp(idx, host);
+                }
+                handle_waiting(&mut task).await;
+                write_all(&mut task).await;
+                let gateways = kernel_gateways(&kernel);
+                for idx in 0..12 {
+                    let expected = format!("{}{}", gateway, hosts[nh_of(idx)]);
+                    let found = &gateways[&net(&prefix(ours, idx)).to_string()];
+                    assert_eq!(*found, [expected], "{} {}: {}", family, name, idx);
+                }
+                let write_count = kernel.route_writes() - write_count_before;
+                assert_eq!(write_count, route_write_count, "{} {}", family, name);
+                assert_eq!(kernel.nh_groups().len(), group_count, "{} {}", family, name);
+            }
+        }
+    }
+
     /// Random changes, with and without next hop groups in the kernel: the
     /// routes must come out the same.
     #[tokio::test]
@@ -2516,7 +2600,23 @@ mod tests {
         for kernel in &kernels {
             tasks.push(new_task_with_client(kernel).await);
         }
+        // Enough other routes for groups with a few of ours to be small.
+        let others: Vec<String> = (0..400)
+            .map(|idx| format!("30.{}.{}.0/24", idx / 256, idx % 256))
+            .collect();
+        for kernel in &kernels {
+            for prefix in &others {
+                kernel.add_other_route(other_route(prefix, 0, "192.0.2.1"), true);
+            }
+        }
         for step in 0..5000 {
+            if step == 2500 {
+                for kernel in &kernels {
+                    for prefix in &others {
+                        kernel.delete_other_route(net(prefix), 0, true);
+                    }
+                }
+            }
             let host = random.gen_range(1..5);
             let gateway = format!("192.0.2.{}", host);
             let igp = format!("10.255.{}.0/24", random.gen_range(0..4));

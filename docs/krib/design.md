@@ -105,7 +105,7 @@ flowchart TD
       resolver --> nhs["next hop table"]
     end
     route_mgr -->|GroupEvent| nhg_mgr["NhGroupManager: decides which groups and next hops to write"]
-    nhg_mgr -->|GroupUpdate| route_mgr
+    nhg_mgr -->|GroupStateChange| route_mgr
   end
   nhs -->|changed states| events["KribEvent"]
   route_mgr -->|route writes| trait["Kernel trait: Linux, FreeBSD, memory (tests)"]
@@ -121,7 +121,7 @@ flowchart TD
   | Message | Says |
   |---|---|
   | `GroupEvent` | A group is new, resolves to other gateways, or is gone. Or the first route in the kernel started to use group 210000001, or the last one stopped. |
-  | `GroupUpdate` | The group's id in the kernel, e.g. 210000001. Or that it has none, or that the kernel refused it. |
+  | `GroupStateChange` | The group's id in the kernel, e.g. 210000001. Or that it has none, or that the kernel refused it. |
 
 - Protocols reach krib only through `KribClient`: plain data on a
   channel, no shared state.
@@ -831,8 +831,8 @@ A route always points to a group, even if there is only one gateway.
 
 **Sharing groups.** BGP next hops with the same gateways and weights share one
 group. If 1000 BGP next hops are all reached through `192.0.2.1`, one write moves
-all their routes. This matters for IPv4, as the kernel walks its whole route
-table each time a group changes.
+all their routes. This matters because the kernel walks its whole IPv4 or IPv6
+route table each time a group with such routes is replaced.
 
 - If only some of those 1000 move, they get another group, and we rewrite their
   routes. The others keep theirs.
@@ -840,8 +840,12 @@ table each time a group changes.
   `192.0.2.1`, and `10.255.0.2` through `192.0.2.9`, so each has its own group.
   Then `192.0.2.1` fails, and OSPF moves `10.255.0.1` to `192.0.2.9` too. We
   change its group, which is one write, and now both groups have `192.0.2.9`.
-  The kernel allows that. We don't merge them, as every route of one would have
-  to be rewritten to point to the other.
+  The kernel allows that. We don't merge large groups, as every route of one
+  would have to be rewritten to point to the other.
+- With hundreds of small groups, those walks take longer than writing the routes
+  again. So if a group has fewer than 1/128 of the routes in the table, we don't
+  replace it. Its routes move to a group that has the new gateways already, or to
+  a new one. This also merges small groups that end up the same.
 
 **Writing only what differs.** Like for routes, krib compares the group it intends
 with the one the kernel has, by the group's id:

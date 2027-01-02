@@ -18,6 +18,8 @@ pub mod sender;
 
 #[cfg(test)]
 mod test_krib;
+#[cfg(all(test, target_os = "linux"))]
+mod test_krib_linux;
 #[cfg(test)]
 mod test_memory;
 #[cfg(test)]

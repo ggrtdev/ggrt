@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use super::kernel::{KernelError, NhGroupId};
 use super::nh::{GroupEvent, GroupState};
-use super::tbl_route::NhGroup;
+use super::tbl_route::{NhGroup, RouteCount};
 use crate::net::IpNetwork;
 
 #[derive(Default)]
@@ -40,7 +40,7 @@ pub struct GroupTable {
     /// Other changes: groups that were removed, used or unused.
     events: Vec<GroupEvent>,
     /// How many of our routes in the kernel use each group there.
-    route_num_by_id: HashMap<NhGroupId, usize>,
+    route_count_by_id: HashMap<NhGroupId, usize>,
 }
 
 impl GroupTable {
@@ -78,6 +78,15 @@ impl GroupTable {
         entry.flat_map(|entry| &entry.routes)
     }
 
+    /// How many routes the group has.
+    pub fn route_count(&self, group: &NhGroup) -> RouteCount {
+        let mut route_count = RouteCount::default();
+        for prefix in self.routes(group) {
+            route_count.inc(prefix);
+        }
+        route_count
+    }
+
     pub fn set_state(&mut self, group: &NhGroup, state: GroupState) {
         if let Some(entry) = self.groups.get_mut(group) {
             entry.state = state;
@@ -113,21 +122,21 @@ impl GroupTable {
 
     /// One more route in the kernel uses the group with this id.
     pub fn mark_used(&mut self, id: NhGroupId) {
-        let route_num = self.route_num_by_id.entry(id).or_default();
-        *route_num += 1;
-        if *route_num == 1 {
+        let route_count = self.route_count_by_id.entry(id).or_default();
+        *route_count += 1;
+        if *route_count == 1 {
             self.events.push(GroupEvent::Used(id));
         }
     }
 
     /// One less route in the kernel uses the group with this id.
     pub fn mark_unused(&mut self, id: NhGroupId) {
-        let Some(route_num) = self.route_num_by_id.get_mut(&id) else {
+        let Some(route_count) = self.route_count_by_id.get_mut(&id) else {
             return;
         };
-        *route_num -= 1;
-        if *route_num == 0 {
-            self.route_num_by_id.remove(&id);
+        *route_count -= 1;
+        if *route_count == 0 {
+            self.route_count_by_id.remove(&id);
             self.events.push(GroupEvent::Unused(id));
         }
     }
@@ -175,7 +184,7 @@ mod tests {
     fn test_group_routes_and_state() {
         let mut groups = GroupTable::default();
         let group = nh_group("192.0.2.1");
-        let prefixes: [IpNetwork; 2] = ["10.0.0.0/24", "10.0.1.0/24"].map(|p| p.parse().unwrap());
+        let prefixes: [IpNetwork; 2] = ["10.0.0.0/24", "2001:db8::/48"].map(|p| p.parse().unwrap());
         groups.insert(Arc::clone(&group));
         for prefix in prefixes {
             groups.add_route(&group, prefix);
@@ -199,6 +208,8 @@ mod tests {
             assert_eq!(groups.assigned_id(&group), assigned_id, "{:?}", state);
             assert_eq!(groups.error(&group), error, "{:?}", state);
         }
+
+        assert_eq!(groups.route_count(&group), RouteCount { ipv4: 1, ipv6: 1 });
 
         // Gone with its last route.
         assert!(!groups.remove_route(&group, &prefixes[0]));
